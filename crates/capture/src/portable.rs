@@ -2,8 +2,9 @@
 //! Outputs the Archify Code Analysis module-graph v1 contract (theshyfan and tt-a1i).
 //! This profile cannot attest to compile-time bindings, tests, or public APIs.
 
+use crate::fingerprint::digest;
+use lex::{language, Lang};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs;
 use std::io::Read;
@@ -20,28 +21,6 @@ const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 const MAX_EVIDENCE: usize = 5;
 const MAX_UNKNOWN: usize = 1_000;
-type Lang = &'static str;
-
-fn digest(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn language(file: &str) -> Option<Lang> {
-    Some(match file.rsplit_once('.')?.1 {
-        "ts" | "tsx" | "mts" | "cts" => "typescript",
-        "js" | "jsx" | "cjs" | "mjs" => "javascript",
-        "py" | "pyi" => "python",
-        "go" => "go",
-        "java" => "java",
-        "cs" => "csharp",
-        "php" => "php",
-        "rb" => "ruby",
-        "c" | "h" => "c",
-        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
-        "rs" => "rust",
-        _ => return None,
-    })
-}
 
 fn skip(name: &str) -> bool {
     name.starts_with('.')
@@ -317,7 +296,7 @@ pub fn capture(root: &Path) -> Result<Value, String> {
     let mut resolved = 0usize;
     for (file, (lang, text)) in &inv.sources {
         for import in extract::imports(text, lang)? {
-            let result = index.resolve(file, lang, &import, &inv);
+            let result = index.resolve(file, lang, &import, &inv.sources, &inv.go_roots);
             match result {
                 Ok(target) if target != file => {
                     resolved += 1;

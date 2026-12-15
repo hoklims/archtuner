@@ -1,6 +1,7 @@
 //! Collecte syntaxique sans expansion de macros ni exécution de code du dépôt.
-use super::{digest, Set};
+use super::fingerprint::digest;
 use quote::ToTokens;
+use std::collections::BTreeSet as Set;
 use syn::{
     spanned::Spanned,
     visit::{self, Visit},

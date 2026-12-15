@@ -1,7 +1,4 @@
-use super::{
-    lex::{tokens, Token},
-    Lang,
-};
+use super::lex::{tokens, Lang, Token};
 
 pub(super) struct Import {
     pub kind: &'static str,

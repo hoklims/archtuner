@@ -1,10 +1,10 @@
 use super::{
     cargo::{parent, relative, Package},
-    digest,
-    syntax::{Parts, Reference},
-    Map, Parsed, Set,
+    fingerprint::digest,
+    syntax::{Parsed, Parts, Reference},
 };
 use serde_json::{json, Value};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 type Facts<'a> = Map<String, &'a Parsed>;
 type Gap = (String, usize, &'static str);

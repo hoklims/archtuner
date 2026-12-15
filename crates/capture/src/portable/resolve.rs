@@ -1,7 +1,8 @@
 use super::{
     extract::{declared_package, Import},
-    Inventory, Lang, Map, Set,
+    lex::{language, Lang},
 };
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 pub(super) fn dir(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |t| t.0)
@@ -78,7 +79,8 @@ impl<'a> Index<'a> {
         file: &str,
         lang: Lang,
         import: &Import,
-        inv: &'a Inventory,
+        sources: &'a Map<String, (Lang, String)>,
+        go_roots: &Map<String, String>,
     ) -> Outcome<'a> {
         let spec = &import.path;
         if spec.is_empty() || spec.len() > 1024 {
@@ -87,7 +89,7 @@ impl<'a> Index<'a> {
         let parent = dir(file);
         let mut candidates = Set::new();
         let mut check = |p: String| {
-            if let Some((name, _)) = inv.sources.get_key_value(&p) {
+            if let Some((name, _)) = sources.get_key_value(&p) {
                 candidates.insert(name.as_str());
             }
         };
@@ -149,7 +151,7 @@ impl<'a> Index<'a> {
                     if let Some(name) = import.member.as_ref().filter(|n| *n != "*") {
                         let child = join(&m, name).ok_or("invalid_module")?;
                         for candidate in [format!("{child}.py"), format!("{child}/__init__.py")] {
-                            if inv.sources.contains_key(&candidate) {
+                            if sources.contains_key(&candidate) {
                                 has_submodule = true;
                                 check(candidate)
                             }
@@ -162,8 +164,7 @@ impl<'a> Index<'a> {
                 }
             }
             "go" => {
-                let (base, module) = inv
-                    .go_roots
+                let (base, module) = go_roots
                     .iter()
                     .filter(|(d, _)| d.is_empty() || file.starts_with(&(d.to_string() + "/")))
                     .max_by_key(|(d, _)| d.len())
@@ -183,7 +184,7 @@ impl<'a> Index<'a> {
                 match lang {
                     "ruby" if !path.ends_with(".rb") => check(format!("{path}.rb")),
                     "ruby" | "php" | "c" | "cpp"
-                        if super::language(&path.to_ascii_lowercase()).is_some_and(|l| {
+                        if language(&path.to_ascii_lowercase()).is_some_and(|l| {
                             l == lang || matches!((lang, l), ("cpp", "c") | ("c", "cpp"))
                         }) =>
                     {
@@ -226,7 +227,7 @@ impl<'a> Index<'a> {
                     module = join(&module, segment).ok_or("invalid_module")?;
                     let matches = [format!("{module}.rs"), format!("{module}/mod.rs")]
                         .into_iter()
-                        .filter(|f| inv.sources.contains_key(f))
+                        .filter(|f| sources.contains_key(f))
                         .collect::<Vec<_>>();
                     if !matches.is_empty() {
                         found = matches

@@ -1,5 +1,22 @@
 //! Small tokenizer for import declarations, not an AST or a syntax check.
-use super::Lang;
+pub(super) type Lang = &'static str;
+
+pub(super) fn language(file: &str) -> Option<Lang> {
+    Some(match file.rsplit_once('.')?.1 {
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "js" | "jsx" | "cjs" | "mjs" => "javascript",
+        "py" | "pyi" => "python",
+        "go" => "go",
+        "java" => "java",
+        "cs" => "csharp",
+        "php" => "php",
+        "rb" => "ruby",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
+        "rs" => "rust",
+        _ => return None,
+    })
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Token<'a> {

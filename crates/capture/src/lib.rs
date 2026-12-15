@@ -2,20 +2,17 @@
 //! Crédit du contrat : theshyfan et tt-a1i (MIT), voir README.md.
 //! Le dépôt analysé n'est jamais compilé ni exécuté.
 mod cargo;
+mod fingerprint;
 mod graph;
 pub mod portable;
 mod syntax;
 
+use fingerprint::digest;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs;
 use std::path::Path;
 use syntax::Parsed;
-
-fn digest(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 
 #[derive(Default)]
 pub struct CaptureCache {
