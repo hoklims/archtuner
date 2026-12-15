@@ -1,0 +1,274 @@
+{
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": "1.0"
+    },
+    "project": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 180,
+      "pattern": "^[a-zA-Z0-9._-]+$"
+    },
+    "horizon_days": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3650
+    },
+    "units": {
+      "const": "minute"
+    },
+    "cut_bp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    },
+    "lambda_bp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    },
+    "tail_bp": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "budget_min": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "minimum_gain_min": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "open_bp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    },
+    "rearm_bp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    },
+    "observations": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "cooldown_hours": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8760
+    },
+    "min_coverage_bp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    },
+    "depth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 64
+    },
+    "radius": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 64
+    },
+    "max_nodes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000000
+    },
+    "max_files": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "operators": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "share_rule",
+          "move_symbol",
+          "introduce_port",
+          "split_module",
+          "merge_modules",
+          "create_module"
+        ]
+      },
+      "maxItems": 6,
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180,
+            "pattern": "^[a-zA-Z0-9._-]+$"
+          },
+          "weight_bp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "good": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "bad": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "epsilon_bp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180,
+            "pattern": "^[a-zA-Z0-9._-]+$"
+          }
+        },
+        "required": [
+          "id",
+          "weight_bp",
+          "good",
+          "bad",
+          "epsilon_bp",
+          "unit"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 100,
+      "minItems": 1
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180,
+            "pattern": "^[a-zA-Z0-9._-]+$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "forbid_edge",
+              "forbid_path",
+              "acyclic",
+              "freeze",
+              "public_contract",
+              "unique_rule",
+              "metric_limit"
+            ]
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "invariant",
+              "terminal"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180,
+            "pattern": "^[a-zA-Z0-9._-]+$"
+          },
+          "parameters": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 180
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "phase",
+          "scope",
+          "parameters",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 100
+    },
+    "execution": {
+      "type": "string",
+      "enum": [
+        "advisory",
+        "isolated_patch"
+      ]
+    }
+  },
+  "required": [
+    "version",
+    "project",
+    "horizon_days",
+    "units",
+    "cut_bp",
+    "lambda_bp",
+    "tail_bp",
+    "budget_min",
+    "minimum_gain_min",
+    "open_bp",
+    "rearm_bp",
+    "observations",
+    "cooldown_hours",
+    "min_coverage_bp",
+    "depth",
+    "radius",
+    "max_nodes",
+    "max_files",
+    "operators",
+    "metrics",
+    "rules",
+    "execution"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "allOf": [
+    {
+      "anyOf": [
+        {
+          "properties": {
+            "cut_bp": {
+              "const": 0
+            }
+          }
+        },
+        {
+          "properties": {
+            "lambda_bp": {
+              "const": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

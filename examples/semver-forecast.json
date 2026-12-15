@@ -1,0 +1,27 @@
+{
+  "forecast_id": "estimated",
+  "domain_id": "local-graph-v1",
+  "intent_id": "maintain",
+  "horizon_days": 90,
+  "observed_only": true,
+  "ticket_family": "error",
+  "per_consumer_min": 0,
+  "per_edge_min": 12,
+  "per_cycle_min": 0,
+  "scenarios": [
+    {
+      "id": "small",
+      "mass_bp": 2500,
+      "frequency": {
+        "error": 10
+      }
+    },
+    {
+      "id": "regular",
+      "mass_bp": 7500,
+      "frequency": {
+        "error": 24
+      }
+    }
+  ]
+}

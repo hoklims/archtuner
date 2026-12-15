@@ -1,0 +1,127 @@
+{
+  "discover": false,
+  "actions": [
+    {
+      "id": "layout_signature",
+      "kind": "move_symbol",
+      "subject": "signature",
+      "targets": [
+        "crates__visual__graph"
+      ],
+      "files": [
+        "crates/visual/src/lib.rs",
+        "crates/visual/src/graph.rs",
+        "crates/visual/src/layout.rs"
+      ],
+      "remove_edges": [
+        [
+          "crates__visual__layout",
+          "crates__visual__lib"
+        ]
+      ],
+      "cost_min": 25,
+      "risk_min": 5,
+      "reviewed": false,
+      "evidence": [
+        "Only the graph owns edge weights and kinds. Move the display cap to layout."
+      ]
+    },
+    {
+      "id": "import_resolver",
+      "kind": "move_symbol",
+      "subject": "Lang",
+      "targets": [
+        "crates__capture__portable__lex",
+        "crates__capture__portable__resolve"
+      ],
+      "files": [
+        "crates/capture/src/portable.rs",
+        "crates/capture/src/portable/extract.rs",
+        "crates/capture/src/portable/lex.rs",
+        "crates/capture/src/portable/resolve.rs"
+      ],
+      "remove_edges": [
+        [
+          "crates__capture__portable__extract",
+          "crates__capture__portable"
+        ],
+        [
+          "crates__capture__portable__resolve",
+          "crates__capture__portable"
+        ],
+        [
+          "crates__capture__portable__lex",
+          "crates__capture__portable"
+        ]
+      ],
+      "add_edges": [
+        [
+          "crates__capture__portable",
+          "crates__capture__portable__lex"
+        ],
+        [
+          "crates__capture__portable__resolve",
+          "crates__capture__portable__lex"
+        ]
+      ],
+      "cost_min": 35,
+      "risk_min": 5,
+      "reviewed": false,
+      "evidence": [
+        "Keep the language definition by the lexer. Resolve against source and Go module maps directly."
+      ]
+    },
+    {
+      "id": "shared_fingerprint",
+      "kind": "split_module",
+      "subject": "digest",
+      "targets": [
+        "crates__capture__fingerprint"
+      ],
+      "files": [
+        "crates/capture/src/lib.rs",
+        "crates/capture/src/graph.rs",
+        "crates/capture/src/syntax.rs",
+        "crates/capture/src/portable.rs",
+        "crates/capture/src/fingerprint.rs"
+      ],
+      "create": {
+        "crates__capture__fingerprint": "crates/capture/src/fingerprint.rs"
+      },
+      "remove_edges": [
+        [
+          "crates__capture__syntax",
+          "crates__capture__lib"
+        ],
+        [
+          "crates__capture__graph",
+          "crates__capture__lib"
+        ]
+      ],
+      "add_edges": [
+        [
+          "crates__capture__lib",
+          "crates__capture__fingerprint"
+        ],
+        [
+          "crates__capture__graph",
+          "crates__capture__fingerprint"
+        ],
+        [
+          "crates__capture__syntax",
+          "crates__capture__fingerprint"
+        ],
+        [
+          "crates__capture__portable",
+          "crates__capture__fingerprint"
+        ]
+      ],
+      "cost_min": 25,
+      "risk_min": 5,
+      "reviewed": false,
+      "evidence": [
+        "Consolidate identical SHA-256 helpers, and import shared collection types directly."
+      ]
+    }
+  ]
+}

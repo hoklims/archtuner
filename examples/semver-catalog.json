@@ -1,0 +1,36 @@
+{
+  "actions": [
+    {
+      "id": "move_error",
+      "kind": "move_symbol",
+      "subject": "Error",
+      "targets": [
+        "error",
+        "parse"
+      ],
+      "files": [
+        "src/error.rs",
+        "src/parse.rs"
+      ],
+      "remove_edges": [
+        [
+          "error",
+          "parse"
+        ]
+      ],
+      "cost_min": 45,
+      "risk_min": 10,
+      "reviewed": true,
+      "evidence": [
+        "preserve_parse_reexport",
+        "semver_error_is_a_data_type"
+      ]
+    }
+  ],
+  "focus": [
+    "error"
+  ],
+  "discover": true,
+  "discovery_cost_min": 160,
+  "zone": "semver-error"
+}

@@ -1,0 +1,13 @@
+/target/
+**/target/
+*.sqlite*
+*.db
+*.log
+*.pdb
+*.exe
+**/__pycache__/
+.env
+.env.*
+.DS_Store
+/archtuner-report/
+.archtuner/local/

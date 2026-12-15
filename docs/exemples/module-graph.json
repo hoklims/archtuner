@@ -1,0 +1,185 @@
+{
+  "schema_version": 1,
+  "repository": {
+    "name": "shop",
+    "revision": "candidate43"
+  },
+  "grouping": {
+    "depth": 1,
+    "packageBoundaries": true,
+    "groups": []
+  },
+  "excluded": {
+    "roles": [
+      "test"
+    ],
+    "files": 0
+  },
+  "modules": [
+    {
+      "id": "shop",
+      "label": "shop",
+      "path": "src/shop.rs",
+      "files": 1,
+      "loc": 40,
+      "fanIn": 0,
+      "fanOut": 3,
+      "instability": 1,
+      "entry": [
+        "src/shop.rs"
+      ]
+    },
+    {
+      "id": "cart",
+      "label": "cart",
+      "path": "src/cart.rs",
+      "files": 1,
+      "loc": 28,
+      "fanIn": 1,
+      "fanOut": 1,
+      "instability": 0.5,
+      "entry": [
+        "src/cart.rs"
+      ]
+    },
+    {
+      "id": "order",
+      "label": "order",
+      "path": "src/order.rs",
+      "files": 1,
+      "loc": 30,
+      "fanIn": 1,
+      "fanOut": 1,
+      "instability": 0.5,
+      "entry": [
+        "src/order.rs"
+      ]
+    },
+    {
+      "id": "invoice",
+      "label": "invoice",
+      "path": "src/invoice.rs",
+      "files": 1,
+      "loc": 34,
+      "fanIn": 1,
+      "fanOut": 1,
+      "instability": 0.5,
+      "entry": [
+        "src/invoice.rs"
+      ]
+    },
+    {
+      "id": "discount",
+      "label": "discount",
+      "path": "src/discount.rs",
+      "files": 1,
+      "loc": 16,
+      "fanIn": 3,
+      "fanOut": 0,
+      "instability": 0,
+      "entry": [
+        "src/discount.rs"
+      ]
+    }
+  ],
+  "fileModules": {
+    "src/shop.rs": "shop",
+    "src/cart.rs": "cart",
+    "src/order.rs": "order",
+    "src/invoice.rs": "invoice",
+    "src/discount.rs": "discount"
+  },
+  "edges": [
+    {
+      "from": "shop",
+      "to": "cart",
+      "weight": 1,
+      "kinds": {
+        "import": 1
+      },
+      "evidence": [
+        {
+          "file": "src/shop.rs",
+          "line": 1,
+          "to": "src/cart.rs"
+        }
+      ]
+    },
+    {
+      "from": "shop",
+      "to": "order",
+      "weight": 1,
+      "kinds": {
+        "import": 1
+      },
+      "evidence": [
+        {
+          "file": "src/shop.rs",
+          "line": 2,
+          "to": "src/order.rs"
+        }
+      ]
+    },
+    {
+      "from": "shop",
+      "to": "invoice",
+      "weight": 1,
+      "kinds": {
+        "import": 1
+      },
+      "evidence": [
+        {
+          "file": "src/shop.rs",
+          "line": 3,
+          "to": "src/invoice.rs"
+        }
+      ]
+    },
+    {
+      "from": "cart",
+      "to": "discount",
+      "weight": 1,
+      "kinds": {
+        "import": 1
+      },
+      "evidence": [
+        {
+          "file": "src/cart.rs",
+          "line": 4,
+          "to": "src/discount.rs"
+        }
+      ]
+    },
+    {
+      "from": "order",
+      "to": "discount",
+      "weight": 1,
+      "kinds": {
+        "import": 1
+      },
+      "evidence": [
+        {
+          "file": "src/order.rs",
+          "line": 5,
+          "to": "src/discount.rs"
+        }
+      ]
+    },
+    {
+      "from": "invoice",
+      "to": "discount",
+      "weight": 1,
+      "kinds": {
+        "import": 1
+      },
+      "evidence": [
+        {
+          "file": "src/invoice.rs",
+          "line": 6,
+          "to": "src/discount.rs"
+        }
+      ]
+    }
+  ],
+  "unresolved": {}
+}

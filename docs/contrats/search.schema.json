@@ -1,0 +1,263 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 180,
+      "pattern": "^[a-zA-Z0-9._-]+$"
+    },
+    "domain_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 180,
+      "pattern": "^[a-zA-Z0-9._-]+$"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "OPTIMAL",
+        "FEASIBLE",
+        "INFEASIBLE",
+        "UNKNOWN"
+      ]
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "observe",
+        "refactor.propose",
+        "refactor.defer",
+        "compliance.review",
+        "policy.conflict",
+        "evidence.missing"
+      ]
+    },
+    "best": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "plan_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 180,
+              "pattern": "^[a-zA-Z0-9._-]+$"
+            },
+            "operations": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "share_rule",
+                      "move_symbol",
+                      "introduce_port",
+                      "split_module",
+                      "merge_modules",
+                      "create_module"
+                    ]
+                  },
+                  "subject": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 180,
+                    "pattern": "^[a-zA-Z0-9._-]+$"
+                  },
+                  "targets": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 180,
+                      "pattern": "^[a-zA-Z0-9._-]+$"
+                    },
+                    "maxItems": 32
+                  },
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 180
+                    },
+                    "maxItems": 128
+                  },
+                  "pre": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 180
+                    },
+                    "maxItems": 100
+                  },
+                  "post": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 180
+                    },
+                    "maxItems": 100
+                  }
+                },
+                "required": [
+                  "kind",
+                  "subject",
+                  "targets",
+                  "files",
+                  "pre",
+                  "post"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 64
+            },
+            "cost_min": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value_milli_min": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "drift_low_bp": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                },
+                "drift_high_bp": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                },
+                "coverage_bp": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                },
+                "hard": {
+                  "type": "string",
+                  "enum": [
+                    "pass",
+                    "fail",
+                    "unknown"
+                  ]
+                },
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 180,
+                    "pattern": "^[a-zA-Z0-9._-]+$"
+                  },
+                  "maxItems": 100
+                }
+              },
+              "required": [
+                "drift_low_bp",
+                "drift_high_bp",
+                "coverage_bp",
+                "hard",
+                "issues"
+              ],
+              "additionalProperties": false
+            },
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 180,
+                "pattern": "^[a-zA-Z0-9._-]+$"
+              },
+              "maxItems": 100
+            },
+            "scope": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 180
+              },
+              "maxItems": 128
+            }
+          },
+          "required": [
+            "plan_id",
+            "operations",
+            "cost_min",
+            "value_milli_min",
+            "target",
+            "checks",
+            "scope"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "gain_upper_milli_min": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "evaluated": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "admissible": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 180
+    },
+    "conflict": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 180,
+        "pattern": "^[a-zA-Z0-9._-]+$"
+      },
+      "maxItems": 100
+    }
+  },
+  "required": [
+    "snapshot_id",
+    "domain_id",
+    "status",
+    "decision",
+    "best",
+    "gain_upper_milli_min",
+    "evaluated",
+    "admissible",
+    "reason",
+    "conflict"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,24 @@
+{
+  "modules": [
+    {"id":"api", "min_size":1, "max_size":3},
+    {"id":"core", "min_size":1, "max_size":4},
+    {"id":"common", "min_size":2, "max_size":3, "opening_cost":4}
+  ],
+  "components": [
+    {"id":"http", "current":"api", "size":1, "move_cost":1, "frozen":true},
+    {"id":"pricing", "current":"core", "size":2, "move_cost":2, "frozen":true},
+    {"id":"round", "current":"api", "size":1, "move_cost":3},
+    {"id":"tax", "current":"api", "size":1, "move_cost":2, "allowed_modules":["api","core","common"]}
+  ],
+  "dependencies": [
+    {"from":"http", "to":"pricing", "cost":2},
+    {"from":"http", "to":"round", "cost":1},
+    {"from":"pricing", "to":"tax", "cost":8},
+    {"from":"pricing", "to":"round", "cost":5}
+  ],
+  "forbidden_edges":[["core","api"]],
+  "acyclic":true,
+  "budget":9,
+  "max_nodes":1000,
+  "pareto":true
+}

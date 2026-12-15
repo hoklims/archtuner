@@ -1,0 +1,56 @@
+{
+  "version": "1.0",
+  "project": "rust-local",
+  "horizon_days": 90,
+  "units": "minute",
+  "cut_bp": 2500,
+  "lambda_bp": 0,
+  "tail_bp": 10000,
+  "budget_min": 720,
+  "minimum_gain_min": 120,
+  "open_bp": 5000,
+  "rearm_bp": 3000,
+  "observations": 2,
+  "cooldown_hours": 168,
+  "min_coverage_bp": 10000,
+  "depth": 2,
+  "radius": 1,
+  "max_nodes": 500,
+  "max_files": 12,
+  "operators": [
+    "share_rule",
+    "move_symbol",
+    "introduce_port",
+    "split_module",
+    "merge_modules",
+    "create_module"
+  ],
+  "metrics": [
+    {
+      "id": "cycles_bp",
+      "weight_bp": 4500,
+      "good": 0,
+      "bad": 3000,
+      "epsilon_bp": 0,
+      "unit": "bp"
+    },
+    {
+      "id": "propagation_bp",
+      "weight_bp": 3500,
+      "good": 0,
+      "bad": 6500,
+      "epsilon_bp": 1000,
+      "unit": "bp"
+    },
+    {
+      "id": "max_fan_out",
+      "weight_bp": 2000,
+      "good": 1,
+      "bad": 10,
+      "epsilon_bp": 3000,
+      "unit": "count"
+    }
+  ],
+  "rules": [],
+  "execution": "advisory"
+}

@@ -1,0 +1,15 @@
+[package]
+name = "arch-capture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Local Rust source projection into the Archify module graph v1"
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde_json = "1"
+sha2 = "0.10.9"
+toml = "1"

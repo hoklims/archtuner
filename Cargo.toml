@@ -1,0 +1,50 @@
+[package]
+name = "archtuner"
+version = "0.2.0"
+license = "MIT"
+edition = "2024"
+publish = false
+default-run = "archtuner"
+repository = "https://github.com/hoklims/archtuner"
+readme = "README.md"
+keywords = ["architecture", "refactoring", "mcp", "dependency-graph"]
+categories = ["command-line-utilities", "development-tools"]
+description = "Local architecture planning, evidence and MCP service"
+
+[lib]
+name = "arch_engine"
+
+[[bin]]
+name = "archtuner"
+path = "src/main.rs"
+
+[workspace]
+resolver = "3"
+members = ["docs/reference","crates/*"]
+
+[dependencies]
+arch-capture = {path="crates/capture"}
+arch-search = {path="crates/search"}
+arch-protocol = {path="crates/protocol"}
+arch-visual = {path="crates/visual"}
+architecture_reference = { path = "docs/reference" }
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+serde_json_canonicalizer = "0.3.2"
+sha2 = "0.10.9"
+rusqlite = {version = "0.41.1", features = ["bundled"]}
+chrono = {version = "0.4.45", default-features = false,features=["std"]}
+syn = {version = "2",features=["full","visit","extra-traits"]}
+quote = "1"
+
+toml = "1"
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+overflow-checks = true
+strip = "symbols"
+
+
+[build-dependencies]
+sha2 = "0.10.9"

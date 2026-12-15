@@ -1,0 +1,27 @@
+{
+  "forecast_id": "fc1",
+  "horizon_days": 90,
+  "scenarios": [
+    {
+      "id": "main",
+      "mass_bp": 10000,
+      "frequency": {
+        "discount": 10,
+        "tax": 2
+      }
+    }
+  ],
+  "module_bit_order": [
+    "cart",
+    "order",
+    "invoice"
+  ],
+  "additional_copy_min": 60,
+  "setup_min": 180,
+  "connect_min": 120,
+  "previous_drift_bp": 5400,
+  "previous_source_id": "src41",
+  "source_id": "src42",
+  "intent_id": "maintain",
+  "domain_id": "toy25"
+}

@@ -1,0 +1,609 @@
+//! Recherche sur des transitions déclaratives du graphe, avec espace et preuve explicites.
+use crate::{J, R, evaluate::*, hash, model::*};
+use arch_search::{self as solver, Assessment, Check, Problem};
+use serde_json::json;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+
+fn available(raw: &J, base: &Graph, c: &Config, mode: &str, only_ticket: bool) -> R<Vec<Action>> {
+    let mut out = c.cat.actions.clone();
+    let f = &c.f;
+    if c.cat.discover {
+        // Une frontière potentielle est une hypothèse. Elle ne reçoit pas de bail d'écriture.
+        for (a, b) in &base.edges {
+            if !path(&base.edges, b, a) {
+                continue;
+            }
+            let suffix = hash("edge", &(a, b))[5..17].to_owned();
+            // Arête réciproque portant une seule référence importée. Déplacer la
+            // déclaration est une option à examiner, pas une preuve d'équivalence.
+            let fa = base.first_file(a);
+            let fb = base.first_file(b);
+            if base.edges.contains(&(b.clone(), a.clone()))
+                && raw["graph"]["edges"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| {
+                        e["from"] == *a
+                            && e["to"] == *b
+                            && e["weight"] == 1
+                            && e["kinds"]["import"] == 1
+                    })
+            {
+                let names = raw["public_api"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str()?.strip_prefix(&format!("{fb}::")))
+                    .filter_map(|sig| {
+                        let (name, kind) = sig.split_once(':')?;
+                        (ident(name)
+                            && matches!(
+                                kind.split(':').next(),
+                                Some("struct" | "enum" | "fn" | "type")
+                            ))
+                        .then_some(name)
+                    })
+                    .collect::<Vec<_>>();
+                if names.len() == 1
+                    && !out.iter().any(|op| {
+                        op.kind == "move_symbol"
+                            && op.subject == names[0]
+                            && op.remove_edges.contains(&(a.clone(), b.clone()))
+                    })
+                {
+                    out.push(Action {
+                        id: format!("generated.move.{suffix}"),
+                        kind: "move_symbol".into(),
+                        subject: names[0].into(),
+                        targets: vec![a.clone(), b.clone()],
+                        files: vec![fa.clone(), fb.clone()],
+                        remove_edges: vec![(a.clone(), b.clone())],
+                        cost_min: c.cat.discovery_cost_min,
+                        evidence: vec![
+                            "single_import_in_reciprocal_pair".into(),
+                            "check_symbol_and_reexport".into(),
+                        ],
+                        ..Action::default()
+                    });
+                }
+            }
+            // Fusion explicite de la source dans la destination, avec réécriture des
+            // consommateurs. Les cas de dépendances externes au rayon sont filtrés ensuite.
+            if a != b
+                && base.edges.contains(&(b.clone(), a.clone()))
+                && c.p.operators.iter().any(|op| op == "merge_modules")
+            {
+                let mut lost = vec![];
+                let mut replacement = Set::new();
+                let mut touched = Set::from([fa, fb]);
+                for (x, y) in &base.edges {
+                    if x != a && y != a {
+                        continue;
+                    }
+                    lost.push((x.clone(), y.clone()));
+                    touched.insert(base.first_file(x));
+                    let pair = (
+                        if x == a { b } else { x }.clone(),
+                        if y == a { b } else { y }.clone(),
+                    );
+                    if pair.0 != pair.1 && !base.edges.contains(&pair) {
+                        replacement.insert(pair);
+                    }
+                }
+                if touched.len() <= 128 && lost.len() + replacement.len() <= 99 {
+                    out.push(Action {
+                        id: format!("generated.merge.{suffix}"),
+                        kind: "merge_modules".into(),
+                        subject: a.clone(),
+                        targets: vec![b.clone()],
+                        files: touched.into_iter().collect(),
+                        remove_edges: lost,
+                        add_edges: replacement.into_iter().collect(),
+                        retire: vec![a.clone()],
+                        cost_min: c.cat.discovery_cost_min * 2,
+                        evidence: vec!["review_module_boundaries".into()],
+                        ..Action::default()
+                    });
+                }
+            }
+            let port = format!("port_{suffix}");
+            let file = format!("src/{port}.rs");
+            out.push(Action {
+                id: format!("invert_{port}"),
+                kind: "introduce_port".into(),
+                subject: b.clone(),
+                targets: vec![a.clone(), b.clone()],
+                cost_min: c.cat.discovery_cost_min,
+                files: vec![base.first_file(a), base.first_file(b), file.clone()],
+                create: Map::from([(port.clone(), file)]),
+                remove_edges: vec![(a.clone(), b.clone())],
+                add_edges: vec![(a.clone(), port.clone()), (b.clone(), port)],
+                evidence: vec!["cycle_confirmed".into(), "contract_requires_review".into()],
+                ..Action::default()
+            });
+            if out.len() > 512 {
+                return Err("LIMIT_EXCEEDED: narrow the catalogue or disable discovery".into());
+            }
+        }
+    }
+    let members = &f.module_bit_order;
+    if !members.is_empty() {
+        if members.len() < 2
+            || members.iter().collect::<Set<_>>().len() != members.len()
+            || members.iter().any(|m| !base.nodes.contains(m))
+        {
+            return Err("UNKNOWN_CONSUMERS".into());
+        }
+        let families: Set<_> = f
+            .scenarios
+            .iter()
+            .flat_map(|x| x.frequency.keys().cloned())
+            .collect();
+        for subject in families.iter().rev() {
+            if !c.cat.planned_families.is_empty() && !c.cat.planned_families.contains(subject) {
+                continue;
+            }
+            if only_ticket && f.ticket_family.as_ref().is_some_and(|id| id != subject) {
+                continue;
+            }
+            for mask in 1usize..(1 << members.len()) {
+                if mask.count_ones() < 2 {
+                    continue;
+                }
+                let subset = members
+                    .iter()
+                    .enumerate()
+                    .filter(|(pos, _)| mask & (1usize << pos) != 0)
+                    .map(|(_, m)| m.clone())
+                    .collect::<Vec<_>>();
+                let edges = subset
+                    .iter()
+                    .filter(|m| !base.edges.contains(&((*m).clone(), subject.clone())))
+                    .map(|m| (m.clone(), subject.clone()))
+                    .collect::<Vec<_>>();
+                if edges.is_empty() || subset.iter().any(|m| m == subject) {
+                    continue;
+                }
+                let mut files = subset
+                    .iter()
+                    .map(|m| base.first_file(m))
+                    .collect::<Vec<_>>();
+                let mut create = Map::new();
+                let file = base.first_file(subject);
+                if !base.nodes.contains(subject) {
+                    create.insert(subject.clone(), file.clone());
+                }
+                files.push(file);
+                out.push(Action {
+                    id: format!("generated.share.{subject}.{mask}"),
+                    kind: "share_rule".into(),
+                    subject: subject.clone(),
+                    targets: subset,
+                    files,
+                    create,
+                    add_edges: edges,
+                    cost_min: f.setup_min + f.connect_min * i64::from(mask.count_ones()),
+                    group: format!("share.{subject}"),
+                    evidence: vec!["check_semantic_equivalence".into()],
+                    ..Action::default()
+                });
+                if out.len() > 4096 {
+                    return Err("LIMIT_EXCEEDED: too many subsets".into());
+                }
+            }
+        }
+    }
+    let scope = base.neighborhood(&c.cat.focus, c.p.radius);
+    if mode != "bootstrap" && c.cat.focus.iter().any(|id| !base.nodes.contains(id)) {
+        return Err("UNKNOWN_FOCUS".into());
+    }
+    out.retain(|a| {
+        c.p.operators.contains(&a.kind)
+            && a.intent.as_ref().is_none_or(|x| x == &f.intent_id)
+            && (c.cat.focus.is_empty() || {
+                let changed = a
+                    .remove_edges
+                    .iter()
+                    .chain(&a.add_edges)
+                    .map(|(x, _)| x)
+                    .chain(&a.retire)
+                    .chain(a.files.iter().filter_map(|f| base.owners.get(f)))
+                    .filter(|m| base.nodes.contains(*m))
+                    .collect::<Vec<_>>();
+                (!changed.is_empty() || a.kind == "create_module")
+                    && changed.iter().all(|id| scope.contains(*id))
+            })
+            && (!only_ticket
+                || f.ticket_family
+                    .as_ref()
+                    .is_none_or(|s| &a.subject == s || a.touches().contains(s)))
+    });
+    let mut seen = Set::new();
+    out.retain(|a| {
+        a.files.iter().all(|f| relative(f))
+            && ident(&a.subject)
+            && a.targets.iter().all(|s| ident(s))
+            && a.add_edges
+                .iter()
+                .chain(&a.remove_edges)
+                .all(|(a, b)| a.len() + b.len() <= 164)
+    });
+    if out.iter().any(|a| !seen.insert(&a.id)) {
+        return Err("DUPLICATE_ACTION_ID".into());
+    }
+    Ok(out)
+}
+
+struct Domain<'a> {
+    ctx: EvaluationContext<'a>,
+    start: Evaluation,
+    ops: Vec<Action>,
+    admissible: Cell<usize>,
+    rejected: RefCell<Map<String, usize>>,
+}
+impl Domain<'_> {
+    fn at(&self, path: &[usize]) -> R<(Graph, Evaluation)> {
+        let mut g = self.ctx.base.clone();
+        for &i in path {
+            g = g.apply(&self.ops[i]).ok_or("INVALID_TRANSITION")?;
+        }
+        let e = self
+            .ctx
+            .evaluate(&g, &path.iter().map(|&i| &self.ops[i]).collect::<Vec<_>>())?;
+        Ok((g, e))
+    }
+    fn gate(&self, e: &Evaluation, path: &[usize]) -> (Check, Check, Vec<String>) {
+        let p = &self.ctx.cfg.p;
+        let mut pre = Check::Pass;
+        let mut term = Check::Pass;
+        let mut causes = vec![];
+        if !self.ctx.base.total && !self.ctx.cfg.f.observed_only {
+            term = Check::Unknown;
+            causes.push("incomplete_graph".to_string())
+        }
+        if path.iter().any(|&i| {
+            let a = &self.ops[i];
+            a.remove_edges
+                .iter()
+                .chain(&a.add_edges)
+                .map(|(x, _)| x)
+                .chain(&a.retire)
+                .any(|x| {
+                    self.ctx.base.nodes.contains(x)
+                        && !a
+                            .files
+                            .iter()
+                            .any(|f| self.ctx.base.owners.get(f) == Some(x))
+                })
+        }) {
+            pre = Check::Fail;
+            causes.push("undeclared_file".into())
+        }
+        let files = path
+            .iter()
+            .flat_map(|&i| self.ops[i].files.iter())
+            .collect::<Set<_>>();
+        if e.cost > p.budget_min {
+            pre = Check::Fail;
+            causes.push("budget_min".to_string())
+        }
+        if files.len() > p.max_files {
+            pre = Check::Fail;
+            causes.push("max_files".into())
+        }
+        for r in &p.rules {
+            let target = if !path.is_empty() && r.phase == "invariant" {
+                &mut pre
+            } else {
+                &mut term
+            };
+            if e.failures.contains(&r.id) {
+                *target = Check::Fail;
+                causes.push(r.id.clone())
+            } else if e.unknown.contains(&r.id) {
+                if *target != Check::Fail {
+                    *target = Check::Unknown
+                }
+                causes.push(r.id.clone())
+            }
+        }
+        if !path.is_empty() {
+            for m in &p.metrics {
+                let (lo, hi) = e.losses[&m.id];
+                let (before, high_before) = self.start.losses[&m.id];
+                if hi - before > m.epsilon_bp as i128 {
+                    if lo - high_before > m.epsilon_bp as i128 {
+                        term = Check::Fail
+                    } else if term != Check::Fail {
+                        term = Check::Unknown
+                    }
+                    causes.push(format!("epsilon.{}", m.id));
+                }
+            }
+        }
+        (pre, term, causes)
+    }
+}
+impl Problem for Domain<'_> {
+    type State = ();
+    fn root(&self) -> R<()> {
+        Ok(())
+    }
+    fn assess(&self, _: &(), path: &[usize]) -> R<Assessment> {
+        let (_, e) = self.at(path)?;
+        let (prefix, terminal, why) = self.gate(&e, path);
+        for cause in why {
+            *self.rejected.borrow_mut().entry(cause).or_default() += 1
+        }
+        let ok = prefix == Check::Pass && terminal == Check::Pass;
+        if ok {
+            self.admissible.set(self.admissible.get() + 1)
+        }
+        // Tous les coûts absolus sont positifs, les coûts déjà engagés sont irréversibles.
+        let committed: i128 = path
+            .iter()
+            .map(|&i| {
+                let a = &self.ops[i];
+                i128::from(
+                    *a.scenario_cost_min
+                        .values()
+                        .chain([&a.cost_min])
+                        .min()
+                        .unwrap(),
+                )
+            })
+            .sum();
+        let upper = (i128::from(e.worst_base) - committed)
+            .checked_mul(e.den)
+            .ok_or("NUMERIC_OVERFLOW")?;
+        Ok(Assessment {
+            prefix,
+            terminal,
+            upper: Some(upper),
+            value: ok.then_some(solver::Value {
+                gain: e.gain,
+                migration: e.cost.into(),
+                drift: e.high,
+                risk: e.risk.into(),
+            }),
+        })
+    }
+    fn actions(&self, _: &(), path: &[usize]) -> R<Vec<usize>> {
+        let mut graph = self.ctx.base.clone();
+        for &i in path {
+            graph = graph.apply(&self.ops[i]).ok_or("bad prefix")?;
+        }
+        let prior = path.iter().map(|&i| &self.ops[i]).collect::<Vec<_>>();
+        Ok(self
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| {
+                if path.contains(i)
+                    || prior.iter().any(|b| {
+                        (!a.group.is_empty() && b.group == a.group)
+                            || a.conflicts.contains(&b.id)
+                            || b.conflicts.contains(&a.id)
+                    })
+                    || !a
+                        .requires
+                        .iter()
+                        .all(|id| prior.iter().any(|p| &p.id == id))
+                {
+                    return false;
+                }
+                // Les familles synthétiques indépendantes commutent dans le profil sans contraintes de transition.
+                if a.id.starts_with("generated.share.")
+                    && self
+                        .ctx
+                        .cfg
+                        .p
+                        .rules
+                        .iter()
+                        .all(|r| r.kind == "public_contract" || r.phase == "terminal")
+                    && path
+                        .iter()
+                        .any(|&j| j > *i && self.ops[j].id.starts_with("generated.share."))
+                {
+                    return false;
+                }
+                graph.apply(a).is_some()
+            })
+            .map(|(i, _)| i)
+            .collect())
+    }
+    fn apply(&self, _: &(), _: &[usize], _: usize) -> R<()> {
+        Ok(())
+    }
+}
+pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: bool) -> R<J> {
+    let base = Graph::from_snapshot(raw)?;
+    let ctx = EvaluationContext {
+        cfg: c,
+        raw,
+        base: &base,
+        at,
+    };
+    let start = ctx.evaluate(&base, &[])?;
+    let urgent = !start.failures.is_empty();
+    let ticket = mode == "ticket" && !ready && !urgent;
+    let ticket_missing = ticket
+        && c.f.ticket_family.as_ref().is_none_or(|s| {
+            !c.f.scenarios
+                .iter()
+                .all(|row| row.frequency.get(s).is_some_and(|freq| *freq > 0))
+        });
+    let ops = available(raw, &base, c, mode, ticket)?;
+    let domain_id = hash(
+        "domain",
+        &json!([c.f.domain_id, mode, c.p.depth, c.p.radius, &ops]),
+    );
+    let d = Domain {
+        ctx,
+        start,
+        ops,
+        admissible: Cell::new(0),
+        rejected: RefCell::new(Map::new()),
+    };
+    let limit = budget.min(c.p.max_nodes);
+    if limit == 0 {
+        return Err("INVALID_BUDGET".into());
+    }
+    let r = solver::search(
+        &d,
+        solver::Limits {
+            max_depth: c.p.depth,
+            max_nodes: limit,
+            pareto: true,
+        },
+        || false,
+    )?;
+    let mut best = J::Null;
+    let mut target = J::Null;
+    let mut details = J::Null;
+    let mut first = J::Null;
+    let mut executable = false;
+    let mut chosen = vec![];
+    let mut value_ok = false;
+    let mut selected = J::Null;
+    let sid = c.snapshot_at(raw, at);
+    if let Some(b) = &r.best {
+        let (end, e) = d.at(&b.path)?;
+        let actions = b.path.iter().map(|&i| d.ops[i].clone()).collect::<Vec<_>>();
+        let pid = hash("p", &json!([sid, domain_id, mode, limit, actions, ready]));
+        let scope = actions
+            .iter()
+            .flat_map(|a| a.files.iter())
+            .collect::<Set<_>>();
+        let checks = vec![
+            "compile",
+            "tests",
+            "public_api",
+            "whole_graph",
+            "scope",
+            "reevaluate",
+        ];
+        best = json!({"plan_id":pid,"operations":actions.iter().map(Action::wire).collect::<Vec<_>>(),
+ "cost_min":e.cost,"value_milli_min":down(e.gain,e.den)?,"target":e.score,"checks":checks,"scope":scope});
+        target = end.export(&raw["graph"]);
+        details = json!({"id":pid,"metrics":e.details,"scenarios":e.money,"gain_numerator":e.gain.to_string(),"gain_denominator":e.den.to_string()});
+        let min_gain = e
+            .den
+            .checked_mul(c.p.minimum_gain_min.into())
+            .ok_or("NUMERIC_OVERFLOW")?;
+        if !actions.is_empty() {
+            value_ok = e.gain >= min_gain && e.gain > 0;
+            let (fg, fe) = d.at(&b.path[..1])?;
+            let (pre, terminal, _) = d.gate(&fe, &b.path[..1]);
+            let act = &actions[0];
+            executable = actions.iter().all(|a| a.reviewed)
+                && act.files.iter().all(|f| {
+                    f.ends_with(".rs")
+                        && !f.starts_with("tests/")
+                        && !f.ends_with("/build.rs")
+                        && f != "build.rs"
+                })
+                && pre == Check::Pass
+                && terminal == Check::Pass
+                && fe.gain >= min_gain
+                && fe.gain > 0
+                && fe.score["coverage_bp"].as_u64().unwrap_or(0) >= u64::from(c.p.min_coverage_bp)
+                && raw["coverage"]["syntax_complete"] == true
+                && base.complete
+                && base.api
+                && !d.start.details["rules"]
+                    .as_array()
+                    .is_some_and(|rules| rules.iter().any(|r| !r["exception"].is_null()))
+                && (base.total || c.f.observed_only);
+            first = json!({"operation":act,"expected_graph":fg.export(&raw["graph"]),"value_milli_min":down(fe.gain,fe.den)?,"score":fe.score});
+        }
+        chosen = actions.iter().map(|a| a.id.clone()).collect();
+        selected = json!(actions);
+    }
+    let (decision, reason) = if ticket_missing {
+        (
+            "evidence.missing",
+            "Le ticket doit être identifié et compté dans chaque scénario.",
+        )
+    } else if r.status == solver::Status::Infeasible {
+        (
+            "policy.conflict",
+            "Aucun plan admissible dans le domaine déclaré.",
+        )
+    } else if r.status == solver::Status::Unknown
+        || !d.start.unknown.is_empty()
+        || d.start.score["coverage_bp"].as_u64().unwrap_or(0) < u64::from(c.p.min_coverage_bp)
+    {
+        (
+            "evidence.missing",
+            "Les observations ne suffisent pas à établir la faisabilité.",
+        )
+    } else if urgent {
+        (
+            "compliance.review",
+            "Une obligation violée impose une revue de la réparation.",
+        )
+    } else if mode == "bootstrap" {
+        (
+            "compliance.review",
+            "La création d’une architecture demande une décision explicite.",
+        )
+    } else if mode != "ticket" && !ready {
+        ("observe", "La dérive n’est pas encore persistante.")
+    } else if r.status != solver::Status::Optimal {
+        (
+            "refactor.defer",
+            "Recherche partielle, aucun mandat automatique.",
+        )
+    } else if !value_ok {
+        (
+            "refactor.defer",
+            "Le gain est insuffisant après migration et risque.",
+        )
+    } else if !executable || c.p.execution != "isolated_patch" {
+        (
+            "compliance.review",
+            "Proposition consultative, équivalence ou automatisation à approuver.",
+        )
+    } else {
+        (
+            "refactor.propose",
+            "Le premier lot vérifiable respecte les contraintes et le seuil de gain.",
+        )
+    };
+    let denom = d.start.den;
+    let conflicts = if r.status == solver::Status::Infeasible {
+        d.rejected
+            .borrow()
+            .keys()
+            .take(100)
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
+    let search = json!({"snapshot_id":sid,"domain_id":domain_id,"status":r.status,"decision":decision,"best":best,
+ "gain_upper_milli_min":r.upper.map(|g|up(g,denom)).transpose()?,"evaluated":r.nodes,"admissible":d.admissible.get(),"reason":reason,"conflict":conflicts});
+    let front=r.frontier.iter().take(250).map(|b|json!({"actions":b.path.iter().map(|&i|&d.ops[i].id).collect::<Vec<_>>(),"gain_numerator":b.value.gain.to_string(),"cost_min":b.value.migration,"risk_min":b.value.risk,"drift_n":b.value.drift})).collect::<Vec<_>>();
+    let proof = json!({"evaluated_at_s":at,"stop":r.stop,"pruned":r.pruned,"unknown":r.unknown,"limit":limit,"ready":ready,"mode":mode,"domain_size":d.ops.len(),"catalogue":d.ops.iter().map(|a|json!({"id":a.id,"kind":a.kind,"reviewed":a.reviewed})).collect::<Vec<_>>(),"actions":chosen,
+ "bound_numerators":[r.lower.map(|x|x.to_string()),r.upper.map(|x|x.to_string())],"regret_milli_min":r.regret.map(|x|up(x,denom)).transpose()?,
+ "denominator":denom.to_string(),"rejections":d.rejected.into_inner(),"pareto":front,"front_count":r.frontier.len(),"front_complete":r.pareto_complete&&r.frontier.len()<=250,
+ "observed":d.start.details,"target":details});
+    let decision_id = hash(
+        "d",
+        &json!([
+            &search,
+            &proof["mode"],
+            ready,
+            &proof["rejections"],
+            &proof["limit"],
+            &proof["stop"],
+            &proof["observed"]
+        ]),
+    );
+    Ok(
+        json!({"search":search,"decision_id":decision_id,"proof":proof,"first":first,"chosen":selected,"target_graph":target}),
+    )
+}

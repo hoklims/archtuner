@@ -1,0 +1,258 @@
+use super::{
+    lex::{tokens, Token},
+    Lang,
+};
+
+pub(super) struct Import {
+    pub kind: &'static str,
+    pub line: usize,
+    pub path: String,
+    pub member: Option<String>,
+}
+fn add(out: &mut Vec<Import>, line: usize, kind: &'static str, path: Option<&str>) {
+    out.push(Import {
+        kind,
+        line,
+        path: path.unwrap_or("").to_string(),
+        member: None,
+    });
+}
+fn word<'a>(v: &[Token<'a>], i: usize) -> &'a str {
+    v.get(i).map_or("", |t| t.word())
+}
+fn literal<'a>(v: &[Token<'a>], i: usize) -> Option<&'a str> {
+    v.get(i)?.literal()
+}
+fn ident(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn javascript(v: &[Token], out: &mut Vec<Import>) {
+    for (i, t) in v.iter().enumerate() {
+        let w = t.word();
+        if !matches!(w, "import" | "export" | "require") || i > 0 && word(v, i - 1) == "." {
+            continue;
+        }
+        let next = word(v, i + 1);
+        if w != "export" && next == "(" {
+            let path = if matches!(word(v, i + 3), ")" | ",") {
+                literal(v, i + 2)
+            } else {
+                None
+            };
+            add(
+                out,
+                t.line,
+                if w == "require" { "require" } else { "dynamic" },
+                path,
+            );
+            continue;
+        }
+        if w == "require" || next == "." {
+            continue;
+        }
+        if w == "import" && v.get(i + 1).is_some_and(|t| t.quoted) {
+            add(out, t.line, "side_effect", literal(v, i + 1));
+            continue;
+        }
+        if w == "export" && !matches!(next, "type" | "{" | "*") {
+            continue;
+        }
+        let mut depth = 0usize;
+        for j in i + 1..v.len().min(i + 512) {
+            match word(v, j) {
+                ";" | "import" | "export" | "=" if depth == 0 => break,
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                "from" if depth == 0 && v.get(j + 1).is_some_and(|q| q.quoted) => {
+                    let kind = if next == "type" {
+                        "type"
+                    } else if w == "export" {
+                        "reexport"
+                    } else {
+                        "import"
+                    };
+                    add(out, t.line, kind, literal(v, j + 1));
+                    break;
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+fn python(v: &[Token], out: &mut Vec<Import>) {
+    // Consume logical lines, keeping multiline parenthesized imports together.
+    let mut i = 0;
+    while i < v.len() {
+        let t = v[i];
+        if !matches!(t.word(), "from" | "import")
+            || (i > 0 && v[i - 1].line == t.line && !matches!(word(v, i - 1), ";" | ":"))
+        {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        let mut depth = 0usize;
+        while end < v.len() && end - i < 4096 {
+            if depth == 0
+                && (word(v, end) == ";"
+                    || (v[end].line > v[end - 1].line && word(v, end - 1) != "\\"))
+            {
+                break;
+            }
+            match word(v, end) {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => (),
+            }
+            end += 1;
+        }
+        let from = t.word() == "from";
+        let mut j = i + 1;
+        let mut module = String::new();
+        if from {
+            while j < end && word(v, j) != "import" {
+                if ident(word(v, j)) || word(v, j) == "." {
+                    module.push_str(word(v, j))
+                }
+                j += 1;
+            }
+            if j >= end || module.is_empty() || module.len() > 1024 {
+                add(out, t.line, "from", None);
+                i = end;
+                continue;
+            }
+            j += 1;
+        }
+        while j < end {
+            if !ident(word(v, j)) && word(v, j) != "*" {
+                j += 1;
+                continue;
+            }
+            let mut item = word(v, j).to_string();
+            j += 1;
+            while j + 1 < end && word(v, j) == "." && ident(word(v, j + 1)) {
+                item.push('.');
+                item.push_str(word(v, j + 1));
+                j += 2
+            }
+            if word(v, j) == "as" {
+                j += 2
+            }
+            if from {
+                out.push(Import {
+                    line: t.line,
+                    kind: "from",
+                    path: module.clone(),
+                    member: Some(item),
+                });
+            } else {
+                add(out, t.line, "import", Some(&item))
+            }
+        }
+        i = end;
+    }
+}
+
+fn dotted(v: &[Token], mut i: usize) -> String {
+    let mut name = String::new();
+    while i < v.len() && name.len() < 1024 {
+        let w = word(v, i);
+        if !ident(w) && !matches!(w, "." | "*") {
+            break;
+        }
+        name.push_str(w);
+        i += 1;
+    }
+    name
+}
+
+pub(super) fn declared_package(text: &str, lang: Lang) -> Result<Option<String>, String> {
+    let v = tokens(text, lang)?;
+    let marker = if lang == "java" {
+        "package"
+    } else {
+        "namespace"
+    };
+    Ok(v.iter()
+        .position(|t| t.word() == marker)
+        .map(|i| dotted(&v, i + 1))
+        .filter(|n| !n.is_empty()))
+}
+
+pub(super) fn imports(text: &str, lang: Lang) -> Result<Vec<Import>, String> {
+    let v = tokens(text, lang)?;
+    let mut out = vec![];
+    match lang {
+        "javascript" | "typescript" => javascript(&v, &mut out),
+        "python" => python(&v, &mut out),
+        _ => {
+            for (i, t) in v.iter().enumerate() {
+                let w = t.word();
+                let next = word(&v, i + 1);
+                match (lang, w) {
+                    ("go", "import") => {
+                        let group = next == "(";
+                        for p in v.iter().skip(i + 1).take(2048) {
+                            if p.word() == ")" || (!group && p.line != t.line) {
+                                break;
+                            }
+                            if p.quoted {
+                                add(&mut out, p.line, "go", p.literal());
+                                if !group {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ("java", "import") | ("csharp", "using") if next != "(" => {
+                        let j = i + 1 + usize::from(next == "static");
+                        let j = if word(&v, j + 1) == "=" { j + 2 } else { j };
+                        let name = dotted(&v, j);
+                        if !name.is_empty() {
+                            add(&mut out, t.line, "namespace", Some(&name))
+                        }
+                    }
+                    ("c" | "cpp", "include") if i > 0 && word(&v, i - 1) == "#" => {
+                        add(&mut out, t.line, "include", literal(&v, i + 1))
+                    }
+                    ("php", "include" | "include_once" | "require" | "require_once") => {
+                        let j = i + 1 + usize::from(next == "(");
+                        let path = if word(&v, j) == "__DIR__" && word(&v, j + 1) == "." {
+                            literal(&v, j + 2).and_then(|s| s.strip_prefix('/'))
+                        } else {
+                            literal(&v, j)
+                        };
+                        add(&mut out, t.line, "include", path)
+                    }
+                    ("ruby", "require_relative") => add(
+                        &mut out,
+                        t.line,
+                        "relative",
+                        literal(&v, i + 1 + usize::from(next == "(")),
+                    ),
+                    ("rust", "mod") if ident(next) && word(&v, i + 2) == ";" => {
+                        add(&mut out, t.line, "module", Some(next))
+                    }
+                    ("rust", "use") => {
+                        let mut j = i + 1;
+                        let mut path = String::new();
+                        while j < v.len() && path.len() < 1024 {
+                            let key = word(&v, j);
+                            if key == "as" || !(ident(key) || key == "::") {
+                                break;
+                            }
+                            path.push_str(key);
+                            j += 1;
+                        }
+                        add(&mut out, t.line, "use", Some(path.trim_end_matches("::")))
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    Ok(out)
+}

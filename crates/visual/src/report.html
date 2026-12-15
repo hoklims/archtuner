@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; base-uri 'none'; form-action 'none'">
+<title>Architecture · Carte des dépendances</title>
+<script>
+try{const theme=localStorage.getItem('archify-theme');document.documentElement.dataset.theme=['light','dark'].includes(theme)?theme:matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'}catch{}
+</script>
+<style id="palette">
+/* Archify 2.6.0 · tt-a1i / Cocoon AI · palette, masques et flèches adaptés */
+:root,[data-theme="dark"]{color-scheme:dark;--bg:#08111f;--mask:#101e31;--grid:#24374d;--stroke:#36506c;--text:#edf5ff;--muted:#a2b6ce;--accent:#69e8c1;--tint:#143d3b;--cycle:#ffb154;--added:#65e8a9;--removed:#ff8c9f;--changed:#bbabff;--arrow:#7899bf}
+[data-theme="light"]{color-scheme:light;--bg:#f4f7fb;--mask:#fff;--grid:#dce5ef;--stroke:#b4c6da;--text:#152942;--muted:#48627d;--accent:#006951;--tint:#dff7ef;--cycle:#a44d00;--added:#097846;--removed:#bd2448;--changed:#683ac1;--arrow:#5d7da2}
+svg{font-family:"Cascadia Mono",Consolas,monospace}
+.basic{--ink:var(--arrow)}.cycle{--ink:var(--cycle)}.added{--ink:var(--added)}.removed{--ink:var(--removed)}.changed{--ink:var(--changed)}
+marker path{fill:var(--ink)}.arc{stroke-width:1.75;stroke:var(--ink);fill:none;stroke-linejoin:round}.arc.removed{stroke-dasharray:6 5}
+.node{cursor:pointer;outline:none}.c-mask{fill:var(--mask)}.c-backend{stroke:var(--ink);fill:transparent;stroke-width:1.3}
+.node:hover .c-backend,.node:focus .c-backend,.active .c-backend{fill:var(--tint);stroke:var(--accent);stroke-width:2.6}
+.node .label{font-weight:600;fill:var(--text);font-size:12px}.status{font-size:10px;font-weight:700;letter-spacing:.9px;fill:var(--ink)}
+.active .status,.node.basic .status{fill:var(--accent)}.numbers{fill:var(--muted);font-size:10.5px}
+.faded{opacity:.17}.faded:hover,.faded:focus{opacity:1}.arc.hot{stroke-width:2.6}
+</style>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;max-width:1640px;padding:24px clamp(14px,3vw,54px);font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--text)}
+header,nav,.row,.summary,.toolbar,footer{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+header,footer,.row{justify-content:space-between}header{margin-bottom:20px}
+h1,h2,p{margin:0}h1{font-size:clamp(22px,3.2vw,34px);line-height:1.25;letter-spacing:-.04em}h2{font-size:22px;letter-spacing:-.02em}
+small,.mono,code,#revision,.eyebrow{font-family:"Cascadia Mono",Consolas,monospace;font-size:12px}
+.eyebrow{display:block;color:var(--accent);font-weight:700;letter-spacing:.12em;text-transform:uppercase;font-size:11px;margin-bottom:6px}
+button,select,input{font:inherit;font-weight:500;min-height:36px;border-radius:8px;background:var(--mask);border:1px solid var(--stroke);color:var(--text);padding:6px 12px;max-width:100%}
+button,select{cursor:pointer}button:hover,select:hover,input:hover,button[aria-pressed=true]{background:var(--tint);border-color:var(--accent);color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.summary{gap:16px;margin:12px 0 16px;color:var(--muted)}.summary b{font-size:20px;font-variant-numeric:tabular-nums;color:var(--text);margin-right:4px}
+.board{display:grid;grid-template-columns:minmax(0,1fr) clamp(274px,24vw,365px);border:1px solid var(--stroke);border-radius:16px;background:var(--mask);overflow:hidden}
+.main{min-width:0}.toolbar{padding:12px;border-bottom:1px solid var(--grid);justify-content:space-between}.toolbar>div{display:flex;flex-wrap:wrap;gap:5px}
+.toolbar input{width:180px}.toolbar button{font-size:13px;padding:5px 10px}
+#stage{position:relative;background:radial-gradient(var(--grid) .85px,transparent 1px) 0 0/19px 19px var(--bg);height:clamp(360px,57vh,780px);cursor:grab;overflow:hidden}
+#stage.dragging{cursor:grabbing}.canvas{width:100%;height:100%;touch-action:none;display:block;user-select:none}#map1{display:none}
+.legend,footer,.sub,#revision,details{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.legend{padding:12px 15px;border-top:1px solid var(--grid);display:flex;gap:15px;flex-wrap:wrap}
+.legend strong{color:var(--ink)}.legend .basic{margin-right:auto}.legend strong:before{content:"━ ";font-weight:700}
+aside{border-left:1px solid var(--grid);padding:18px;min-width:0;overflow:auto;max-height:calc(clamp(360px,57vh,780px) + 116px);overflow-wrap:anywhere}
+aside h3{margin:17px 0 5px;font-weight:600;font-size:13px}aside code{color:var(--muted)}aside .facts{border-block:1px solid var(--grid);margin:14px 0;padding:12px 0}
+aside .facts b{color:var(--accent);font-size:19px}aside button{display:block;text-align:left;width:100%;margin:5px 0;white-space:normal;overflow-wrap:anywhere}
+aside button small{display:block;font-size:11px;color:var(--muted);margin-top:4px}aside .warning, #delta.warning{color:var(--cycle)}
+.sub{margin-top:5px}#delta{font-size:13px;color:var(--muted);margin-bottom:12px}#revision{font-family:Consolas,monospace}
+#help{margin:10px 0 20px;font-size:13px;color:var(--muted)}details{border-top:1px solid var(--grid);padding:12px 0}summary{cursor:pointer;font-weight:600}details p{max-width:102ch;padding-top:6px}
+footer{margin-top:12px;padding-top:12px;border-top:1px solid var(--grid)}
+@media(max-width:850px){.board{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid var(--grid);max-height:none}.toolbar input{width:100%}.toolbar>div:first-child{width:100%}#stage{height:clamp(300px,50vh,580px)}.summary{gap:10px;font-size:12px}.summary b{font-size:16px}button{padding:6px 10px}body{padding-top:16px}}
+@media print{button,select,input,.toolbar,#help{display:none}.board{display:block}aside{max-height:none}.canvas{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header>
+<div><span class="eyebrow">01 / Structure du dépôt</span><h1>Carte des dépendances</h1></div>
+<nav aria-label="Export et affichage">
+<button id="theme">Thème clair</button>
+<button id="saveSvg">Exporter en SVG</button><button id="saveJson">JSON Archify</button>
+</nav></header>
+<div class="row"><nav id="switcher" aria-label="Version"><button id="base">Observé</button><button id="next">Cible</button></nav><span id="revision"></span></div>
+<div class="summary" id="summary"></div>
+<p id="delta"></p>
+<div class="board">
+<div class="main">
+<div class="toolbar">
+<div><input id="query" type="search" aria-label="Trouver un module" placeholder="Filtrer les modules">
+<select id="mode" aria-label="Mise en évidence">
+<option value="all">Tous les liens</option><option value="neighbors">Voisins directs</option><option value="impact">Impact transitif</option><option value="cycles">Cycles</option><option value="changes">Écarts</option>
+</select></div>
+<div><button id="less" aria-label="Zoom arrière">−</button><button id="fit">Cadrer</button><button id="more" aria-label="Zoom avant">+</button></div>
+</div>
+<div id="stage"><!--ARCH-SVG--></div>
+<div class="legend"><span class="basic">A → B signifie « A utilise B »</span><strong class="cycle">Cycle</strong><strong class="added">Ajout</strong><strong class="removed">Retrait</strong><strong class="changed">Modification</strong></div>
+</div>
+<aside id="inspector" aria-live="polite"></aside>
+</div>
+<p id="help">Sélectionnez un module pour remonter aux sources. Utilisez la molette pour zoomer et faites glisser le fond pour déplacer la carte. ↓ Entrants · ↑ Sortants.</p>
+<details open><summary>Portée de l’analyse et limites</summary>
+<p id="limits"></p>
+<p>L’impact compte les autres modules qui dépendent directement ou indirectement du module sélectionné. Les cycles et l’impact portent sur le graphe fourni en entier. La carte privilégie les écarts, les cycles et les modules les plus connectés. Les témoins de chaque lien sont des exemples, limités à cinq. Un relevé vide de liens non résolus ne garantit pas une analyse exhaustive.</p>
+<p>La comparaison associe les mêmes identifiants. Un identifiant remplacé apparaît comme un retrait et un ajout. Un changement de chemin à identifiant stable indique un déplacement. Les modifications de lien portent sur le poids ou les catégories. Une cible reste une hypothèse tant que le code et son comportement n’ont pas été vérifiés.</p></details>
+<footer><span>Rendu Rust local · Archify 2.6.0 de tt-a1i, d’après Cocoon AI</span><span>Code Analysis v1 · theshyfan et tt-a1i</span></footer>
+<noscript>Activez JavaScript pour explorer les données ou exporter la carte. Le dessin initial reste visible.</noscript>
+<script id="facts" type="application/json"><!--ARCH-DATA--></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const {views,comparable}=JSON.parse($('facts').textContent);
+const names={added:'ajout',removed:'retrait',moved:'déplacement',changed:'modification'};
+let side=0,focusId='',box,drag;
+const current=()=>views[side],canvas=()=>$('map'+side);
+function add(parent,tag,text,cls=''){
+  const el=document.createElement(tag);el.className=cls;el.textContent=text;parent.appendChild(el);return el;
+}
+function button(parent,label,fn){const b=add(parent,'button',label);b.onclick=fn;return b}
+function choose(id){
+  focusId=id;$('query').value='';show();
+}
+function matches(n,q){return [n.id,n.label,n.path].some(s=>s.toLowerCase().includes(q))}
+function show(){
+  const v=current(),map=canvas(),q=$('query').value.trim().toLowerCase(),mode=$('mode').value;
+  const byId=new Map(v.nodes.map(n=>[n.id,n]));
+  const n=byId.get(focusId)||v.nodes[0];focusId=n.id;
+  const nearby=e=>e.from===n.id||e.to===n.id;
+  const visible=new Set(),impact=new Set(n.highlight.concat(n.id));
+  const arcs=map.querySelectorAll('.arc');
+  v.links.forEach((e,i)=>{
+    const active=mode==='all'||(mode==='cycles'&&e.cycle)||(mode==='impact'&&impact.has(e.from)&&impact.has(e.to))||(mode==='neighbors'&&nearby(e))||(mode==='changes'&&e.state);
+    if(active){visible.add(e.from);visible.add(e.to)}
+    arcs[i].classList.toggle('faded',!active||(!matches(byId.get(e.from),q)&&!matches(byId.get(e.to),q)));
+    arcs[i].classList.toggle('hot',nearby(e));
+  });
+  const nodes=map.querySelectorAll('.node');
+  let count=0;
+  v.nodes.forEach((m,i)=>{
+    const active=mode==='all'||visible.has(m.id)||(mode==='neighbors'&&m.id===n.id)||(mode==='impact'&&impact.has(m.id))||(mode==='cycles'&&m.cycle)||(mode==='changes'&&m.state);
+    const hit=active&&matches(m,q);if(hit)count++;
+    nodes[i].classList.toggle('faded',!hit);nodes[i].classList.toggle('active',n.id===m.id);
+    nodes[i].setAttribute('aria-pressed',String(n.id===m.id));
+    nodes[i].onclick=()=>choose(m.id);nodes[i].onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();choose(m.id)}};
+  });
+  const pane=$('inspector');pane.replaceChildren();
+  if(mode!=='all'||q)add(pane,'p',count+' module(s) surligné(s) sur '+v.nodes.length,'sub');
+  if(q){
+    const found=v.nodes.filter(m=>matches(m,q));
+    found.forEach(m=>button(pane,m.label+' · '+m.id,()=>choose(m.id)));
+    if(!found.length)add(pane,'p','Aucun résultat dans la vue.','warning');
+    return;
+  }
+  add(pane,'span','Module sélectionné','eyebrow');add(pane,'h2',n.label);add(pane,'code',n.path||n.id);
+  add(pane,'p',n.id+' · '+n.files+' fichier(s) · '+n.loc+' lignes','sub');
+  if(n.state)add(pane,'p',names[n.state]+(n.state==='moved'?' · autre chemin '+n.otherPath:''),'warning');
+  if(n.cycle)add(pane,'p','↻ Appartient à un cycle','warning');
+  const stats=add(pane,'div','','facts');
+  add(stats,'b',n.impact+' / '+(v.modules-1));add(stats,'p','autres modules potentiellement touchés');
+  button(stats,'Voir l’impact transitif',()=>{$('mode').value='impact';show()});
+  for(const [field,title,total] of [['to','Utilisé par',n.fanIn],['from','Dépend de',n.fanOut]]){
+    add(pane,'h3',title+' · '+total);
+    const items=v.links.filter(e=>e[field]===n.id&&e.from!==e.to);
+    items.forEach(e=>{
+      const neighbor=field==='to'?e.from:e.to;
+      const b=button(pane,byId.get(neighbor).label+' →',()=>choose(neighbor));
+      add(b,'small',(names[e.state]?names[e.state]+' · ':'')+e.kinds.join(', ')+' × '+e.weight);
+      e.evidence.forEach(s=>add(b,'small',s.file+' · ligne '+s.line+' → '+s.to));
+    });
+    if(items.length<total)add(pane,'p',(total-items.length)+' lien(s) hors de la vue.','sub');
+  }
+  if(v.links.some(e=>e.from===n.id&&e.to===n.id))add(pane,'p','Boucle locale exclue des degrés.','sub');
+  add(pane,'h3','Points d’entrée');n.entry.forEach(path=>add(pane,'p',path,'mono'));
+  pane.scrollTop=0;
+}
+function select(i){
+  side=i;
+  const v=current();
+  views.forEach((_,j)=>{$('map'+j).style.display=i===j?'block':'none'});
+  $('base').setAttribute('aria-pressed',String(i===0));$('next').setAttribute('aria-pressed',String(i===1));
+  $('revision').textContent=v.name+' / '+v.revision;
+  $('summary').replaceChildren();
+  for(const [num,label] of [[v.modules,'modules'],[v.pairs,'liens distincts'],[v.cycles,'modules en cycle'],[v.nodes.length+' / '+v.modules,'modules affichés'],[v.links.length+' / '+v.pairs,'liens affichés']]){
+    const item=add($('summary'),'span','');add(item,'b',num);item.append(label);
+  }
+  if(views.length===2){
+    const [a,b]=views;
+    $('delta').classList.toggle('warning',!comparable);
+    $('delta').textContent=(comparable?'':'Attention, les noms de dépôt ou règles de regroupement et d’exclusion diffèrent. Comparaison indicative. ')+
+      'Modules +'+b.deltaNodes+' / −'+a.deltaNodes+' · '+a.moved+' déplacé(s)     |     Liens +'+b.deltaEdges+' / −'+a.deltaEdges+' · '+b.changed+' modifié(s)';
+  }
+  $('limits').textContent='Regroupement de profondeur '+v.depth+' · '+v.excluded+' fichier(s) exclu(s) · rôles exclus '+(v.roles.join(', ')||'aucun')+' · '+v.unresolved+' rubrique(s) dans unresolved. Plafond de 24 modules et 54 liens par carte.';
+  if(!v.nodes.some(n=>n.id===focusId))focusId=(v.nodes.find(n=>n.state)||v.nodes.find(n=>n.cycle)||v.nodes.slice().sort((a,b)=>b.impact-a.impact)[0]).id;
+  if(!box)fit();else apply();
+  show();
+}
+function apply(){canvas().setAttribute('viewBox',box.join(' '))}
+function fit(){box=[0,0,...current().diagram.meta.viewBox];apply()}
+function point(e){return new DOMPoint(e.clientX,e.clientY).matrixTransform(canvas().getScreenCTM().inverse())}
+function zoom(factor,p){
+  const [x,y,w,h]=box;
+  const full=current().diagram.meta.viewBox[0];
+  if(w*factor<full/12||w*factor>full*2)return;
+  const cx=p?p.x:x+w/2,cy=p?p.y:y+h/2;
+  box=[cx+(x-cx)*factor,cy+(y-cy)*factor,w*factor,h*factor];apply();
+}
+$('more').onclick=()=>zoom(.8);$('less').onclick=()=>zoom(1.25);$('fit').onclick=fit;
+$('stage').addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY<0?.85:1/.85,point(e))},{passive:false});
+$('stage').onpointerdown=e=>{
+  if(e.target.closest('.node')||e.button!==0)return;
+  drag=point(e);$('stage').setPointerCapture(e.pointerId);$('stage').classList.add('dragging')
+};
+$('stage').onpointermove=e=>{if(drag){const pos=point(e);box[0]+=drag.x-pos.x;box[1]+=drag.y-pos.y;apply()}};
+$('stage').onlostpointercapture=()=>{drag=null;$('stage').classList.remove('dragging')};
+$('base').onclick=()=>select(0);$('next').onclick=()=>select(1);$('mode').onchange=show;$('query').oninput=show;
+if(views.length===1){$('next').removeAttribute('aria-pressed');$('next').hidden=true;$('mode').lastElementChild.remove();document.querySelectorAll('.legend strong:not(.cycle)').forEach(e=>e.hidden=true)}
+const root=document.documentElement;
+function theme(){ $('theme').textContent=root.dataset.theme==='light'?'Thème sombre':'Thème clair' }
+$('theme').onclick=()=>{root.dataset.theme=root.dataset.theme==='light'?'dark':'light';try{localStorage.setItem('archify-theme',root.dataset.theme)}catch{}theme()};
+function save(content,ext,type){
+  const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');
+  a.download=(side?'cible':'observe')+'.'+ext;a.href=url;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)
+}
+$('saveJson').onclick=()=>save(JSON.stringify(current().diagram,null,2),'architecture.json','application/json');
+$('saveSvg').onclick=()=>{
+  const svg=canvas().cloneNode(true),ns=svg.namespaceURI;
+  svg.dataset.theme=root.dataset.theme;svg.style.backgroundColor='var(--bg)';
+  const [w,h]=current().diagram.meta.viewBox;
+  svg.setAttribute('viewBox',[0,0,w,h].join(' '));svg.setAttribute('width',w);svg.setAttribute('height',h);
+  const style=document.createElementNS(ns,'style');style.textContent=$('palette').textContent;svg.prepend(style);
+  const label=document.createElementNS(ns,'text');label.textContent=(side?'Cible':'Observé')+' · '+current().nodes.length+'/'+current().modules+' modules · '+current().links.length+'/'+current().pairs+' liens';
+  label.setAttribute('x','12');label.setAttribute('y','19');label.setAttribute('class','numbers');svg.append(label);
+  save(new XMLSerializer().serializeToString(svg),'svg','image/svg+xml')
+};
+theme();select(0);
+</script>
+</body>
+</html>

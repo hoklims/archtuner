@@ -1,0 +1,10 @@
+[package]
+name = "architecture_reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Référence de calcul et projections typées de la spécification 1.0"
+
+[lib]
+path = "lib.rs"

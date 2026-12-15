@@ -1,0 +1,46 @@
+{
+  "version": "1.0",
+  "project": "shop",
+  "horizon_days": 90,
+  "units": "minute",
+  "cut_bp": 2500,
+  "lambda_bp": 0,
+  "tail_bp": 10000,
+  "budget_min": 720,
+  "minimum_gain_min": 120,
+  "open_bp": 5000,
+  "rearm_bp": 3000,
+  "observations": 2,
+  "cooldown_hours": 168,
+  "min_coverage_bp": 10000,
+  "depth": 2,
+  "radius": 1,
+  "max_nodes": 10000,
+  "max_files": 12,
+  "operators": [
+    "share_rule"
+  ],
+  "metrics": [
+    {
+      "id": "duplicate_work",
+      "weight_bp": 10000,
+      "good": 0,
+      "bad": 2400,
+      "epsilon_bp": 0,
+      "unit": "minute"
+    }
+  ],
+  "rules": [
+    {
+      "id": "compat",
+      "kind": "public_contract",
+      "phase": "invariant",
+      "scope": "shop",
+      "parameters": {
+        "contract": "checkout-v1"
+      },
+      "reason": "Préserver les montants observables."
+    }
+  ],
+  "execution": "isolated_patch"
+}
