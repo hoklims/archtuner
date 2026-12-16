@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            format: tar.gz
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            format: tar.gz
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            format: tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            format: tar.gz
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            format: zip
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: archtuner-${{ matrix.target }}.${{ matrix.format }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check native toolchain
+        run: |
+          rustc -vV | tee rustc-version.txt
+          grep -Fx "host: $TARGET" rustc-version.txt
+
+      - name: Check formatting and lints
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release --bin archtuner
+
+      - name: Pack and unpack on Linux and macOS
+        if: runner.os != 'Windows'
+        run: |
+          tar -czf "$ARCHIVE" LICENSE README.md licences -C target/release archtuner
+          mkdir smoke
+          tar -xzf "$ARCHIVE" -C smoke
+
+      - name: Pack and unpack on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -LiteralPath 'target/release/archtuner.exe', 'LICENSE', 'README.md', 'licences' -DestinationPath $env:ARCHIVE
+          Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath smoke
+
+      - name: Verify the extracted package
+        run: |
+          bin=archtuner
+          if [[ "$RUNNER_OS" == Windows ]]; then bin=archtuner.exe; fi
+          cmp "target/release/$bin" "smoke/$bin"
+          cmp LICENSE smoke/LICENSE
+          cmp README.md smoke/README.md
+          diff -r licences smoke/licences
+          cd smoke
+          "./$bin" --version | grep -E '^archtuner [^ ]+ [0-9a-f]{64}$'
+          "./$bin" validate | grep -E '"valid":[[:space:]]*true'
+
+      - name: Upload the tested archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archtuner-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          compression-level: 0
