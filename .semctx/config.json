@@ -1,0 +1,89 @@
+{
+  "version": 2,
+  "selectionMode": "globs-v1",
+  "include": [
+    "src/**/*.rs",
+    "crates/**/*.rs",
+    "docs/reference/**/*.rs",
+    "tests/**/*.rs",
+    "tools/**/*.py",
+    "docs/**/*.md"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "target",
+    "**/target/**",
+    ".semctx",
+    ".git",
+    ".agents",
+    ".assertledger",
+    ".archtuner",
+    ".claude",
+    ".cursor",
+    ".vscode",
+    "archtuner-report",
+    "coverage",
+    "__pycache__"
+  ],
+  "docsDirs": [
+    "docs"
+  ],
+  "migrationsDirs": [
+    "migrations"
+  ],
+  "testGlobs": [
+    "tests/**/*.rs",
+    "crates/**/tests/**/*.rs",
+    "crates/**/tests.rs",
+    "tools/tests/**/*.py",
+    "**/test_*.py",
+    "**/*_test.py"
+  ],
+  "semanticProvider": "none",
+  "blockingRules": [
+    {
+      "id": "invariant-needs-test",
+      "description": "A change touching an invariant-constrained symbol must be covered by a test.",
+      "when": "invariant_touched_without_test",
+      "severity": "block",
+      "tier": "strict"
+    },
+    {
+      "id": "critical-contract-needs-test",
+      "description": "A change to a critical exported contract (tagged `critical`/`security`) must be covered by a test.",
+      "when": "critical_contract_changed_without_test",
+      "severity": "block",
+      "tier": "strict"
+    },
+    {
+      "id": "security-needs-verification",
+      "description": "A security-surface change needs an explicit verification.",
+      "when": "security_surface_without_verification",
+      "severity": "block",
+      "tier": "strict"
+    },
+    {
+      "id": "contract-needs-test",
+      "description": "A change to an exported contract should be covered by a contract test.",
+      "when": "contract_changed_without_test",
+      "severity": "warn",
+      "tier": "advisory"
+    },
+    {
+      "id": "contradiction-unresolved",
+      "description": "An unresolved contradiction in touched sources should be surfaced.",
+      "when": "contradiction_unresolved",
+      "severity": "warn",
+      "tier": "advisory"
+    }
+  ],
+  "languages": {
+    "rust": "on",
+    "python": "on",
+    "markdown": "on",
+    "javascript": "off",
+    "typescript": "off",
+    "sql": "off"
+  }
+}

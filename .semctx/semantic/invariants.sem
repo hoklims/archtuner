@@ -1,0 +1,50 @@
+# Invariants — core ArchTuner architectural and safety rules linked to indexed Rust symbols.
+# Validate links after code changes with: semctx semantic check
+
+invariant invariant.archtuner.constrained-assignment-soundness
+  statement: Static component assignment must strictly enforce module capacities, frozen homes, forbidden edges, budget limits, and acyclicity when requested.
+  status: declared
+  serves: goal.archtuner.sound-constrained-search
+  link: sym:function:crates/search/src/assignment.rs:impl Assignment.new
+  link: sym:function:crates/search/src/assignment.rs:acyclic
+  link: sym:function:crates/search/src/assignment.rs:assign_json
+
+invariant invariant.archtuner.deterministic-capture-and-gaps
+  statement: Dependency capture must build canonical module identities and emit explicit gaps for missing, shared, or ambiguous modules rather than inventing edges.
+  status: declared
+  serves: goal.archtuner.accurate-dependency-capture
+  link: sym:function:crates/capture/src/graph.rs:impl Index.discover
+  link: sym:function:crates/capture/src/graph.rs:impl Index.bind_imports
+  link: sym:function:crates/capture/src/graph.rs:project
+
+invariant invariant.archtuner.drift-bounds-and-overflow-safety
+  statement: Graph geometry, basis-point drift ratios, and rounded lower/upper bounds must remain exact and fail cleanly on numeric overflow.
+  status: declared
+  serves: goal.archtuner.calibrated-drift-and-planning
+  link: sym:function:src/evaluate.rs:geometry
+  link: sym:function:src/evaluate.rs:down
+  link: sym:function:src/evaluate.rs:up
+  link: sym:function:src/evaluate.rs:minutes
+
+invariant invariant.archtuner.fail-closed-verification
+  statement: Candidate verification must protect declared public API surfaces and reject unauthorized or unverified changes fail-closed.
+  status: declared
+  serves: goal.archtuner.safe-mcp-and-verification
+  link: sym:function:src/verify.rs:api_matches
+  link: sym:function:src/verify.rs:protected
+  link: sym:function:src/verify.rs:run
+
+invariant invariant.archtuner.mcp-schema-and-session-safety
+  statement: MCP tool invocations must validate inputs against declared JSON schemas and honor session lifecycle and cancellation semantics.
+  status: declared
+  serves: goal.archtuner.safe-mcp-and-verification
+  link: sym:function:crates/protocol/src/contract.rs:validate_input
+  link: sym:function:crates/protocol/src/contract.rs:matches_schema
+  link: sym:function:crates/protocol/src/session.rs:impl Session.incoming
+
+invariant invariant.archtuner.visual-svg-escaping
+  statement: Visual SVG layout rendering must escape all repository labels and identifiers before writing markup.
+  status: declared
+  serves: goal.archtuner.safe-offline-reports
+  link: sym:function:crates/visual/src/layout.rs:escape
+  link: sym:function:crates/visual/src/layout.rs:impl Layout.draw

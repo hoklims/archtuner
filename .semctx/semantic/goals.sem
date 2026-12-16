@@ -1,0 +1,21 @@
+# Goals — core observable outcomes of `archtuner`.
+
+goal goal.archtuner.accurate-dependency-capture
+  statement: ArchTuner builds deterministic local dependency graphs and records unresolved gaps transparently without fabricating edges.
+  status: declared
+
+goal goal.archtuner.sound-constrained-search
+  statement: The architecture solver respects hard capacity, frozen-component, forbidden-edge, budget, and acyclicity constraints across every candidate plan.
+  status: declared
+
+goal goal.archtuner.calibrated-drift-and-planning
+  statement: Drift scores, intervals, and economic planning arithmetic remain exact, overflow-safe, and fail-closed on missing evidence or violated hard rules.
+  status: declared
+
+goal goal.archtuner.safe-mcp-and-verification
+  statement: The local MCP server validates every tool input against its schema, enforces isolated candidate verification, and never silently mutates source code.
+  status: declared
+
+goal goal.archtuner.safe-offline-reports
+  statement: Offline HTML and SVG architecture reports render deterministically with strict XML/HTML escaping of repository metadata.
+  status: declared
