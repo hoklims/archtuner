@@ -6,6 +6,10 @@
 
 ArchTuner uses **[Archify](https://github.com/tt-a1i/archify)** by tt-a1i, based on work by [Cocoon AI](https://github.com/Cocoon-AI/architecture-diagram-generator), for its architecture representation and diagram conventions. Its dependency graphs follow **Archify Code Analysis** by theshyfan and tt-a1i. The Rust extraction, optimization and MCP service live in this repository. [Credits and notices](#credits).
 
+## What changed when we ran it here
+
+The solver compared ten plans built from three proposed changes. Applying its two selected operations reduced the modules in cycles **from 13 to 6**. Measured drift fell **from 63.13 to 45.27** using the upper bound. [Reproduce the experiment and see its limits](docs/self-review.md).
+
 ## Try it on a repository
 
 Extract the archive for your platform and put `archtuner` or `archtuner.exe` on your PATH. Alternatively, with a recent stable Rust toolchain, Git and a native C compiler for bundled SQLite, build from the release tag.

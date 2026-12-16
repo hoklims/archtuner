@@ -4,6 +4,8 @@ Un exécutable Rust pour cartographier les dépendances d’un projet, évaluer 
 
 La représentation de l’architecture et les conventions de dessin viennent d’**[Archify](https://github.com/tt-a1i/archify)**, de tt-a1i et Cocoon AI. Le graphe suit le contrat **Archify Code Analysis** de theshyfan et tt-a1i. Les [licences et mentions d’origine](licences/) sont incluses.
 
+[Essai sur ArchTuner lui-même](docs/self-review.md) · 13 modules dans des cycles avant refactorisation, 6 après. La borne haute de dérive est passée de 63,13 à 45,27 sur 100.
+
 ## Premier essai
 
 Décompresse l’archive de ta plateforme, ajoute le dossier du binaire au PATH, puis ouvre un terminal à la racine du projet. Si tu disposes de Rust stable, Git et d’un compilateur C, tu peux aussi installer depuis les sources.
