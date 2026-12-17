@@ -240,6 +240,8 @@ function reviewSummary(r){
   add(panel,'p',r.score.comparable?'Dérive · '+drift(r.base)+' → '+drift(r.head):
     'Dérive non comparée · '+r.score.reasons.map(x=>reasons[x]||x).join(', ')+'.');
   if(c.newly_observed.length)add(panel,'p','La résolution de certains imports a changé. Un cycle nouvellement visible peut être antérieur à cette révision.');
+  for(const edge of (r.edges.newly_observed||[]).slice(0,4))
+    add(panel,'p','Lien potentiellement antérieur · '+edge.file+':'+edge.line+' → '+edge.to,'mono');
   for(const name of r.new_rule_failures.slice(0,5))add(panel,'p','Nouvelle violation · '+name);
   for(const i of [...r.imports.added,...r.qualified_paths.added].slice(0,4))add(panel,'p',i.file+':'+i.line+' · '+i.reason,'mono');
   function cyclePath(container,steps,index){

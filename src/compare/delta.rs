@@ -179,7 +179,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .new_issues(&after)
         .into_iter()
         .partition(|i| i["kind"] == "path");
-    let new_edges: Vec<_> = after
+    let mut new_edges: Vec<_> = after
         .edges
         .keys()
         .filter(|e| !before.edges.contains_key(*e))
@@ -253,18 +253,48 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     let mut uncertain = Vec::new();
     let mut newly_observed = Vec::new();
     let formerly_opaque: Set<_> = before.issues.keys().map(|k| &k.0).collect();
+    // A module outside a base cycle may still have existed. Only file
+    // additions, after rename matching, establish a new endpoint.
+    let added_files: Set<_> = pair
+        .files
+        .iter()
+        .filter(|(status, _, _)| status == "A")
+        .map(|(_, _, path)| path)
+        .collect();
+    let mut obscured_edges = Vec::new();
     let mut revealed = Set::new();
     let mut new_internal = Set::new();
-    for &(from, to) in &new_edges {
-        if let Some(i) = after.component.get(from)
-            && after.component.get(to) == Some(i)
-        {
+    for &edge @ (from, to) in &new_edges {
+        let group = after
+            .component
+            .get(from)
+            .filter(|i| after.component.get(to) == Some(*i));
+        if let Some(i) = group {
             new_internal.insert(*i);
-            if formerly_opaque.contains(from) || a.graph["unresolved"]["truncated"] == true {
+        }
+        if formerly_opaque.contains(from) || a.graph["unresolved"]["truncated"] == true {
+            if !added_files.contains(from) && !added_files.contains(to) {
+                obscured_edges.push(edge_json(edge, after.edges[edge]));
+            }
+            if let Some(i) = group {
                 revealed.insert(*i);
             }
         }
     }
+    // In mixed groups, show a path through an addition before a link that
+    // may simply have become visible. Prefer a cycle among new files.
+    new_edges.sort_by_key(|(from, to)| {
+        if after
+            .component
+            .get(from)
+            .is_some_and(|i| revealed.contains(i))
+            && added_files.contains(from)
+        {
+            u8::from(!added_files.contains(to))
+        } else {
+            2
+        }
+    });
     let references_known =
         right["imports_complete"] == true && issues.is_empty() && paths.is_empty();
     let can_confirm = same_profile && references_known && !truncated;
@@ -278,7 +308,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
             uncertain.push(group.clone());
             continue;
         }
-        if revealed.contains(&i) {
+        if revealed.contains(&i) && !group.iter().any(|p| added_files.contains(p)) {
             newly_observed.push(group);
         } else if old.is_empty() {
             added.push(group);
@@ -350,7 +380,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         "cycles":{"added":added,"grown":grown,"removed":removed,"shrunk":shrunk,"changed":changed,
             "unchanged":unchanged,"uncertain":uncertain,"newly_observed":newly_observed,"witnesses":evidence,
             "evidence":{"base":base_evidence,"head":head_evidence}},
-        "edges":{"added":additions,"removed":if can_confirm {&losses[..]} else {&[]},
+        "edges":{"added":additions,"newly_observed":obscured_edges,"removed":if can_confirm {&losses[..]} else {&[]},
             "uncertain":if can_confirm {&[]} else {&losses[..]}},
         "imports":{"added":issues,"no_longer_reported":restored},
         "qualified_paths":{"added":paths,"no_longer_reported":resolved_paths},

@@ -52,6 +52,8 @@ Le dossier de sortie doit être neuf. Ouvre `architecture.html` pour voir les de
 | `regression` | Nouveau groupe cyclique, groupe élargi, nouveau lien interne fermant un cycle ou nouvelle violation d’une règle obligatoire. |
 | `indeterminate` | La couverture ou les réglages ne permettent pas de conclure. Un cycle perdu faute de visibilité reste incertain. |
 
+Si des fichiers ajoutés après détection des renommages agrandissent un groupe cyclique, le rapport signale la régression même si un ancien import devient visible en même temps. Le champ `edges.newly_observed` isole les liens de `edges.added` qui pourraient déjà exister entre anciens fichiers. L’écart de score reste indisponible si la couverture est incomplète.
+
 Par défaut, un rapport produit avec succès renvoie 0. Avec `--fail-on-regression`, les deux derniers états renvoient 1 après écriture du rapport. En cas d’erreur d’entrée, la commande échoue aussi. Pour obtenir un résumé de PR dans GitHub Actions, fournir les deux SHA et leur historique, puis lancer un binaire de confiance avec une politique approuvée.
 
 ```sh

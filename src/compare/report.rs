@@ -165,6 +165,15 @@ pub(super) fn summary(v: &J) -> String {
             writeln!(out, "- **{name}** · {names}").unwrap();
         }
     }
+    for edge in list(&v["edges"]["newly_observed"]).iter().take(5) {
+        writeln!(
+            out,
+            "- **Link may predate this change** · {} → {}",
+            code(&format!("{}:{}", string(&edge["file"]), edge["line"])),
+            code(string(&edge["to"]))
+        )
+        .unwrap();
+    }
     for id in list(&v["new_rule_failures"]).iter().take(8) {
         writeln!(out, "- **New hard-rule failure** · {}", code(string(id))).unwrap();
     }
@@ -276,6 +285,14 @@ pub(super) fn terminal(v: &J) -> String {
             string(&item["file"]).escape_debug(),
             item["line"],
             string(&item["reason"]).escape_debug()
+        )
+        .unwrap();
+    }
+    let obscured = list(&v["edges"]["newly_observed"]).len();
+    if obscured > 0 {
+        writeln!(
+            out,
+            "Newly visible dependencies of uncertain origin: {obscured}"
         )
         .unwrap();
     }

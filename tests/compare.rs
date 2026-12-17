@@ -300,6 +300,66 @@ fn newly_visible_cycle_is_not_proven_new() {
 }
 
 #[test]
+fn newly_visible_link_cannot_hide_growth_through_added_files() {
+    let (dir, _) = repo(LEAF);
+    let r = dir.path();
+    fs::remove_file(r.join("Cargo.toml")).unwrap();
+    fs::write(r.join("a.ts"), "import './b';\nimport '@/c';\n").unwrap();
+    fs::write(r.join("b.ts"), "import './a';\n").unwrap();
+    fs::write(r.join("c.ts"), "import './a';\n").unwrap();
+    let base = commit(r, "existing cycle and opaque alias");
+    let scans = tempdir().unwrap();
+    let before = scans.path().join("before");
+    let after = scans.path().join("after");
+    export(r, &before);
+
+    fs::write(r.join("a.ts"), "import './b';\nimport './c';\n").unwrap();
+    let visible = commit(r, "only reveal the alias");
+    let v = diff(r, &base, &visible);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(v["cycles"]["grown"], json!([]));
+    assert_eq!(
+        v["cycles"]["newly_observed"],
+        json!([["a.ts", "b.ts", "c.ts"]])
+    );
+
+    fs::write(r.join("b.ts"), "import './a';\nimport './d';\n").unwrap();
+    fs::write(r.join("d.ts"), "// new\nimport './e';\n").unwrap();
+    fs::write(r.join("e.ts"), "import './b';\n\nimport './d';\n").unwrap();
+    let head = commit(r, "expand via a new subcycle");
+    export(r, &after);
+    for v in [
+        diff(r, &base, &head),
+        report(
+            run(r, "pr", &base, &head, &["--json", "--fail-on-regression"]),
+            1,
+        ),
+        archived(&before, &after),
+    ] {
+        assert_eq!(v["status"], "regression");
+        assert_eq!(
+            v["cycles"]["grown"],
+            json!([["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"]])
+        );
+        assert_eq!(v["cycles"]["newly_observed"], json!([]));
+        assert_eq!(
+            v["edges"]["newly_observed"],
+            json!([
+                {"from":"a.ts","to":"c.ts","file":"a.ts","line":2}
+            ])
+        );
+        let path = json!([
+            {"from":"d.ts","to":"e.ts","file":"d.ts","line":2},
+            {"from":"e.ts","to":"d.ts","file":"e.ts","line":3}
+        ]);
+        assert_eq!(v["cycles"]["witnesses"][0], path);
+        assert_eq!(v["cycles"]["evidence"]["head"][0]["path"], path);
+        assert_eq!(v["score"]["comparable"], false);
+        assert_eq!(v["score"].get("delta_bp"), Some(&Value::Null));
+    }
+}
+
+#[test]
 fn portable_diagnostic_tracks_the_new_specifier_without_exposing_it() {
     let (dir, _) = repo(LEAF);
     let r = dir.path();
