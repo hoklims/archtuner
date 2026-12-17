@@ -33,6 +33,157 @@ fn fixture(root: &Path) {
     .unwrap();
 }
 
+fn rust_fixture(root: &Path, source: &str) {
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), source).unwrap();
+}
+
+#[test]
+fn strict_distinguishes_complete_missing_and_portable_imports() {
+    let t = tempdir().unwrap();
+    let r = t.path();
+    rust_fixture(r, "pub fn f() {}");
+    let args = ["check", "--strict", "--json"];
+    let out = run(r, &args, true);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["check_status"], "pass");
+    assert_eq!(v["check_passed"], true);
+    assert_eq!(v["strict"], true);
+    assert_eq!(v["cycle_witness"], serde_json::json!([]));
+
+    fs::write(r.join("src/lib.rs"), "use crate::missing::Item;").unwrap();
+    let advisory = run(r, &["check", "--json"], true);
+    let a: Value = serde_json::from_slice(&advisory.stdout).unwrap();
+    assert_eq!(a["check_passed"], true);
+    assert_eq!(a["imports_complete"], false);
+    assert_eq!(a["score"]["coverage_bp"], 10000);
+    let out = run(r, &args, false);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["score"], a["score"]);
+    assert_eq!(v["check_status"], "indeterminate");
+    assert_eq!(v["check_passed"], false);
+    assert_eq!(v["reason"], "incomplete import coverage");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("indeterminate"));
+
+    let portable = tempdir().unwrap();
+    fixture(portable.path());
+    let out = run(portable.path(), &args, false);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["unresolved_imports"], 0);
+    assert_eq!(v["imports_complete"], false);
+    assert_eq!(v["advisory"], true);
+    assert_eq!(v["check_status"], "indeterminate");
+    assert_eq!(v["check_passed"], false);
+    assert_eq!(v["cycle_witness"].as_array().unwrap().len(), 2);
+    run(r, &["scan", "--strict"], false);
+    run(r, &["validate", "--strict"], false);
+}
+
+#[test]
+fn strict_retains_observed_failures_on_partial_graphs() {
+    let t = tempdir().unwrap();
+    let r = t.path();
+    fixture(r);
+    let out = run(
+        r,
+        &["check", "--strict", "--max-drift", "0", "--json"],
+        false,
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["imports_complete"], false);
+    assert_eq!(v["check_status"], "fail");
+    assert_eq!(v["reason"], "drift exceeds threshold");
+    assert_eq!(v["check_passed"], false);
+}
+
+#[test]
+fn strict_glob_matches_named_at_the_same_drift_threshold() {
+    let t = tempdir().unwrap();
+    let r = t.path();
+    rust_fixture(r, "pub mod a; pub mod b;");
+    fs::write(
+        r.join("src/b.rs"),
+        "use crate::a::from_a; pub fn from_b()->u8{2} pub fn read()->u8{from_a()}",
+    )
+    .unwrap();
+    let check = |import: &str| {
+        fs::write(
+            r.join("src/a.rs"),
+            format!(
+                "use crate::b::{import}; pub fn from_a()->u8{{1}} pub fn read()->u8{{from_b()}}"
+            ),
+        )
+        .unwrap();
+        let out = run(
+            r,
+            &["check", "--max-drift", "50", "--strict", "--json"],
+            false,
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["check_status"], "fail");
+        assert_eq!(v["cycle_modules"], 2);
+        assert_eq!(v["imports_complete"], true);
+        assert_eq!(v["cycle_witness"].as_array().unwrap().len(), 2);
+        (v["score"].clone(), v["cycle_witness"].clone())
+    };
+    assert_eq!(check("from_b"), check("*"));
+}
+
+#[test]
+fn strict_explains_ambiguous_imports_in_both_formats() {
+    let t = tempdir().unwrap();
+    let r = t.path();
+    rust_fixture(r, "mod a; mod b; mod c;");
+    fs::write(
+        r.join("src/a.rs"),
+        "use crate::b::*;\nuse crate::c::*;\nfn run(){f()}",
+    )
+    .unwrap();
+    for file in ["src/b.rs", "src/c.rs"] {
+        fs::write(r.join(file), "pub fn f(){}").unwrap();
+    }
+    let out = run(r, &["check", "--strict", "--json"], false);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["check_status"], "indeterminate");
+    assert_eq!(
+        v["import_issues"][0],
+        serde_json::json!({"file":"src/a.rs","line":1,"reason":"ambiguous_glob"})
+    );
+    let text = run(r, &["check", "--strict"], false);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("src/a.rs:2   ambiguous_glob"));
+}
+
+#[test]
+fn cycle_witness_closes_the_path_and_locates_each_edge() {
+    let t = tempdir().unwrap();
+    let r = t.path();
+    rust_fixture(r, "pub mod a; pub mod b; pub mod c;");
+    fs::write(r.join("src/a.rs"), "use crate::b::B;\npub struct A;").unwrap();
+    fs::write(r.join("src/b.rs"), "pub struct B;\nuse crate::c::C;").unwrap();
+    fs::write(r.join("src/c.rs"), "pub struct C;\n\nuse crate::a::A;").unwrap();
+    let expected = serde_json::json!([
+        {"from":"a","to":"b","file":"src/a.rs","line":1},
+        {"from":"b","to":"c","file":"src/b.rs","line":2},
+        {"from":"c","to":"a","file":"src/c.rs","line":3}
+    ]);
+    for cmd in ["scan", "check"] {
+        let out = run(r, &[cmd, "--json"], true);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["cycle_witness"], expected);
+        let text = run(r, &[cmd], true);
+        assert!(
+            String::from_utf8_lossy(&text.stdout)
+                .contains("src/a.rs:1 → src/b.rs:2 → src/c.rs:3 → src/a.rs")
+        );
+    }
+}
+
 #[test]
 fn no_setup_and_no_overwrite() {
     let t = tempdir().unwrap();

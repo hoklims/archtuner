@@ -137,6 +137,249 @@ fn multi_crate_workspace_dependency_rename() {
 }
 
 #[test]
+fn glob_used_once_per_import_restores_the_cycle() {
+    let r = Repo::new("pub mod a; pub mod b;");
+    r.put(
+        "src/a.rs",
+        "\nuse crate::b::*; pub fn from_a()->u8 {1} pub fn read()->u8 {from_b()+from_b()}",
+    );
+    r.put(
+        "src/b.rs",
+        "use crate::a::from_a; pub fn from_b()->u8 {2} pub fn read()->u8 {from_a()}",
+    );
+    let v = r.read();
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["coverage"]["confirmed_imports"], 2);
+    assert_eq!(edge(&v, "a", "b")["weight"], 1);
+    assert_eq!(edge(&v, "a", "b")["evidence"][0]["line"], 2);
+    assert_eq!(edge(&v, "b", "a")["weight"], 1);
+    degree_check(&v);
+}
+
+#[test]
+fn glob_without_a_visible_unshadowed_use_never_confirms_an_edge() {
+    for (consumer, provider) in [
+        ("fn run() {}", "pub fn f(){}"),
+        ("fn run() {f()}", "fn f(){}"),
+        ("fn f(){} fn run(){f()}", "pub fn f(){}"),
+        ("fn run(f: fn()) { f() }", "pub fn f(){}"),
+        ("fn run() {let f = || {}; f()}", "pub fn f(){}"),
+        ("fn run() {f()}", "#[cfg(feature=\"off\")] pub fn f(){}"),
+        ("#[cfg(test)] fn run() {f()}", "pub fn f(){}"),
+        ("mod x { fn run() {f()} }", "pub fn f(){}"),
+        (
+            "fn run() {use crate::b::*; } fn other(){ f() }",
+            "pub fn f(){}",
+        ),
+    ] {
+        let r = Repo::new("mod a; mod b;");
+        let prefix = if consumer.contains("use ") {
+            ""
+        } else {
+            "use crate::b::*;"
+        };
+        r.put("src/a.rs", &format!("{prefix} {consumer}"));
+        r.put("src/b.rs", provider);
+        let v = r.read();
+        assert!(
+            v["graph"]["edges"].as_array().unwrap().is_empty(),
+            "{consumer}"
+        );
+        assert_eq!(v["coverage"]["imports_complete"], false, "{consumer}");
+    }
+}
+
+#[test]
+fn glob_competing_names_and_explicit_precedence() {
+    let r = Repo::new("mod a; mod b; mod c;");
+    for file in ["src/b.rs", "src/c.rs"] {
+        r.put(file, "pub fn f(){}");
+    }
+    let imports = "use crate::b::*;\nuse crate::c::*;";
+    r.put("src/a.rs", &format!("{imports}\nfn run(){{f()}}"));
+    let v = r.read();
+    assert!(v["graph"]["edges"].as_array().unwrap().is_empty());
+    assert_eq!(v["coverage"]["unresolved_imports"], 2);
+    assert!(v["graph"]["unresolved"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["reason"] == "ambiguous_glob"));
+    r.put(
+        "src/a.rs",
+        &format!("{imports}\nuse crate::c::f; fn run(){{f()}}"),
+    );
+    let v = r.read();
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edge(&v, "a", "c")["weight"], 1);
+}
+
+#[test]
+fn glob_alias_and_named_reexport_preserve_the_facade() {
+    let r = Repo::new("mod a; mod facade; mod origin;");
+    r.put(
+        "src/a.rs",
+        "use crate::facade as api; use api::*; fn run(_: Alias){}",
+    );
+    r.put("src/facade.rs", "pub use crate::origin::Item as Alias;");
+    r.put("src/origin.rs", "pub struct Item;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(edge(&v, "a", "facade")["kinds"]["import"], 2);
+    assert_eq!(edge(&v, "facade", "origin")["weight"], 1);
+}
+
+#[test]
+fn glob_parent_module_and_private_parent_alias() {
+    let r = Repo::new("mod a; mod b; use crate::b::Thing as Alias;");
+    r.put(
+        "src/a.rs",
+        "use super::*; use b::call; use super::Alias; fn run(_: Alias){call()}",
+    );
+    r.put("src/b.rs", "pub(crate) fn call(){} pub struct Thing;");
+    let v = r.read();
+    assert_eq!(
+        v["coverage"]["unresolved_imports"], 0,
+        "{}",
+        v["graph"]["unresolved"]
+    );
+    assert_eq!(edge(&v, "a", "lib")["kinds"]["import"], 2);
+    assert_eq!(edge(&v, "a", "b")["weight"], 1);
+}
+
+#[test]
+fn glob_nested_cfg_uses_the_active_profile() {
+    let r = Repo::new("mod a; mod b;");
+    r.put(
+        "src/a.rs",
+        "use crate::b::*; fn run(){ #[cfg(feature=\"on\")] f(); }",
+    );
+    r.put("src/b.rs", "pub fn f(){}");
+    let mut cache = CaptureCache::default();
+    let disabled = cache.capture(&r.0).unwrap();
+    assert!(disabled["graph"]["edges"].as_array().unwrap().is_empty());
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\n[features]\ndefault=['on']\non=[]\n",
+    );
+    let enabled = cache.capture(&r.0).unwrap();
+    assert_eq!(edge(&enabled, "a", "b")["weight"], 1);
+    assert_eq!(enabled, r.read());
+}
+
+#[test]
+fn glob_does_not_confuse_value_and_type_names() {
+    let r = Repo::new("mod a; mod b;");
+    r.put("src/b.rs", "pub mod drop {} pub fn String() {}");
+    r.put("src/a.rs", "use crate::b::*; fn run(x: String) {drop(x)}");
+    let v = r.read();
+    assert!(v["graph"]["edges"].as_array().unwrap().is_empty());
+    assert_eq!(v["coverage"]["imports_complete"], false);
+}
+
+#[test]
+fn glob_reexports_respect_the_declared_scope() {
+    for visibility in ["pub", "pub(crate)", "pub(super)"] {
+        let r = Repo::new("mod facade; mod a; mod b;");
+        r.put("src/b.rs", "pub fn f(){}");
+        r.put("src/facade.rs", &format!("{visibility} use crate::b::*;"));
+        r.put("src/a.rs", "use crate::facade::f; fn run(){f()}");
+        let v = r.read();
+        assert_eq!(v["coverage"]["imports_complete"], true, "{visibility}");
+        assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+        assert_eq!(edge(&v, "a", "facade")["weight"], 1);
+        assert_eq!(edge(&v, "facade", "b")["weight"], 1);
+    }
+    let r =
+        Repo::new("mod nested { pub mod facade { pub(super) use crate::b::*; } } mod a; mod b;");
+    r.put("src/b.rs", "pub fn f(){}");
+    r.put("src/a.rs", "use crate::nested::facade::f;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_imports"], 1);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edge(&v, "lib", "b")["weight"], 1);
+}
+
+#[test]
+fn glob_can_consume_a_reexport_without_shortcutting_the_facade() {
+    let r = Repo::new("mod facade; mod a; mod b;");
+    r.put("src/b.rs", "pub fn f(){}");
+    r.put("src/facade.rs", "pub use crate::b::*;");
+    r.put("src/a.rs", "use crate::facade::*; fn run(){f()}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(edge(&v, "a", "facade")["weight"], 1);
+    assert_eq!(edge(&v, "facade", "b")["weight"], 1);
+}
+
+#[test]
+fn glob_cannot_use_an_inaccessible_nested_module() {
+    let r = Repo::new("mod container { mod inner { pub fn f(){} } } mod a;");
+    r.put("src/a.rs", "use crate::container::inner::*; fn run(){f()}");
+    let v = r.read();
+    assert!(v["graph"]["edges"].as_array().unwrap().is_empty());
+    assert_eq!(v["coverage"]["imports_complete"], false);
+}
+
+#[test]
+fn glob_does_not_promote_qualified_associated_functions() {
+    let r = Repo::new("mod a; mod b;");
+    r.put("src/b.rs", "pub fn f(){}");
+    r.put(
+        "src/a.rs",
+        "use crate::b::*; struct S; impl S { fn f() {} } fn run(){ <S>::f(); }",
+    );
+    let v = r.read();
+    assert!(v["graph"]["edges"].as_array().unwrap().is_empty());
+    assert_eq!(v["coverage"]["imports_complete"], false);
+}
+
+#[test]
+fn glob_local_enum_is_not_an_external_import() {
+    let r = Repo::new("enum Side { Left } use Side::*;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["external_imports"], 0);
+    assert_eq!(v["coverage"]["unresolved_imports"], 1);
+    assert_eq!(v["coverage"]["imports_complete"], false);
+}
+
+#[test]
+fn glob_via_a_module_alias_keeps_the_facade_as_owner() {
+    let r = Repo::new("pub mod origin; mod facade; mod a;");
+    r.put("src/origin.rs", "pub fn f(){}");
+    r.put("src/facade.rs", "pub use crate::origin as api;");
+    r.put("src/a.rs", "use crate::facade::api::*; fn run(){ f() }");
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(edge(&v, "a", "facade")["weight"], 1);
+    assert_eq!(edge(&v, "facade", "origin")["weight"], 1);
+}
+
+#[test]
+fn glob_rebinds_after_a_provider_change() {
+    let r = Repo::new("mod a; mod b; mod c;");
+    r.put(
+        "src/a.rs",
+        "use crate::b::*; use crate::c::*; fn run() { f() }",
+    );
+    r.put("src/b.rs", "pub(crate) fn f(){}");
+    r.put("src/c.rs", "pub fn other(){}");
+    let mut cache = CaptureCache::default();
+    let before = cache.capture(&r.0).unwrap();
+    assert_eq!(before["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edge(&before, "a", "b")["weight"], 1);
+    r.put("src/c.rs", "pub fn f(){}");
+    let after = cache.capture(&r.0).unwrap();
+    assert_eq!(after, r.read());
+    assert!(after["graph"]["edges"].as_array().unwrap().is_empty());
+    assert_eq!(after["coverage"]["imports_complete"], false);
+}
+
+#[test]
 fn unknown_features_wildcards_and_syntax_errors() {
     let r=Repo::new("mod dep; use crate::dep::*; #[cfg(platform_custom)] mod os; #[cfg(feature=\"other\")] mod hidden;");
     r.put("src/dep.rs", "pub ???");

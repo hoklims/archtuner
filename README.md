@@ -8,14 +8,14 @@ ArchTuner uses **[Archify](https://github.com/tt-a1i/archify)** by tt-a1i, based
 
 ## What changed when we ran it here
 
-The solver compared ten plans built from three proposed changes. Applying its two selected operations reduced the modules in cycles **from 13 to 6**. Measured drift fell **from 63.13 to 45.27** using the upper bound. [Reproduce the experiment and see its limits](docs/self-review.md).
+With the 0.3.0 extractor, the original refactoring takes the number of modules in cycles **from 17 to 12**. Version 0.2.0 reported 13 and 6 on the same sources. Local wildcard imports and aliases now reveal more dependencies. Recompute both sides of any comparison with the same executable. [See the original experiment and the new measurements](docs/self-review.md).
 
 ## Try it on a repository
 
-Extract the archive for your platform and put `archtuner` or `archtuner.exe` on your PATH. Alternatively, with a recent stable Rust toolchain, Git and a native C compiler for bundled SQLite, build from the release tag.
+Extract the archive for your platform and put `archtuner` or `archtuner.exe` on your PATH. Check `archtuner --version` for 0.3.0 or later before using `--strict`. To build this checkout, use a recent stable Rust toolchain and a native C compiler for bundled SQLite.
 
 ```sh
-cargo install --locked --git https://github.com/hoklims/archtuner --tag v0.2.0 archtuner
+cargo install --locked --path .
 ```
 
 From your project directory, run any of the following.
@@ -24,11 +24,26 @@ From your project directory, run any of the following.
 archtuner
 archtuner scan . --out archtuner-report
 archtuner check . --max-drift 50 --json
+archtuner check . --strict --max-drift 50 --json
 ```
 
 The first command prints a summary without writing files or executing the project. Open `archtuner-report/architecture.html` in a browser to explore the second command's offline map. Choose a **new** directory for each export. The folder also contains `summary.json`, `module-graph.json`, `coverage.json` and `observed.architecture.json`. The visual overview prioritizes 24 modules and 54 links. The JSON graph preserves the full capture.
 
 The check exits nonzero on input errors, failed or unknown hard rules, insufficient metric coverage, or an upper drift bound above the requested integer threshold. Choose a budget based on your own baseline. The default policy has no hard rules. A passing check only describes the measured graph. A partially resolved graph can hide dependencies.
+
+### Reading a check in 0.3
+
+`check --strict` additionally requires `imports_complete`. A definite violation takes precedence over missing evidence. The portable profile stays advisory even with zero unresolved imports. The Rust profile is syntax based. Complete import coverage does not guarantee complete semantic analysis.
+
+| JSON `check_status` | `check_passed` | Exit code for a completed check |
+|---|---|---|
+| `pass` | true | 0 |
+| `fail` | false | 1 |
+| `indeterminate` | false | 1 |
+
+`scan` still succeeds when it can produce a report. Both commands show up to five import diagnostics in `import_issues`. For the complete captured list, inspect `module-graph.json` under `unresolved.items`. The metric coverage in `score.coverage_bp` is separate from import coverage.
+
+For a cycle such as `src/a.rs:1 → src/b.rs:2 → src/a.rs`, each line identifies the outgoing dependency. The JSON `cycle_witness` lists the ordered steps with `from`, `to`, `file` and `line`. It shows one shortest cycle through the first ranked cyclic module, an empty array if no cycle is observed, or null for a map without scoring.
 
 ### What gets measured
 

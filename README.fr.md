@@ -4,23 +4,28 @@ Un exécutable Rust pour cartographier les dépendances d’un projet, évaluer 
 
 La représentation de l’architecture et les conventions de dessin viennent d’**[Archify](https://github.com/tt-a1i/archify)**, de tt-a1i et Cocoon AI. Le graphe suit le contrat **Archify Code Analysis** de theshyfan et tt-a1i. Les [licences et mentions d’origine](licences/) sont incluses.
 
-[Essai sur ArchTuner lui-même](docs/self-review.md) · 13 modules dans des cycles avant refactorisation, 6 après. La borne haute de dérive est passée de 63,13 à 45,27 sur 100.
+[Essai sur ArchTuner lui-même](docs/self-review.md) · Avec la version 0.3.0, les mêmes sources montrent 17 modules en cycle avant refactorisation et 12 après. La version 0.2.0 en voyait 13 puis 6. Les imports globaux et les alias révèlent des liens supplémentaires. Recalcule les deux révisions avec le même exécutable avant de comparer les scores.
 
 ## Premier essai
 
-Décompresse l’archive de ta plateforme, ajoute le dossier du binaire au PATH, puis ouvre un terminal à la racine du projet. Si tu disposes de Rust stable, Git et d’un compilateur C, tu peux aussi installer depuis les sources.
+Décompresse l’archive de ta plateforme et ajoute le dossier du binaire au PATH. Vérifie avec `archtuner --version` que tu as la version 0.3.0 ou ultérieure pour utiliser `--strict`. Avec Rust stable et un compilateur C, tu peux aussi installer cette version depuis la racine des sources.
 
 ```sh
-cargo install --locked --git https://github.com/hoklims/archtuner --tag v0.2.0 archtuner
+cargo install --locked --path .
 ```
 
 ```sh
 archtuner
 archtuner scan . --out archtuner-report
 archtuner check . --max-drift 50 --json
+archtuner check . --strict --max-drift 50 --json
 ```
 
 La première commande affiche un résumé sans écrire sur disque ni exécuter le projet. La deuxième produit une carte interactive hors ligne dans `archtuner-report/architecture.html`. Choisis un nouveau dossier à chaque export. La troisième échoue si la borne haute dépasse 50 sur 100, si la couverture des métriques est insuffisante ou si une règle obligatoire est violée ou indécidable.
+
+La quatrième exige en plus un inventaire complet des imports du profil choisi. Le champ JSON `check_status` vaut `pass` (code 0), `fail` (code 1) ou `indeterminate` (code 1). Une violation établie reste prioritaire. En mode strict, si les imports sont incomplets et qu’aucune violation n’est établie, le résultat est indéterminé. Le profil portable reste consultatif. Une couverture des métriques de 100 % ne garantit pas la résolution des imports.
+
+Dans `scan` et `check`, le chemin `src/a.rs:1 → src/b.rs:2 → src/a.rs` indique la ligne de chaque dépendance d’un cycle. Le tableau JSON `cycle_witness` fournit `from`, `to`, `file` et `line` pour chaque étape. Il est vide si aucun cycle n’est observé et vaut `null` pour une carte sans score. Les cinq premiers problèmes d’import figurent dans `import_issues`. Le graphe exporté contient les diagnostics collectés dans `unresolved.items`.
 
 **Plus la dérive est basse, mieux c’est.** Par défaut les cycles pèsent 45 %, la propagation des changements 35 % et le nombre maximal de dépendances sortantes 20 %. Une valeur de 4 527 en JSON correspond à 45,27 sur 100. Le score porte sur les liens observés. Consulte aussi les imports non résolus.
 

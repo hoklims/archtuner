@@ -1,7 +1,7 @@
 //! Collecte syntaxique sans expansion de macros ni exécution de code du dépôt.
 use super::fingerprint::digest;
 use quote::ToTokens;
-use std::collections::BTreeSet as Set;
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use syn::{
     spanned::Spanned,
     visit::{self, Visit},
@@ -11,11 +11,64 @@ use syn::{
 pub type Parts = Vec<String>;
 pub type Line = usize;
 
+/// Portée minimale connue. Une restriction plus complexe reste privée.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Public,
+    Crate,
+    Parent,
+    Private,
+}
+
+impl From<&Visibility> for Access {
+    fn from(vis: &Visibility) -> Self {
+        match vis {
+            Visibility::Public(_) => Self::Public,
+            Visibility::Restricted(r) if r.path.is_ident("crate") => Self::Crate,
+            Visibility::Restricted(r) if r.path.is_ident("super") => Self::Parent,
+            _ => Self::Private,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Usage {
+    Value,
+    Type,
+    Prefix,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Module,
+    Type,
+    Value,
+    Constructor,
+    Unknown,
+}
+
+impl Kind {
+    pub fn matches(self, usage: Usage) -> bool {
+        match usage {
+            Usage::Value => matches!(self, Self::Value | Self::Constructor),
+            Usage::Type => matches!(self, Self::Type | Self::Constructor),
+            Usage::Prefix => matches!(self, Self::Module | Self::Type | Self::Constructor),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Symbol {
+    pub access: Access,
+    pub kind: Kind,
+}
+
 #[derive(Default)]
 pub struct Parsed {
     pub modules: Vec<Module>,
     pub refs: Vec<Reference>,
-    pub symbols: Set<Parts>,
+    pub symbols: Map<Parts, Symbol>,
+    pub uses: Map<Parts, Set<Usage>>,
     pub externals: Set<Parts>,
     pub api: Set<String>,
     pub gaps: Vec<(Line, &'static str)>,
@@ -35,8 +88,15 @@ pub struct Reference {
     pub line: Line,
     pub kind: &'static str,
     pub alias: Option<String>,
-    pub exported: bool,
+    pub access: Access,
+    pub in_block: bool,
     pub absolute: bool,
+}
+
+impl Reference {
+    pub fn is_glob(&self) -> bool {
+        self.kind == "import" && self.path.last().is_some_and(|s| s == "*")
+    }
 }
 
 fn name(i: &syn::Ident) -> String {
@@ -110,6 +170,9 @@ struct Collector<'a> {
     features: &'a Set<String>,
     scope: Parts,
     block: usize,
+    used: Set<(String, Usage)>,
+    bound: Set<String>,
+    block_glob: bool,
 }
 
 impl Collector<'_> {
@@ -169,6 +232,7 @@ impl Collector<'_> {
 
     fn def(&mut self, id: &syn::Ident, vis: &Visibility, kind: &str, signature: impl ToTokens) {
         if self.block > 0 {
+            self.bound.insert(name(id));
             return;
         }
         let mut path = self.scope.clone();
@@ -181,20 +245,43 @@ impl Collector<'_> {
                 digest(signature.to_token_stream().to_string())
             ));
         }
-        self.facts.symbols.insert(path);
+        let kind = match kind {
+            "mod" => Kind::Module,
+            "fn" | "const" | "static" => Kind::Value,
+            _ => Kind::Type,
+        };
+        self.facts.symbols.insert(
+            path,
+            Symbol {
+                access: vis.into(),
+                kind,
+            },
+        );
     }
 
-    fn tree(&mut self, t: &UseTree, mut path: Parts, absolute: bool, exported: bool) {
+    fn record(&mut self, ident: String, usage: Usage) {
+        let mut path = self.scope.clone();
+        path.push(ident);
+        self.facts.uses.entry(path).or_default().insert(usage);
+    }
+
+    fn bare(&mut self, path: &syn::Path, usage: Usage) {
+        if path.leading_colon.is_none() && path.segments.len() == 1 {
+            self.used.insert((name(&path.segments[0].ident), usage));
+        }
+    }
+
+    fn tree(&mut self, t: &UseTree, mut path: Parts, absolute: bool, access: Access) {
         let alias = match t {
             UseTree::Group(g) => {
                 for child in &g.items {
-                    self.tree(child, path.clone(), absolute, exported)
+                    self.tree(child, path.clone(), absolute, access)
                 }
                 return;
             }
             UseTree::Path(p) => {
                 path.push(name(&p.ident));
-                self.tree(&p.tree, path, absolute, exported);
+                self.tree(&p.tree, path, absolute, access);
                 return;
             }
             UseTree::Rename(r) => {
@@ -215,8 +302,16 @@ impl Collector<'_> {
             }
         };
         let alias = if self.block == 0 {
+            if !absolute && path.len() > 1 {
+                self.record(path[0].clone(), Usage::Prefix);
+            }
             alias
         } else {
+            if let Some(local) = alias {
+                self.bound.insert(local);
+            } else {
+                self.block_glob = true;
+            }
             self.facts
                 .gaps
                 .push((t.span().start().line, "block_import"));
@@ -228,7 +323,8 @@ impl Collector<'_> {
             line: t.span().start().line,
             kind: "import",
             alias,
-            exported,
+            access,
+            in_block: self.block != 0,
             absolute,
         });
     }
@@ -266,12 +362,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                 return;
             }
             Item::Use(v) => {
-                self.tree(
-                    &v.tree,
-                    vec![],
-                    v.leading_colon.is_some(),
-                    matches!(v.vis, Visibility::Public(_)),
-                );
+                self.tree(&v.tree, vec![], v.leading_colon.is_some(), (&v.vis).into());
                 if matches!(v.vis, Visibility::Public(_)) {
                     self.facts.api.insert(format!(
                         "{}:use:{}",
@@ -285,7 +376,14 @@ impl<'s> Visit<'s> for Collector<'_> {
             Item::Struct(v) => {
                 let mut decl = v.clone();
                 decl.attrs.clear();
-                self.def(&v.ident, &v.vis, "struct", decl)
+                self.def(&v.ident, &v.vis, "struct", decl);
+                if self.block == 0 && !matches!(v.fields, syn::Fields::Named(_)) {
+                    let mut path = self.scope.clone();
+                    path.push(name(&v.ident));
+                    if let Some(symbol) = self.facts.symbols.get_mut(&path) {
+                        symbol.kind = Kind::Constructor;
+                    }
+                }
             }
             Item::Enum(v) => {
                 let mut decl = v.clone();
@@ -351,8 +449,31 @@ impl<'s> Visit<'s> for Collector<'_> {
             _ => (),
         }
         visit::visit_item(self, item);
+        // Une liaison locale peut masquer un import. Écarter le nom dans
+        // l'élément entier, sans contaminer les fonctions voisines.
+        if self.block == 0 {
+            for (ident, usage) in std::mem::take(&mut self.used) {
+                if !self.block_glob && !self.bound.contains(&ident) {
+                    self.record(ident, usage);
+                }
+            }
+            self.bound.clear();
+            self.block_glob = false;
+        }
     }
 
+    fn visit_pat_ident(&mut self, p: &'s syn::PatIdent) {
+        self.bound.insert(name(&p.ident));
+        visit::visit_pat_ident(self, p);
+    }
+    fn visit_type_param(&mut self, p: &'s syn::TypeParam) {
+        self.bound.insert(name(&p.ident));
+        visit::visit_type_param(self, p);
+    }
+    fn visit_const_param(&mut self, p: &'s syn::ConstParam) {
+        self.bound.insert(name(&p.ident));
+        visit::visit_const_param(self, p);
+    }
     fn visit_block(&mut self, v: &'s syn::Block) {
         self.block += 1;
         visit::visit_block(self, v);
@@ -361,13 +482,18 @@ impl<'s> Visit<'s> for Collector<'_> {
     fn visit_attribute(&mut self, a: &'s Attribute) {
         // Les déclarations sont filtrées dans skip. Une configuration plus
         // fine inconnue (expression, champ, méthode) limite la couverture.
-        if a.path().is_ident("cfg")
-            && a.parse_args::<Meta>()
+        if a.path().is_ident("cfg") {
+            let active = a
+                .parse_args::<Meta>()
                 .ok()
-                .and_then(|m| enabled(&m, self.features))
-                .is_none()
-        {
-            self.facts.gaps.push((a.span().start().line, "nested_cfg"));
+                .and_then(|m| enabled(&m, self.features));
+            if active.is_none() {
+                self.facts.gaps.push((a.span().start().line, "nested_cfg"));
+            }
+            // Une expression inactive ou inconnue ne prouve aucun usage.
+            if active != Some(true) {
+                self.block_glob = true;
+            }
         }
     }
     fn visit_macro(&mut self, m: &'s syn::Macro) {
@@ -381,15 +507,42 @@ impl<'s> Visit<'s> for Collector<'_> {
             .push((e.method.span().start().line, "method_dispatch"));
         visit::visit_expr_method_call(self, e);
     }
+    fn visit_expr_path(&mut self, v: &'s syn::ExprPath) {
+        if v.qself.is_none() {
+            self.bare(&v.path, Usage::Value);
+        }
+        visit::visit_expr_path(self, v);
+    }
+    fn visit_expr_struct(&mut self, v: &'s syn::ExprStruct) {
+        if v.qself.is_none() {
+            self.bare(&v.path, Usage::Type);
+        }
+        visit::visit_expr_struct(self, v);
+    }
+    fn visit_type_path(&mut self, v: &'s syn::TypePath) {
+        if v.qself.is_none() {
+            self.bare(&v.path, Usage::Type);
+        }
+        visit::visit_type_path(self, v);
+    }
+    fn visit_trait_bound(&mut self, v: &'s syn::TraitBound) {
+        self.bare(&v.path, Usage::Type);
+        visit::visit_trait_bound(self, v);
+    }
     fn visit_path(&mut self, v: &'s syn::Path) {
         if v.segments.len() > 1 {
+            if v.leading_colon.is_none() {
+                self.used
+                    .insert((name(&v.segments[0].ident), Usage::Prefix));
+            }
             self.facts.refs.push(Reference {
                 scope: self.scope.clone(),
                 path: v.segments.iter().map(|s| name(&s.ident)).collect(),
                 line: v.span().start().line,
                 kind: "path",
                 alias: None,
-                exported: false,
+                access: Access::Private,
+                in_block: self.block != 0,
                 absolute: v.leading_colon.is_some(),
             });
         }
@@ -406,6 +559,9 @@ pub fn parse(source: &str, features: &Set<String>) -> Parsed {
         features,
         scope: vec![],
         block: 0,
+        used: Set::new(),
+        bound: Set::new(),
+        block_glob: false,
     };
     match syn::parse_file(source) {
         Ok(f) => {

@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str = "ArchTuner • local architecture diagnostics and planning
   archtuner [scan] [DIR] [--json] [--portable] [--out NEW_DIR]
-  archtuner check [DIR] [--max-drift 0..100] [--json] [--portable]
+  archtuner check [DIR] [--max-drift 0..100] [--strict] [--json] [--portable]
+  --strict requires complete imports. Portable scans are always advisory.
   archtuner init [DIR]
   archtuner mcp-config [DIR] [--client codex|vscode|cursor|claude]
   archtuner mcp --stdio [--root DIR] [--state DIR]
@@ -60,6 +61,7 @@ impl Args {
                     | "--once"
                     | "--json"
                     | "--portable"
+                    | "--strict"
                     | "--max-drift"
                     | "--client"
                     | "--source"
@@ -67,7 +69,10 @@ impl Args {
             ) {
                 return Err(format!("unknown option {k}"));
             }
-            let v = if matches!(k.as_str(), "--stdio" | "--once" | "--json" | "--portable") {
+            let v = if matches!(
+                k.as_str(),
+                "--stdio" | "--once" | "--json" | "--portable" | "--strict"
+            ) {
                 String::from("yes")
             } else {
                 i.next()
@@ -194,7 +199,7 @@ fn run() -> R<()> {
     if let Some(k) = args.0.keys().find(|k| {
         matches!(
             k.as_str(),
-            "--json" | "--portable" | "--max-drift" | "--client"
+            "--json" | "--portable" | "--strict" | "--max-drift" | "--client"
         )
     }) {
         return Err(format!("invalid option {k} for {cmd}"));

@@ -32,6 +32,14 @@ La comparaison indique uniquement l’égalité des empreintes retenues. Une dé
 
 La découverte considère les manifestes de paquets présents sous la racine. Elle traite les cibles usuelles, les modules imbriqués, les attributs de chemin littéraux, les dépendances locales renommées ou héritées du workspace, les fonctionnalités simples par défaut, les imports groupés, les alias, `crate`, `self`, `super` et les chemins qualifiés. Elle ne reproduit pas toute la sélection de membres et de cibles de Cargo. La sélection des options transitives, les macros, les variantes conditionnelles fines, les dépendances générées, certains réexports ou alias en chaîne et la résolution de types exigent des contrôles complémentaires. Les appels sans qualification ne créent pas un deuxième lien après un import.
 
+### Imports globaux à partir de la version 0.3.0
+
+Pour `use crate::b::*`, un usage visible comme `from_b()` justifie un seul lien d’import vers le module fournisseur, même si plusieurs appels utilisent le même symbole. Le collecteur distingue les valeurs, les types et les préfixes de chemin. Les imports nommés priment. Les alias de modules et les réexportations simples conservent le passage par la façade. Les réexportations par `*` sont traitées avant les portées consommatrices, sans expansion récursive des chaînes de globaux.
+
+Un import sans usage démontrable (`unproven_glob`), plusieurs fournisseurs possibles (`ambiguous_glob`), une visibilité insuffisante (`private_symbol`) ou un import global dans un bloc (`block_import`) limitent la couverture. Les noms liés localement sont écartés dans l’élément englobant. Une condition imbriquée inactive ou indécidable peut écarter les usages de cet élément. Ce choix prudent peut laisser des liens réels sans preuve. Les méthodes de traits, les variantes d’énumérations et le contenu des macros restent hors du mécanisme de preuve des globaux.
+
+### Indicateurs de couverture
+
 | Champ | Interprétation |
 |---|---|
 | `syntax_complete` | Fichiers actifs accessibles et parsés dans le profil choisi |
