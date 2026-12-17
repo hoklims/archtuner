@@ -1,7 +1,7 @@
 use super::{
     cargo::{parent, relative, Package},
     fingerprint::digest,
-    syntax::{Access, Kind, Parsed, Parts, Reference, Symbol},
+    syntax::{Access, Kind, Parsed, Parts, Reference, Symbol, Usage},
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -30,6 +30,12 @@ struct Index {
     symbols: Map<Parts, Symbol>,
     externals: Map<Parts, Access>,
     macros: Map<Parts, Option<String>>,
+    variants: Map<Parts, Map<String, bool>>,
+    no_std: Set<String>,
+    no_prelude: Set<Parts>,
+    explicit: Set<Parts>,
+    opaque_globs: Set<Parts>,
+    glob_sources: Map<Parts, Vec<(Access, Parts)>>,
     gaps: Set<Gap>,
 }
 
@@ -78,6 +84,18 @@ impl Index {
             self.files
                 .insert(file.clone(), (package.into(), scope.clone()));
             self.owners.insert(scope.clone(), file.clone());
+            if parsed.no_std {
+                self.no_std.insert(target.into());
+            }
+            self.no_prelude.extend(
+                parsed
+                    .no_prelude
+                    .iter()
+                    .map(|module| joined(&scope, module)),
+            );
+            for (path, variants) in &parsed.variants {
+                self.variants.insert(joined(&scope, path), variants.clone());
+            }
             for (path, &symbol) in &parsed.symbols {
                 self.symbols.insert(joined(&scope, path), symbol);
             }
@@ -155,7 +173,7 @@ impl Index {
         let mut aliases = Map::new();
         let mut conflicts = Vec::new();
         for (file, (package, base)) in &self.files {
-            for r in &facts[file].refs {
+            for r in facts[file].refs.iter().filter(|r| r.block == 0) {
                 let Some(alias) = r.alias.as_deref().filter(|a| *a != "_") else {
                     continue;
                 };
@@ -177,6 +195,7 @@ impl Index {
         pending.retain(|key, _| !aliases.contains_key(key));
         let explicit: Set<_> = pending.keys().chain(aliases.keys()).cloned().collect();
         let mut errors = GlobErrors::new();
+        self.explicit = explicit.clone();
         let mut passes = [true, false].into_iter();
         loop {
             // Un cycle sans définition reste non résolu au point fixe.
@@ -228,7 +247,7 @@ impl Index {
             let facades: Set<_> = parsed
                 .refs
                 .iter()
-                .filter(|r| r.is_glob() && !r.in_block && r.access != Access::Private)
+                .filter(|r| r.is_glob() && r.block == 0 && r.access != Access::Private)
                 .map(|r| &r.scope)
                 .collect();
             let mut candidates = Map::<Parts, Vec<_>>::new();
@@ -241,21 +260,25 @@ impl Index {
                     continue;
                 }
                 let id = (file.clone(), i);
-                if r.in_block {
-                    errors.insert(id, "block_import");
+                if r.block != 0 {
                     continue;
                 }
                 let scope = joined(base, &r.scope);
                 let target = match self.resolve(base, r, &packages[package], packages, aliases) {
                     Ok(Some((_, path))) => path,
                     other => {
-                        opaque.insert(scope);
                         if let Err(why) = other {
                             errors.insert(id, why);
                         }
+                        self.opaque_globs.insert(scope.clone());
+                        opaque.insert(scope);
                         continue;
                     }
                 };
+                self.glob_sources
+                    .entry(scope.clone())
+                    .or_default()
+                    .push((r.access, target.clone()));
                 errors.insert(id.clone(), "unproven_glob");
                 for (symbol, &Symbol { access, kind }) in self
                     .symbols
@@ -275,10 +298,12 @@ impl Index {
                     };
                     let mut local = r.scope.clone();
                     local.push(name.clone());
-                    let used = parsed
-                        .uses
-                        .get(&local)
-                        .is_some_and(|uses| uses.iter().any(|&u| kind.matches(u)));
+                    let used = parsed.uses.get(&local).is_some_and(|uses| {
+                        uses.iter().any(|&u| {
+                            kind.matches(u)
+                                || (u == Usage::Prefix && self.externals.contains_key(symbol))
+                        })
+                    });
                     if exported.is_none() && !used {
                         continue;
                     }
@@ -311,11 +336,252 @@ impl Index {
                 let kind = self.symbols[&symbol].kind;
                 self.symbols.insert(key.clone(), Symbol { access, kind });
             }
-            if self.owners.contains_key(&symbol) {
+            if self.owners.contains_key(&symbol)
+                || matches!(self.symbols[&symbol].kind, Kind::Type | Kind::Constructor)
+                || self.externals.contains_key(&symbol)
+            {
                 aliases.insert(key, Some(symbol));
             }
         }
         errors
+    }
+
+    fn prelude(&self, scope: &Parts, name: &str, edition: &str) -> bool {
+        if (1..=scope.len()).any(|n| self.no_prelude.contains(&scope[..n]))
+            || self.opaque_globs.contains(scope)
+        {
+            return false;
+        }
+        match name {
+            "Vec" | "Box" | "String" | "ToString" | "ToOwned" => !self.no_std.contains(&scope[0]),
+            "bool" | "char" | "str" | "usize" | "isize" | "u8" | "i8" | "u16" | "i16" | "u32"
+            | "i32" | "u64" | "i64" | "u128" | "i128" | "f32" | "f64" | "Option" | "Result"
+            | "Default" | "Iterator" | "IntoIterator" | "From" | "Into" | "AsRef" | "AsMut"
+            | "Clone" | "PartialEq" | "PartialOrd" | "Ord" => true,
+            "TryFrom" | "TryInto" | "FromIterator" => matches!(edition, "2021" | "2024"),
+            "Future" | "IntoFuture" => edition == "2024",
+            _ => false,
+        }
+    }
+
+    /// Follow re-exports to inspect variants, but keep the caller's dependency
+    /// on the public facade. Never resolve a name by searching other targets.
+    fn enum_variants<'a>(
+        &'a self,
+        path: &Parts,
+        aliases: &Aliases,
+    ) -> Option<&'a Map<String, bool>> {
+        let mut current = path;
+        for _ in 0..=aliases.len() {
+            if let Some(variants) = self.variants.get(current) {
+                return Some(variants);
+            }
+            current = aliases.get(current)?.as_ref()?;
+        }
+        None
+    }
+
+    fn member(&self, path: &Parts, tail: &[String], r: &Reference, aliases: &Aliases) -> bool {
+        if tail.len() != 1
+            || !self
+                .symbols
+                .get(path)
+                .is_some_and(|s| matches!(s.kind, Kind::Type | Kind::Constructor))
+        {
+            return false;
+        }
+        // A type establishes the dependency owner, not the existence of
+        // every associated method. A use item needs an actual enum variant.
+        r.kind == "path"
+            || self
+                .enum_variants(path, aliases)
+                .is_some_and(|v| v.contains_key(&tail[0]))
+    }
+
+    fn proves_glob(
+        &self,
+        scope: &Parts,
+        target: &Parts,
+        used: &Set<(String, Usage)>,
+        aliases: &Aliases,
+    ) -> bool {
+        let variants = self.enum_variants(target, aliases);
+        used.iter().any(|(id, usage)| {
+            let mut local = scope.clone();
+            local.push(id.clone());
+            if self.symbols.contains_key(&local)
+                || self.explicit.contains(&local)
+                || aliases.contains_key(&local)
+            {
+                return false;
+            }
+            if let Some(v) = variants {
+                return v.get(id).is_some_and(|unit| match usage {
+                    Usage::UnitArm => *unit,
+                    Usage::Variant => true,
+                    _ => false,
+                });
+            }
+            let mut key = target.clone();
+            key.push(id.clone());
+            self.owners.contains_key(target)
+                && self
+                    .symbols
+                    .get(&key)
+                    .is_some_and(|s| visible(s.access, target, scope) && s.kind.matches(*usage))
+        })
+    }
+
+    /// Find a single enum behind module globs, keeping the outer provider
+    /// for the graph. Visit each module once, including diamond-shaped
+    /// re-exports. An opaque source or two definitions prevent a proof.
+    fn glob_enum<'a>(
+        &'a self,
+        scope: &Parts,
+        name: &str,
+        aliases: &Aliases,
+    ) -> Option<(&'a str, Parts)> {
+        let mut stack = vec![(scope, None)];
+        let mut seen = Set::new();
+        let mut found = None;
+        while let Some((module, provider)) = stack.pop() {
+            // A parent facade often re-exports this consumer. Its private
+            // imports are only in scope at the initial lookup.
+            if provider.is_some() && module == scope {
+                continue;
+            }
+            if !seen.insert(module) {
+                continue;
+            }
+            if self.opaque_globs.contains(module) {
+                return None;
+            }
+            let mut key = module.clone();
+            key.push(name.to_owned());
+            if let Some(symbol) = self.symbols.get(&key) {
+                if self.explicit.contains(&key) || !aliases.contains_key(&key) {
+                    if !visible(symbol.access, module, scope) {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return None;
+                    }
+                    self.enum_variants(&key, aliases)?;
+                    found = Some((provider?, key));
+                    continue;
+                }
+            }
+            if let Some(sources) = self.glob_sources.get(module) {
+                for (access, target) in sources {
+                    if module == scope
+                        || (*access != Access::Private && visible(*access, module, scope))
+                    {
+                        let outer = provider.unwrap_or(self.owners.get(target)?.as_str());
+                        stack.push((target, Some(outer)));
+                    }
+                }
+            }
+        }
+        let (owner, key) = found?;
+        let mut local = scope.clone();
+        local.push(name.to_owned());
+        // Keep the already bound direct facade when the same enum can
+        // also be reached through a longer chain.
+        if let Some(Some(dest)) = aliases.get(&local) {
+            let provider = self.owners.get(&dest[..dest.len() - 1])?;
+            return Some((provider.as_str(), key));
+        }
+        Some((owner, key))
+    }
+
+    fn block_globs<'a>(
+        &'a self,
+        parsed: &Parsed,
+        base: &Parts,
+        p: &Package,
+        packages: &Map<String, Package>,
+        aliases: &Aliases,
+    ) -> BlockGlobs<'a> {
+        let mut result = BlockGlobs::default();
+        for (block_id, block) in parsed
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.globs.is_empty())
+        {
+            let mut candidates = Vec::new();
+            let mut variants = Set::new();
+            for i in &block.globs {
+                let r = &parsed.refs[*i];
+                let scope = joined(base, &r.scope);
+                let target = expand(parsed, *i, &p.edition, &result)
+                    .ok()
+                    .and_then(|mut scoped| {
+                        scoped.to_mut().path.pop();
+                        if scoped.path.len() == 2 && scoped.path[0] == "self" {
+                            let key = joined(&scope, &scoped.path[1..]);
+                            if !self.explicit.contains(&key) && !self.symbols.contains_key(&key) {
+                                return self.glob_enum(&scope, &scoped.path[1], aliases);
+                            }
+                            if let Some(Some(dest)) = aliases.get(&key) {
+                                let owner = self.owners.get(&dest[..dest.len() - 1])?;
+                                return Some((owner.as_str(), dest.clone()));
+                            }
+                        }
+                        self.resolve(base, &scoped, p, packages, aliases)
+                            .ok()
+                            .flatten()
+                    });
+                let Some((owner, key)) = target else {
+                    break;
+                };
+                // Competing globs are only decidable here when every
+                // provider is a known enum with distinct active variants.
+                if block.globs.len() > 1 {
+                    let Some(names) = self.enum_variants(&key, aliases) else {
+                        break;
+                    };
+                    if names.keys().any(|name| !variants.insert(name)) {
+                        break;
+                    }
+                }
+                candidates.push((i, owner, key, scope));
+            }
+            if candidates.len() != block.globs.len() {
+                result.uncertain.insert(block_id);
+                continue;
+            }
+            for (i, owner, key, scope) in candidates {
+                let r = &parsed.refs[*i];
+                if r.access != Access::Private
+                    || !self.proves_glob(&scope, &key, &block.uses, aliases)
+                {
+                    continue;
+                }
+                // Bind a module or type exposed by the wildcard only in this
+                // block and descendants. Its members may belong to another file.
+                if self.owners.contains_key(&key) {
+                    for (id, usage) in &block.uses {
+                        if *usage != Usage::Prefix {
+                            continue;
+                        }
+                        let mut member = key.clone();
+                        member.push(id.clone());
+                        if self.symbols.get(&member).is_some_and(|s| {
+                            visible(s.access, &key, &scope) && s.kind.matches(*usage)
+                        }) {
+                            result
+                                .prefixes
+                                .entry(block_id)
+                                .or_default()
+                                .insert(id.clone(), *i);
+                        }
+                    }
+                }
+                result.targets.insert(*i, (owner, key));
+            }
+        }
+        result
     }
 
     fn resolve<'a>(
@@ -327,6 +593,9 @@ impl Index {
         aliases: &Aliases,
     ) -> Result<Option<(&'a str, Parts)>, &'static str> {
         let scope = joined(base, &r.scope);
+        if r.lexical_type {
+            return Ok(None);
+        }
         let mut current = scope.clone();
         let mut tail = &r.path[..];
         let first = tail.first().ok_or("empty_path")?;
@@ -376,6 +645,24 @@ impl Index {
                             )));
                         }
                     }
+                    if !tail.is_empty() && self.member(&current, tail, r, aliases) {
+                        if r.kind == "path" {
+                            // The named type import already accounts for this dependency.
+                            return Ok(None);
+                        }
+                        let owner = self
+                            .owners
+                            .get(&current[..current.len() - 1])
+                            .ok_or("unknown_module")?;
+                        current.extend_from_slice(tail);
+                        return Ok(Some((owner, current)));
+                    }
+                    if r.kind == "path"
+                        && self.externals.contains_key(&current)
+                        && !self.symbols.contains_key(&pref)
+                    {
+                        return Ok(None);
+                    }
                     if (tail.is_empty() || self.externals.contains_key(&current))
                         && !self.owners.contains_key(&current)
                     {
@@ -401,13 +688,19 @@ impl Index {
                     if r.is_glob() {
                         return Err("unsupported_glob_target");
                     }
-                    if r.kind == "import" && tail.len() > 1 {
+                    if tail.len() > 1 && !self.member(&pref, &tail[1..], r, aliases) {
                         return Err("associated_path");
                     }
                     return Ok(Some((
                         self.owners.get(&current).ok_or("unknown_module")?,
                         pref,
                     )));
+                } else if r.kind == "path"
+                    && !r.absolute
+                    && !self.explicit.contains(&pref)
+                    && self.prelude(&scope, first, &p.edition)
+                {
+                    return Ok(None);
                 } else {
                     return Err("unbound_path");
                 }
@@ -463,7 +756,15 @@ impl Index {
                         current = module.clone();
                         continue;
                     }
-                    return Err("associated_path");
+                    if !self.member(&current, &tail[i + 1..], r, aliases) {
+                        return Err("associated_path");
+                    }
+                    if r.kind == "path" && r.imported_prefix {
+                        return Ok(None);
+                    }
+                    if r.kind == "import" {
+                        current.extend_from_slice(&tail[i + 1..]);
+                    }
                 }
                 break;
             } else {
@@ -472,6 +773,80 @@ impl Index {
         }
         Ok(Some((facade.unwrap_or(owner), current)))
     }
+}
+
+#[derive(Default)]
+struct BlockGlobs<'a> {
+    targets: Map<usize, (&'a str, Parts)>,
+    prefixes: Map<usize, Map<String, usize>>,
+    uncertain: Set<usize>,
+}
+
+/// Expand only block-local names. Module aliases and visibility are then
+/// checked by the ordinary resolver. Jump to the declaring scope at each
+/// substitution so a nested binding cannot change an outer import.
+fn expand<'a>(
+    parsed: &'a Parsed,
+    index: usize,
+    edition: &str,
+    globs: &BlockGlobs,
+) -> Result<std::borrow::Cow<'a, Reference>, &'static str> {
+    use std::borrow::Cow;
+    let original = &parsed.refs[index];
+    let mut r = Cow::Borrowed(original);
+    let mut block = r.block;
+    if block == 0 {
+        return Ok(r);
+    }
+    if let Some(local) = r.alias.as_ref().filter(|name| name.as_str() != "_") {
+        if parsed.blocks[block].names.get(local) != Some(&Some(index)) {
+            return Err("ambiguous_alias");
+        }
+    }
+    let mut visited = Set::new();
+    let mut declaration = index;
+    while block != 0 && !r.absolute && !(r.kind == "import" && edition == "2015") {
+        let first = r.path.first().ok_or("empty_path")?;
+        if matches!(first.as_str(), "self" | "crate" | "super") {
+            break;
+        }
+        let scope = &parsed.blocks[block];
+        let binding = scope.names.get(first).copied();
+        let via_glob = globs
+            .prefixes
+            .get(&block)
+            .and_then(|m| m.get(first))
+            .copied();
+        let opaque = globs.uncertain.contains(&block);
+        block = scope.parent;
+        let (next, glob) = match (binding, via_glob) {
+            (Some(None), _) => return Err("ambiguous_alias"),
+            (Some(Some(next)), _) => (next, false),
+            (None, Some(next)) => (next, true),
+            (None, None) if opaque && !r.lexical_type => return Err("ambiguous_glob"),
+            _ => continue,
+        };
+        let import = &parsed.refs[next];
+        if next == declaration && (glob || import.path.len() == 1) {
+            continue;
+        }
+        if !visited.insert(next) {
+            return Err("ambiguous_alias");
+        }
+        block = import.block;
+        declaration = next;
+        let out = r.to_mut();
+        out.absolute = import.absolute || edition == "2015";
+        out.lexical_type = false;
+        if glob {
+            out.path
+                .splice(..0, import.path[..import.path.len() - 1].iter().cloned());
+        } else {
+            out.imported_prefix |= out.path.len() == 2;
+            out.path.splice(..1, import.path.iter().cloned());
+        }
+    }
+    Ok(r)
 }
 
 #[derive(Default)]
@@ -536,6 +911,11 @@ pub(super) fn project(
     let mut imports = 0;
     let mut unknown_imports = 0;
     let mut unresolved = vec![];
+    let mut qualified_paths = 0;
+    let mut unresolved_paths = 0;
+    let mut block_imports = 0;
+    let mut unresolved_block_imports = 0;
+    let mut block_gaps = Set::new();
     // Keep per-occurrence fingerprints outside the public graph. A single
     // diagnostic line can contain several method calls or macros.
     let mut site_keys = vec![];
@@ -551,10 +931,20 @@ pub(super) fn project(
                 .as_ref()
                 .filter(|id| facts[file].macro_names.contains(*id))
             {
-                macro_imports.insert((file, &r.scope, id, r.absolute, &r.path));
+                macro_imports.insert((file, &r.scope, r.block, id, r.absolute, &r.path));
             }
         }
     }
+    let block_globs: Map<_, _> = index
+        .files
+        .iter()
+        .map(|(file, (package, base))| {
+            (
+                file,
+                index.block_globs(facts[file], base, &packages[package], packages, &aliases),
+            )
+        })
+        .collect();
     // Imports first, then paths. Bindings live in a concrete crate and module.
     for imports_pass in [true, false] {
         for (file, (package, base)) in &index.files {
@@ -566,9 +956,27 @@ pub(super) fn project(
                 .filter(|(_, r)| (r.kind == "import") == imports_pass)
             {
                 if imports_pass {
-                    imports += 1
+                    imports += 1;
+                    if r.block != 0 {
+                        block_imports += 1;
+                    }
+                } else {
+                    qualified_paths += 1;
                 }
-                let result = if facts[file].enum_globs.contains(&i) {
+                let result = if r.block != 0 {
+                    let globs = &block_globs[file];
+                    if r.is_glob() {
+                        globs
+                            .targets
+                            .get(&i)
+                            .cloned()
+                            .map(Some)
+                            .ok_or("block_import")
+                    } else {
+                        expand(facts[file], i, &p.edition, globs)
+                            .and_then(|scoped| index.resolve(base, &scoped, p, packages, &aliases))
+                    }
+                } else if facts[file].enum_globs.contains(&i) {
                     if matches!(p.edition.as_str(), "2015" | "unknown")
                         && r.path.len() == 2
                         && (base.len() > 1 || !r.scope.is_empty())
@@ -608,7 +1016,7 @@ pub(super) fn project(
                             let local = r
                                 .alias
                                 .as_ref()
-                                .filter(|_| r.scope.is_empty() && !r.in_block);
+                                .filter(|_| r.scope.is_empty() && r.block == 0);
                             bindings.entry(k.0.clone()).or_default().push(json!({
                                 "to":k.1,"symbol":r.path.last(),"local":local,"line":r.line,
                                 "retain":r.access!=Access::Private || local.is_none_or(|key|facts[file].other_uses.contains(key))
@@ -636,7 +1044,11 @@ pub(super) fn project(
                         }
                     }
                     Err(why) => {
-                        if let Some(alias) = r.alias.as_ref().filter(|_| r.scope.is_empty()) {
+                        if let Some(alias) = r
+                            .alias
+                            .as_ref()
+                            .filter(|_| r.scope.is_empty() && r.block == 0)
+                        {
                             unknown_bindings
                                 .entry(mapping[file].clone())
                                 .or_default()
@@ -646,7 +1058,13 @@ pub(super) fn project(
                             opaque.insert((mapping[file].clone(), owner.clone()));
                         }
                         if imports_pass {
-                            unknown_imports += 1
+                            unknown_imports += 1;
+                            if r.block != 0 {
+                                unresolved_block_imports += 1;
+                                block_gaps.insert((file.clone(), r.line, "block_import"));
+                            }
+                        } else {
+                            unresolved_paths += 1;
                         }
                         unresolved.push(json!({"file":file,"line":r.line,"kind":r.kind,"reason":why,"path":r.path.join("::")}));
                         site_keys.push(r.site.as_slice());
@@ -676,7 +1094,7 @@ pub(super) fn project(
             id,
             json!({"items":declarations,"imports":bindings.remove(id).unwrap_or_default(),
                 "unknown":unknown_bindings.remove(id).unwrap_or_default(),
-                "wildcard":facts[file].refs.iter().any(|r| r.is_glob() && !r.in_block && r.scope.is_empty())}),
+                "wildcard":facts[file].refs.iter().any(|r| r.is_glob() && r.block==0 && r.scope.is_empty())}),
         );
     }
     let mut degree: Map<String, (usize, usize)> = Map::new();
@@ -703,7 +1121,7 @@ pub(super) fn project(
     let mut limits = Set::new();
     let mut import_limits = Set::new();
     let mut api_scope = true;
-    for (file, line, why) in &index.gaps {
+    for (file, line, why) in index.gaps.union(&block_gaps) {
         limits.insert(*why);
         if !matches!(
             *why,
@@ -757,6 +1175,8 @@ pub(super) fn project(
             "public_api_complete":syntax_complete && api_scope,
             "confirmed_imports":resolved,"confirmed_import_edges":import_edges,
             "unresolved_imports":unknown_imports,"external_imports":external,
+            "qualified_paths":qualified_paths,"unresolved_paths":unresolved_paths,
+            "block_imports":block_imports,"unresolved_block_imports":unresolved_block_imports,
             "imports":imports,"public_signatures":signatures.len(),"production_files":mapping.len(),
             "excluded_files":excluded,"inactive_regions":inactive,"test_files":test_files,
             "test_regions":test_regions,"limitations":limits,"packages":profiles

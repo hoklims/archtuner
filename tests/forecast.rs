@@ -73,6 +73,56 @@ fn compare(root: &Path, flags: &[&str], code: i32) -> J {
 }
 
 #[test]
+fn cli_separates_block_imports_from_unresolved_qualified_paths() {
+    let d = tempfile::tempdir().unwrap();
+    sample(
+        d.path(),
+        "fn f(){use crate::b as api; let _:api::B;}\nfn g(){api::read();}",
+    );
+    for op in ["scan", "check"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_archtuner"))
+            .current_dir(d.path())
+            .args([op, ".", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let v: J = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["block_imports"], 1);
+        assert_eq!(v["unresolved_block_imports"], 0);
+        assert_eq!(v["qualified_paths"], 2);
+        assert_eq!(v["unresolved_paths"], 1);
+        assert_eq!(
+            v["path_issues"][0],
+            json!({"file":"src/error.rs","line":2,"reason":"unbound_path"})
+        );
+    }
+}
+
+#[test]
+fn block_imports_reconcile_only_when_the_qualified_owner_is_known() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    let stable = "fn read(){use crate::b as api; let _:api::B; Vec::new();}";
+    sample(&r.join("base"), &format!("use crate::a::A;\n{stable}"));
+    let raw = arch_capture::capture(&r.join("base")).unwrap();
+    let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+    arch_engine::save(&r.join("decision.json"), &report).unwrap();
+    sample(&r.join("copy"), stable);
+    let good = compare(r, &["--fail-on-mismatch"], 0);
+    assert_eq!(good["status"], "match");
+    sample(&r.join("copy"), &stable.replace("api::B", "api::Unknown"));
+    let bad = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(bad["matches_topology"], true);
+    assert_eq!(bad["status"], "indeterminate");
+    assert_eq!(bad["observed"]["unresolved_paths"], 1);
+    sample(
+        &r.join("copy"),
+        &format!("{stable} fn extra(){{ let _:crate::c::C; }}"),
+    );
+    assert_eq!(compare(r, &["--fail-on-mismatch"], 1)["status"], "mismatch");
+}
+
+#[test]
 fn classic_imports_can_match_but_changed_macro_definitions_block_success() {
     let (d, cfg, _, _) = fixture();
     let r = d.path();

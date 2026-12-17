@@ -77,6 +77,283 @@ fn degree_check(v: &Value) {
 }
 
 #[test]
+fn a_block_alias_cannot_prove_an_unrelated_module_glob() {
+    let r = Repo::new("mod left; mod right; mod client;");
+    r.put("src/left.rs", "pub enum Light { Wrong }");
+    r.put("src/right.rs", "pub enum Light { On }");
+    r.put(
+        "src/client.rs",
+        "use crate::left::*; fn f(){use Light::*; use crate::right::Light; let _=On;}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_imports"], 1);
+    assert_eq!(v["coverage"]["unresolved_block_imports"], 0);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edge(&v, "client", "right")["kinds"]["import"], 2);
+}
+
+#[test]
+fn nested_glob_reexports_keep_the_outer_owner_and_reject_competing_sources() {
+    let r = Repo::new("mod facade; mod inner; mod types; mod other; mod client;");
+    r.put("src/types.rs", "pub enum Light{Off, On}");
+    r.put("src/other.rs", "pub enum Light{Off, On}");
+    r.put("src/inner.rs", "pub use crate::types::*;");
+    r.put(
+        "src/facade.rs",
+        "pub use crate::inner::*; pub struct Marker;",
+    );
+    r.put("src/client.rs","use crate::facade::*; fn f(x:Light,_:Marker){use self::Light::*; match x { On|Off => () }}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_block_imports"], 0);
+    assert_eq!(edge(&v, "client", "facade")["kinds"]["import"], 2);
+    r.put("src/client.rs","use crate::facade::*; pub struct Client; fn f(x:Light,_:Marker){use self::Light::*; match x { On|Off => () }}");
+    r.put("src/other.rs", "use crate::types::Light; pub struct Other;");
+    r.put("src/facade.rs","pub use crate::inner::*; pub use crate::client::*; pub use crate::other::*; pub struct Marker;");
+    assert_eq!(r.read()["coverage"]["unresolved_block_imports"], 0);
+    r.put("src/other.rs", "pub enum Light{Off, On}");
+    r.put(
+        "src/facade.rs",
+        "pub use crate::inner::*; pub use crate::other::*; pub struct Marker;",
+    );
+    assert_eq!(r.read()["coverage"]["unresolved_block_imports"], 1);
+}
+
+#[test]
+fn disjoint_enum_globs_support_nested_patterns_but_overlaps_stay_unknown() {
+    let r = Repo::new(
+        "enum Outer{ Wrap(Inner) } enum Inner{ A, B }
+        fn f(v:Outer){use Outer::*; use Inner::*; match v { Wrap(A) | Wrap(B) => () }}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["confirmed_imports"], 2);
+    assert_eq!(v["coverage"]["block_imports"], 2);
+    assert_eq!(v["coverage"]["unresolved_block_imports"], 0);
+    r.put(
+        "src/lib.rs",
+        "enum Outer{ Wrap(Inner), A } enum Inner{ A, B }
+        fn f(v:Outer){use Outer::*; use Inner::*; match v { Wrap(A) | Wrap(B) => () }}",
+    );
+    assert_eq!(r.read()["coverage"]["unresolved_block_imports"], 2);
+}
+
+#[test]
+fn block_globs_bind_module_prefixes_and_ignore_match_bindings() {
+    let r = Repo::new("mod tools; mod client;");
+    r.put("src/tools.rs", "pub mod api; pub fn read(){}");
+    r.put("src/tools/api.rs", "pub fn read(){}");
+    r.put("src/client.rs", "fn f(){use crate::tools::*; api::read();}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["complete"], true);
+    assert_eq!(edge(&v, "client", "tools__api")["kinds"]["path"], 1);
+    r.put(
+        "src/client.rs",
+        "fn f(x:u8)->u8 {use crate::tools::*; match x { read => read }}",
+    );
+    assert_eq!(r.read()["coverage"]["confirmed_imports"], 0);
+    r.put("src/tools.rs", "#[path=\"tools/api.rs\"] pub mod Vec;");
+    r.put("src/client.rs", "fn f(){use crate::tools::*; Vec::read();}");
+    let v = r.read();
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn prelude_opt_out_stays_with_its_module() {
+    let r =
+        Repo::new("#[no_implicit_prelude] mod isolated {fn f(){Vec::new();}}\nfn g(){Vec::new();}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_paths"], 1);
+    assert_eq!(v["graph"]["unresolved"]["items"][0]["line"], 1);
+    r.put("src/lib.rs", "mod isolated;\nfn g(){Vec::new();}");
+    r.put(
+        "src/isolated.rs",
+        "#![no_implicit_prelude]\nfn f(){Vec::new();}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_paths"], 1);
+    assert_eq!(
+        v["graph"]["unresolved"]["items"][0]["file"],
+        "src/isolated.rs"
+    );
+}
+
+#[test]
+fn block_type_aliases_do_not_duplicate_edges_or_bind_themselves() {
+    let r = Repo::new("mod client; mod types;");
+    r.put(
+        "src/types.rs",
+        "pub struct Token; impl Token { pub fn make(){} }",
+    );
+    r.put(
+        "src/client.rs",
+        "fn read(){use crate::types::Token as T; T::make(); use std; let _:std::io::Result<()>;}",
+    );
+    let v = r.read();
+    assert_eq!(edge(&v, "client", "types")["weight"], 1);
+    assert_eq!(v["coverage"]["complete"], true);
+}
+
+#[test]
+fn block_aliases_follow_lexical_scopes_even_before_the_use() {
+    let r = Repo::new("mod left; mod right; mod client;");
+    r.put("src/left.rs", "pub fn f(){}");
+    r.put("src/right.rs", "pub fn f(){}");
+    r.put(
+        "src/client.rs",
+        "mod api; fn run() {
+        api::f();
+        use crate::left as api;
+        { use crate::right as api; api::f(); }
+        { api::f(); }
+    }",
+    );
+    r.put("src/client/api.rs", "pub fn f(){}");
+    let v = r.read();
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(edge(&v, "client", "left")["kinds"]["path"], 2);
+    assert_eq!(edge(&v, "client", "right")["kinds"]["path"], 1);
+    assert_eq!(v["coverage"]["complete"], true);
+    r.put(
+        "src/client.rs",
+        "fn run(){ {use crate::left as api;} api::f(); } fn other(){api::f();}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["coverage"]["unresolved_paths"], 2);
+    assert_eq!(edge(&v, "client", "left")["weight"], 1);
+}
+
+#[test]
+fn block_import_chains_keep_private_missing_and_circular_names_unknown() {
+    let r = Repo::new("mod tools; mod client;");
+    r.put("src/tools.rs", "pub fn read(){} fn secret(){}");
+    r.put(
+        "src/client.rs",
+        "fn f(){ use api::read as fetch; use crate::tools as api;
+        use std::collections::{BTreeMap as Map, BTreeSet}; fetch(); Map::new(); }",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["confirmed_imports"], 2);
+    assert_eq!(v["coverage"]["external_imports"], 2);
+    assert_eq!(v["coverage"]["complete"], true);
+    for bad in [
+        "use crate::tools::secret;",
+        "use a as b; use b as a;",
+        "use crate::tools as a; use crate::tools as a;",
+        "use crate::missing as api; api::read();",
+    ] {
+        r.put("src/client.rs", &format!("fn f(){{{bad}}}"));
+        let v = r.read();
+        assert_eq!(v["coverage"]["imports_complete"], false, "{bad}");
+        assert_eq!(v["coverage"]["confirmed_imports"], 0, "{bad}");
+    }
+}
+
+#[test]
+fn imported_enum_globs_follow_the_facade_and_only_active_variants() {
+    let r = Repo::new("mod types; mod api; mod client;");
+    r.put(
+        "src/types.rs",
+        "pub enum Light { Off, On, #[cfg(test)] Hidden }",
+    );
+    r.put("src/api.rs", "pub use crate::types::Light as Signal;");
+    r.put(
+        "src/client.rs",
+        "use crate::api::Signal as Lamp;
+        fn f(x:Lamp){ use Lamp::*; match x { Off | On => () } }",
+    );
+    let mut cache = CaptureCache::default();
+    let v = cache.capture(&r.0).unwrap();
+    assert_eq!(v["coverage"]["complete"], true);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(edge(&v, "client", "api")["kinds"]["import"], 2);
+    r.put(
+        "src/types.rs",
+        "pub enum Light { #[cfg(test)] Off, #[cfg(test)] On }",
+    );
+    let changed = cache.capture(&r.0).unwrap();
+    assert_eq!(changed, r.read());
+    assert_eq!(changed["coverage"]["unresolved_imports"], 1);
+    r.put("src/types.rs", "pub enum Light { On, Off }");
+    r.put(
+        "src/client.rs",
+        "fn f(){use crate::types::Light as L; use L::*; let x=L::On; match x {On|Off=>()} }",
+    );
+    assert_eq!(r.read()["coverage"]["complete"], true);
+}
+
+#[test]
+fn block_globs_require_a_unique_active_unshadowed_use() {
+    let r = Repo::new("mod tools; mod client;");
+    r.put("src/tools.rs", "pub fn run(){} pub enum Mode { A, B(u8) }");
+    r.put("src/client.rs", "fn f(){ use crate::tools::*; run(); }");
+    assert_eq!(r.read()["coverage"]["confirmed_imports"], 1);
+    for body in [
+        "use crate::tools::*; let run=0; run;",
+        "use crate::tools::*; { let run=0; run; }",
+        "use crate::tools::Mode::*; #[cfg(any())] A;",
+        "use crate::tools::Mode::*; match x { B => () }",
+        "use crate::tools::*; crate::tools::run();",
+        "{use crate::tools::*;} run();",
+        "use crate::tools::Mode::*; use other::*; A;",
+    ] {
+        r.put("src/client.rs", &format!("fn f(){{{body}}}"));
+        assert_eq!(r.read()["coverage"]["confirmed_imports"], 0, "{body}");
+    }
+}
+
+#[test]
+fn qualified_paths_distinguish_lexical_types_prelude_and_unknown_roots() {
+    let r =
+        Repo::new("struct S; impl S { fn f<T>() { Self::N; T::N; Vec::new(); i128::from(1u8); } }");
+    let v = r.read();
+    assert_eq!(v["coverage"]["complete"], true);
+    assert_eq!(v["coverage"]["qualified_paths"], 4);
+    assert_eq!(v["coverage"]["unresolved_paths"], 0);
+    for src in [
+        "fn f(){Self::N;}",
+        "fn f(){T::N;}",
+        "fn f(){::Vec::new();}",
+        "#![no_implicit_prelude] fn f(){Vec::new();}",
+        "#![no_std] fn f(){String::new();}",
+        "fn f(){use crate::missing as Vec; Vec::new();}",
+        "fn f(){Mystery::run();}",
+    ] {
+        r.put("src/lib.rs", src);
+        assert_eq!(r.read()["coverage"]["unresolved_paths"], 1, "{src}");
+    }
+    r.put("src/lib.rs", "mod Vec; fn f(){Vec::new();}");
+    r.put("src/Vec.rs", "pub fn new(){}");
+    assert_eq!(r.read()["graph"]["edges"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn qualified_types_add_direct_edges_without_counting_imported_members_twice() {
+    let r = Repo::new("mod types; mod client;");
+    r.put(
+        "src/types.rs",
+        "pub struct Token; pub enum E { A } impl Token { pub fn make(){} }",
+    );
+    r.put(
+        "src/client.rs",
+        "use crate::types::Token as T; fn f(){ T::make(); }",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["complete"], true);
+    assert_eq!(edge(&v, "client", "types")["weight"], 1);
+    r.put("src/client.rs", "fn f(){crate::types::Token::make();}");
+    let v = r.read();
+    assert_eq!(edge(&v, "client", "types")["kinds"]["path"], 1);
+    assert_eq!(v["coverage"]["complete"], true);
+    r.put(
+        "src/client.rs",
+        "use crate::types::E::A; use crate::types::E::Missing; use crate::types::Token::make;",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["confirmed_imports"], 1);
+    assert_eq!(v["coverage"]["unresolved_imports"], 2);
+}
+
+#[test]
 fn included_data_and_private_externs_do_not_invent_import_edges() {
     let r = Repo::new("mod left; mod right; const D:&str = include_str!(\"note.txt\");");
     r.put("src/left.rs", "extern crate std as runtime;");

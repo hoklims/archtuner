@@ -133,6 +133,16 @@ pub fn difference(expected: &Graph, actual: &Graph, raw: &J) -> J {
     let (predicted, a) = topology(expected);
     let (mut observed, b) = topology(actual);
     observed["unresolved_imports"] = raw["coverage"]["unresolved_imports"].clone();
+    for field in [
+        "block_imports",
+        "unresolved_block_imports",
+        "qualified_paths",
+        "unresolved_paths",
+    ] {
+        if raw["coverage"][field].is_number() {
+            observed[field] = raw["coverage"][field].clone();
+        }
+    }
     observed["imports_complete"] = json!(actual.complete);
     observed["capture_limits"] = raw["coverage"]["limitations"].clone();
     json!({"matches_topology":expected.nodes==actual.nodes && missing.is_empty() && unexpected.is_empty() && owners.is_empty(),

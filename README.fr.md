@@ -64,13 +64,26 @@ Chaque commit fournit ses propres réglages par défaut. Les options `--policy`,
 
 Le volet « Localiser les cycles par révision » donne les lignes à examiner de chaque côté. Le JSON contient un chemin fermé par groupe dans `cycles.evidence.base` et `cycles.evidence.head`, y compris pour un cycle déjà présent ou disparu. Les lignes du côté de départ conservent le nom du fichier avant renommage.
 
-## Imports Rust en 0.7
+## Imports Rust et chemins qualifiés en 0.8
 
 La capture lit l’édition de chaque paquet, y compris celle héritée du workspace. En Rust 2015, un `use` sans préfixe part de la racine de la cible. Dans les éditions suivantes, un module enfant peut porter le même nom qu’une dépendance externe. Le préfixe `::` permet de viser la dépendance.
 
 ArchTuner suit les alias déclarés avec `extern crate` et rattache un import explicite de macro `#[macro_export]` au fichier qui la définit dans la cible concernée. Les appels restent opaques. Un `use Mode::*` dans un bloc peut aussi être confirmé par une variante sans champ dans un bras de `match` si l’énumération locale est connue et qu’aucune autre liaison ne masque la variante.
 
-## Vérifier une prévision sur une copie en 0.7
+Un `use` dans une fonction reste limité à son bloc et à ses descendants. Il peut apparaître après sa première utilisation. Le moteur suit les alias, les imports groupés et les réexportations. Pour confirmer un import avec `*`, il cherche un usage actif et non masqué. Plusieurs imports de variantes dans un même bloc sont admis lorsque leurs énumérations sont connues et que leurs noms de variantes sont disjoints.
+
+```rust
+fn lire() {
+    use crate::catalogue as api;
+    api::charger();
+}
+```
+
+Ici, `api` désigne `catalogue` uniquement dans `lire`. Le moteur sait également rattacher `crate::catalogue::Produit::nouveau()` au fichier qui déclare le type ou le réexporte. Si un import de `Produit` établit déjà ce lien, `Produit::nouveau()` ne le compte pas deux fois. La capture reconnaît aussi les paramètres de type, `Self` dans une implémentation ou un trait, les types primitifs et les noms usuels du prélude. Elle identifie le propriétaire de la dépendance sans vérifier l’existence du membre associé. Les appels par méthode tels que `valeur.calculer()` restent incertains.
+
+Dans `scan --json` et `check --json`, consulte `block_imports`, `unresolved_block_imports`, `qualified_paths` et `unresolved_paths`. Les imports de bloc sont compris dans le total des imports. Les chemins qualifiés sont comptés séparément. `path_issues` donne jusqu’à cinq emplacements. Le rapport `reconcile` présente les quatre compteurs de la copie sous `observed`. Le contrôle `check --strict` conserve sa règle sur les imports. Le contrôle `reconcile --fail-on-mismatch` exige toujours une capture complète.
+
+## Vérifier une prévision sur une copie en 0.8
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 
@@ -98,7 +111,7 @@ Ouvre `ecarts/reconciliation.md` pour voir les nombres de modules, de dépendanc
 | `indeterminate` | Le graphe concorde, mais une incertitude a changé ou un obstacle subsiste, par exemple un import inconnu ou une inclusion de code. | 1 |
 | `mismatch` | Le graphe diffère ou un fichier a changé hors du périmètre prévu. Ce constat est prioritaire. | 1 |
 
-Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode, certaines références qualifiées et les macros non développées restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Il faut régénérer les prévisions 0.6.
+Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode, certaines références qualifiées et les macros non développées restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Régénère les prévisions 0.6 et 0.7 avec ce moteur.
 
 La comparaison porte sur les modules, les paires orientées et l’association des fichiers aux modules. Les poids, la nature précise de chaque lien et l’équivalence fonctionnelle ne sont pas établis. La commande ne lance aucun code du projet et ne donne aucun droit d’exécution. Le parcours de vérification habituel conserve ses contrôles et joint les écarts au reçu dans `proof.graph_delta`.
 

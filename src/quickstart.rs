@@ -247,7 +247,19 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
                 );
             }
         }
-        for issue in report["import_issues"].as_array().into_iter().flatten() {
+        if report["qualified_paths"].is_number() {
+            println!(
+                "Rust · {} of {} block imports unresolved · {} of {} qualified paths unresolved",
+                report["unresolved_block_imports"],
+                report["block_imports"],
+                report["unresolved_paths"],
+                report["qualified_paths"]
+            );
+        }
+        for issue in ["import_issues", "path_issues"]
+            .iter()
+            .flat_map(|key| report[*key].as_array().into_iter().flatten())
+        {
             println!(
                 "  {}:{}   {}",
                 issue["file"].as_str().unwrap_or_default().escape_debug(),
@@ -361,6 +373,28 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
         summary["import_coverage"] = json!({"total":coverage["imports"], "local":coverage["confirmed_imports"],
             "external":coverage["external_imports"], "unresolved":coverage["unresolved_imports"],
             "limitations":coverage["import_limitations"]});
+    }
+    if coverage["qualified_paths"].is_number() {
+        for field in [
+            "block_imports",
+            "unresolved_block_imports",
+            "qualified_paths",
+            "unresolved_paths",
+        ] {
+            summary[field] = coverage[field].clone();
+        }
+        summary["path_issues"] = J::Array(
+            unresolved["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["kind"] == "path")
+                .take(5)
+                .map(
+                    |item| json!({"file":item["file"],"line":item["line"],"reason":item["reason"]}),
+                )
+                .collect(),
+        );
     }
     // Transitive impact traverses the reverse graph once for every node.
     if g.nodes.len().saturating_mul(g.nodes.len() + g.edges.len()) > 30_000_000 {

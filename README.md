@@ -88,11 +88,24 @@ Use `archtuner scan . --portable` for a mixed repository with a root Cargo manif
 
 In JSON, `cycles.evidence.base` and `cycles.evidence.head` contain one closed path per cyclic group with the file and outgoing line from that revision. This covers pre-existing and resolved groups as well as additions. `cycles.witnesses` focuses on newly observed edges in the proposed revision.
 
-## Rust imports in 0.7
+## Rust imports and qualified paths in 0.8
 
 Capture reads each package’s edition, including workspace inheritance. Rust 2015 bare imports start at the target root. In newer editions a child module can shadow an external dependency, while `::` selects the external crate. Capture tracks declared `extern crate` aliases and maps explicitly imported `#[macro_export]` macros to their defining file within the target. Calls remain opaque. A direct, unshadowed unit variant in a match arm can establish use of a local enum glob in the same block.
 
-## Check a refactoring forecast against a copy (0.7)
+Block imports apply to the entire enclosing block and its descendants. Capture follows named and grouped aliases, including forward references. It checks active, unshadowed uses before accepting wildcard imports. Several enum globs can coexist in one block if their active variants have distinct names.
+
+```rust
+fn read() {
+    use crate::catalog as api;
+    api::load();
+}
+```
+
+The alias above stays inside `read`. A direct path like `crate::catalog::Product::new()` can identify a dependency on the file providing the type. If the import already supplies the type, `Product::new()` does not count the same reference twice. Capture also recognizes generic type parameters, `Self` in traits and implementations, primitive types and common prelude names. It determines the dependency owner without checking that the associated member exists. Calls like `value.compute()` still require type information.
+
+For Rust, `scan --json` and `check --json` report `block_imports`, `unresolved_block_imports`, `qualified_paths` and `unresolved_paths`. Block imports are a subset of imports. Qualified paths are counted separately. `path_issues` lists up to five locations. The reconciliation report includes the candidate counters under `observed`. Strict checking still requires complete imports. With `reconcile --fail-on-mismatch`, only a complete match succeeds.
+
+## Check a refactoring forecast against a copy (0.8)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 
@@ -111,7 +124,7 @@ The command reports the original, predicted and observed graphs in `delta/reconc
 - Select a one-based `--option N` or the first operation’s `--action ID`. A projected but rejected extraction is inspectable by ID. With neither selector, the chosen intervention is used. If keeping wins, specify a selector.
 - The default compares just the first step. Pass `--full-plan` to apply the entire ordered sequence to the model. The candidate itself is only read.
 - A fresh report is bound to the engine build, source inventory and recorded decision. This detects accidental mixing of files. It does not authenticate the author. A saved 0.5 report requires `--legacy-v05` and matching original sources. Legacy reports cannot produce a conclusive match.
-- Regenerate 0.6 forecasts with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
+- Regenerate 0.6 and 0.7 forecasts with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
 
 | Status | Meaning | Exit with `--fail-on-mismatch` |
 |---|---|---:|

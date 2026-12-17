@@ -51,6 +51,11 @@ fn summary(v: &J) -> String {
         .unwrap();
     }
     let evidence = &v["coverage_evidence"];
+    if v["observed"]["qualified_paths"].is_number() {
+        let c = &v["observed"];
+        writeln!(s,"\nDans la copie, imports de bloc non résolus · {} sur {} · chemins qualifiés non résolus · {} sur {}.",
+            c["unresolved_block_imports"],c["block_imports"],c["unresolved_paths"],c["qualified_paths"]).unwrap();
+    }
     if v["status"] == "observed_match" {
         s.push_str("\n`observed_match` · Les mêmes incertitudes subsistent. Le contrôle strict reste bloquant.\n");
     }
