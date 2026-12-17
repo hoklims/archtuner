@@ -5,6 +5,7 @@ mod git_input;
 mod markdown;
 mod pull;
 mod quickstart;
+mod reconcile;
 use arch_engine::{service::*, *};
 use cli::{Args, output, print};
 use serde_json::json;
@@ -21,6 +22,9 @@ const HELP: &str = "ArchTuner • local architecture diagnostics and planning
   Comparison flags: --root DIR --base REV --head REV --json | --markdown
     --out NEW_DIR --fail-on-regression --portable --policy FILE --forecast FILE --catalog FILE
   Only numbered or URL pull requests contact GitHub. No comment is posted.
+  archtuner reconcile --root BASE --candidate COPY --decision DIR/decision.json
+    [--option N | --action ID] [--full-plan] [--json] [--out NEW_DIR] [--fail-on-mismatch]
+    Compare the first step by default. Use --legacy-v05 for an archived 0.5 report.
   archtuner init [DIR]
   archtuner mcp-config [DIR] [--client codex|vscode|cursor|claude]
   archtuner mcp --stdio [--root DIR] [--state DIR]
@@ -60,11 +64,14 @@ fn simulate(args: &Args, mode: &str) -> R<()> {
 fn run() -> R<()> {
     let mut cli = std::env::args().skip(1);
     let cmd = cli.next().unwrap_or_default();
-    if matches!(cmd.as_str(), "diff" | "pr") {
+    if matches!(cmd.as_str(), "diff" | "pr" | "reconcile") {
         let input: Vec<_> = cli.collect();
         if input == ["--help"] {
             println!("{HELP}");
             return Ok(());
+        }
+        if cmd == "reconcile" {
+            return reconcile::run(input);
         }
         return compare::run(&cmd, input);
     }

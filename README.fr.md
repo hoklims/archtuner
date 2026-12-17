@@ -64,7 +64,32 @@ Chaque commit fournit ses propres réglages par défaut. Les options `--policy`,
 
 Le volet « Localiser les cycles par révision » donne les lignes à examiner de chaque côté. Le JSON contient un chemin fermé par groupe dans `cycles.evidence.base` et `cycles.evidence.head`, y compris pour un cycle déjà présent ou disparu. Les lignes du côté de départ conservent le nom du fichier avant renommage.
 
-## Comparer les recommandations en 0.5
+## Vérifier une prévision sur une copie en 0.6
+
+Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
+
+```sh
+archtuner optimize --root ./avant --state ./etat --out ./prevision
+```
+
+Choisis une intervention dans `prevision/recommendations.md`. Applique sa première étape dans `./apres`, puis compare cette copie à la prévision d’origine.
+
+```sh
+archtuner reconcile --root ./avant --candidate ./apres --decision ./prevision/decision.json --option 1 --out ./ecarts
+```
+
+Ouvre `ecarts/reconciliation.md` pour voir les nombres de modules, de dépendances et de modules en cycle avant le changement, dans la prévision et dans la copie. Le rapport donne les fichiers et lignes des liens imprévus, les liens attendus non observés et les fichiers modifiés hors périmètre. `reconciliation.json` conserve le détail complet. Un lien non observé peut résulter d’une limite de capture.
+
+- `--option N` commence à 1. Sans sélecteur, la commande prend la proposition retenue. Si le statu quo est préféré, indique une option explicitement. `--action ID` permet aussi d’examiner une extraction écartée dont le graphe a pu être calculé.
+- `--full-plan` compare le résultat de toute la séquence dans son ordre prévu. Par défaut, seule la première opération est appliquée au modèle.
+- `--json` écrit le rapport sur la sortie standard. `--fail-on-mismatch` renvoie 1 après le rapport en cas de divergence (`mismatch`) ou de couverture insuffisante (`indeterminate`). Une erreur de lecture ou un rapport périmé provoque aussi une sortie non nulle.
+- Le rapport d’origine doit provenir d’un `optimize` sur les mêmes sources avec le même moteur. `--legacy-v05` autorise explicitement une comparaison indicative avec une décision 0.5 sans empreinte de prévision. Elle ne peut pas obtenir `match`.
+
+Le résultat `match` porte sur les modules, les paires orientées et l’association des fichiers aux modules. Les poids, la nature précise de chaque lien et l’équivalence fonctionnelle ne sont pas établis. La commande ne lance aucun code du projet et ne donne aucun droit d’exécution. Le parcours de vérification habituel conserve ses contrôles et joint les écarts au reçu dans `proof.graph_delta`.
+
+Pour une extraction automatique, le moteur suit les types locaux utilisés par les déclarations qui se déplacent. Il conserve les dépendances encore nécessaires aux implémentations du module d’origine. Une hypothèse de paramétrisation apparaît explicitement dans le rapport. Une extraction qui rend le nouveau module cyclique ou dont les déclarations restent incertaines apparaît dans `recommendations.excluded`. Les graphes importés sans sources ne permettent qu’une hypothèse structurelle.
+
+## Comparer les recommandations
 
 ```sh
 archtuner optimize --root . --state ../etat-archtuner --max-nodes 500 --out ../options

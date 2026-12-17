@@ -66,12 +66,24 @@ pub struct Symbol {
 }
 
 #[derive(Default)]
+pub struct Declaration {
+    pub line: Line,
+    pub names: Set<String>,
+    pub parameters: Set<String>,
+    pub plain_struct: bool,
+    pub concrete_types: Set<String>,
+    pub opaque: bool,
+}
+
+#[derive(Default)]
 pub struct Parsed {
     pub modules: Vec<Module>,
     pub refs: Vec<Reference>,
     pub symbols: Map<Parts, Symbol>,
     pub uses: Map<Parts, Set<Usage>>,
     pub enum_globs: Set<usize>,
+    pub declarations: Map<String, Declaration>,
+    pub other_uses: Set<String>,
     pub externals: Set<Parts>,
     pub api: Set<String>,
     pub gaps: Vec<(Line, &'static str)>,
@@ -86,6 +98,7 @@ pub struct Module {
     pub path: Option<String>,
 }
 pub struct Reference {
+    pub declaration: Option<String>,
     pub scope: Parts,
     pub path: Parts,
     pub line: Line,
@@ -179,9 +192,20 @@ struct Collector<'a> {
     variants: Map<Parts, Set<String>>,
     block_uses: Map<usize, Set<String>>,
     block_candidates: Vec<(usize, usize)>,
+    declaration: Option<String>,
 }
 
 impl Collector<'_> {
+    fn uncertain_declaration(&mut self) {
+        if let Some(item) = self
+            .declaration
+            .as_ref()
+            .and_then(|id| self.facts.declarations.get_mut(id))
+        {
+            item.opaque = true;
+        }
+    }
+
     // Rust permits `use Enum::*` inside a block. Only confirm a local enum
     // when an active, unshadowed variant is used in that very scope.
     fn finish_globs(&mut self) {
@@ -384,6 +408,7 @@ impl Collector<'_> {
             None
         };
         self.facts.refs.push(Reference {
+            declaration: None,
             scope: self.scope.clone(),
             path,
             line: t.span().start().line,
@@ -534,7 +559,33 @@ impl<'s> Visit<'s> for Collector<'_> {
             }
             _ => (),
         }
+        // Only a top-level data declaration moves. Inherent and trait
+        // implementations, including their imports, stay in the provider.
+        let data = match item {
+            Item::Struct(v) => Some((&v.ident, &v.generics)),
+            Item::Enum(v) => Some((&v.ident, &v.generics)),
+            Item::Union(v) => Some((&v.ident, &v.generics)),
+            Item::Type(v) => Some((&v.ident, &v.generics)),
+            _ => None,
+        };
+        let previous = self.declaration.take();
+        if self.block == 0 && self.scope.is_empty() {
+            if let Some((id, generics)) = data {
+                let key = name(id);
+                self.facts.declarations.insert(
+                    key.clone(),
+                    Declaration {
+                        line,
+                        parameters: generics.type_params().map(|p| name(&p.ident)).collect(),
+                        plain_struct: matches!(item, Item::Struct(_)) && generics.params.is_empty(),
+                        ..Declaration::default()
+                    },
+                );
+                self.declaration = Some(key);
+            }
+        }
         visit::visit_item(self, item);
+        self.declaration = previous;
         // Une liaison locale peut masquer un import. Écarter le nom dans
         // l'élément entier, sans contaminer les fonctions voisines.
         if self.block == 0 {
@@ -605,6 +656,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                     .all(|m| !m.path().is_ident("cfg") && !m.path().is_ident("cfg_attr"))
             }) {
                 self.block_glob = true;
+                self.uncertain_declaration();
             }
         }
         // Les déclarations sont filtrées dans skip. Une configuration plus
@@ -620,10 +672,12 @@ impl<'s> Visit<'s> for Collector<'_> {
             // Une expression inactive ou inconnue ne prouve aucun usage.
             if active != Some(true) {
                 self.block_glob = true;
+                self.uncertain_declaration();
             }
         }
     }
     fn visit_macro(&mut self, m: &'s syn::Macro) {
+        self.uncertain_declaration();
         self.facts
             .gaps
             .push((m.span().start().line, "opaque_macro"));
@@ -663,6 +717,15 @@ impl<'s> Visit<'s> for Collector<'_> {
     fn visit_type_path(&mut self, v: &'s syn::TypePath) {
         if v.qself.is_none() {
             self.bare(&v.path, Usage::Type);
+            if let Some(owner) = self
+                .declaration
+                .as_ref()
+                .and_then(|k| self.facts.declarations.get_mut(k))
+            {
+                if let Some(id) = v.path.get_ident() {
+                    owner.concrete_types.insert(name(id));
+                }
+            }
         }
         visit::visit_type_path(self, v);
     }
@@ -671,12 +734,34 @@ impl<'s> Visit<'s> for Collector<'_> {
         visit::visit_trait_bound(self, v);
     }
     fn visit_path(&mut self, v: &'s syn::Path) {
+        if v.leading_colon.is_none() && self.scope.is_empty() {
+            if let Some(first) = v.segments.first() {
+                let part = if first.ident == "self" {
+                    v.segments.get(1).unwrap_or(first)
+                } else {
+                    first
+                };
+                let id = name(&part.ident);
+                if let Some(owner) = self
+                    .declaration
+                    .as_ref()
+                    .and_then(|k| self.facts.declarations.get_mut(k))
+                {
+                    if !owner.parameters.contains(&id) {
+                        owner.names.insert(id);
+                    }
+                } else {
+                    self.facts.other_uses.insert(id);
+                }
+            }
+        }
         if v.segments.len() > 1 {
             if v.leading_colon.is_none() {
                 self.used
                     .insert((name(&v.segments[0].ident), Usage::Prefix));
             }
             self.facts.refs.push(Reference {
+                declaration: self.declaration.clone(),
                 scope: self.scope.clone(),
                 path: v.segments.iter().map(|s| name(&s.ident)).collect(),
                 line: v.span().start().line,
@@ -706,6 +791,7 @@ pub fn parse(source: &str, features: &Set<String>) -> Parsed {
         variants: Map::new(),
         block_uses: Map::new(),
         block_candidates: Vec::new(),
+        declaration: None,
     };
     match syn::parse_file(source) {
         Ok(f) => {

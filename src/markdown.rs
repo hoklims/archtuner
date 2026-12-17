@@ -48,6 +48,25 @@ fn reasons(items: &J) -> String {
         .join(", ")
 }
 
+fn projection(out: &mut String, p: &J) {
+    match p["mode"].as_str() {
+        Some("graph_only") => out.push_str("  - Hypothèse structurelle. Vérifier les dépendances des symboles avant le déplacement.\n"),
+        Some("reviewed_catalog") => out.push_str("  - Liens déclarés dans le catalogue revu.\n"),
+        Some("declarations" | "parameterized")=>{
+            writeln!(out,"  - Types à extraire · {}. Les implémentations restent dans le module initial.",reasons(&p["moved"])).unwrap();
+            if let Some(name)=p["parameter"].as_str() {
+                writeln!(out,"  - Hypothèse à vérifier · remplacer {} par un paramètre générique et conserver un alias concret dans le module initial.",code(name)).unwrap();
+            }
+            for (k,name) in [("carried","Dépendances du nouveau module"),("removed_from_provider","Dépendances retirées du module initial")]{
+                if p[k].as_array().is_some_and(|v|!v.is_empty()) {
+                    writeln!(out,"  - {name} · {}",reasons(&p[k])).unwrap();
+                }
+            }
+        }
+        _=>()
+    }
+}
+
 pub(crate) fn recommendations(report: &J) -> String {
     let search = &report["search"];
     let r = &report["recommendations"];
@@ -110,6 +129,7 @@ pub(crate) fn recommendations(report: &J) -> String {
                 step["rationale"].as_str().unwrap()
             )
             .unwrap();
+            projection(&mut out, &step["projection"]);
             for loc in step["locations"].as_array().unwrap().iter().take(6) {
                 writeln!(
                     out,
@@ -144,6 +164,41 @@ pub(crate) fn recommendations(report: &J) -> String {
         }
         if !o["blockers"].as_array().unwrap().is_empty() {
             writeln!(out, "\nExécution bloquée · {}", reasons(&o["blockers"])).unwrap();
+        }
+        out.push('\n');
+    }
+    if let Some(excluded) = r["excluded"].as_array().filter(|v| !v.is_empty()) {
+        writeln!(
+            out,
+            "## Extractions écartées avant la recherche ({})\n",
+            excluded.len()
+        )
+        .unwrap();
+        for item in excluded.iter().take(12) {
+            let reason = match item["reason"].as_str() {
+                Some("would_expand_cycle") => "Le nombre de modules en cycle augmenterait.",
+                Some("shared_module_still_cyclic") => "Le module extrait resterait dans un cycle.",
+                Some("unresolved_declarations") => {
+                    "Les déclarations à déplacer ou leurs dépendances restent incertaines."
+                }
+                _ => "La transformation ne peut pas être appliquée au graphe.",
+            };
+            writeln!(
+                out,
+                "- {} · {reason}",
+                code(item["subject"].as_str().unwrap())
+            )
+            .unwrap();
+            if let Some(n) = item["cycle_modules"].as_u64() {
+                writeln!(
+                    out,
+                    "  - Modules en cycle · {} → {n}. Identifiant pour `reconcile --action` · {}",
+                    keep["cycle_modules"],
+                    code(item["id"].as_str().unwrap())
+                )
+                .unwrap();
+                projection(&mut out, &item["projection"]);
+            }
         }
         out.push('\n');
     }

@@ -471,7 +471,14 @@ pub(super) fn project(
         }
     }
     let mut edges: Map<(String, String), Edge> = Map::new();
+    // The exported module graph deliberately samples five lines per edge.
+    // Keep complete relocation facts separately for source-backed planning.
+    let mut bindings = Map::<String, Vec<Value>>::new();
+    let mut paths = Map::<String, Map<String, Map<String, usize>>>::new();
+    let mut local_paths = Map::<(String, String), Set<String>>::new();
+    let mut opaque = Set::new();
     let (aliases, mut glob_errors) = index.bind_imports(facts, packages);
+    let mut unknown_bindings = Map::<String, Set<String>>::new();
     let mut resolved = 0;
     let mut external = 0;
     let mut imports = 0;
@@ -500,14 +507,43 @@ pub(super) fn project(
                     index.resolve(base, r, p, packages, &aliases)
                 };
                 match result {
-                    Ok(Some((target, _))) => {
+                    Ok(Some((target, symbol))) => {
                         if imports_pass {
                             resolved += 1
                         }
                         if file == target {
+                            if let Some(owner) = &r.declaration {
+                                if let Some(local) = symbol
+                                    .last()
+                                    .filter(|n| facts[file].declarations.contains_key(*n))
+                                {
+                                    local_paths
+                                        .entry((mapping[file].clone(), owner.clone()))
+                                        .or_default()
+                                        .insert(local.clone());
+                                }
+                            }
                             continue;
                         }
                         let k = (mapping[file].clone(), mapping[target].clone());
+                        if imports_pass {
+                            let local = r
+                                .alias
+                                .as_ref()
+                                .filter(|_| r.scope.is_empty() && !r.in_block);
+                            bindings.entry(k.0.clone()).or_default().push(json!({
+                                "to":k.1,"symbol":r.path.last(),"local":local,"line":r.line,
+                                "retain":r.access!=Access::Private || local.is_none_or(|key|facts[file].other_uses.contains(key))
+                            }));
+                        } else if let Some(owner) = &r.declaration {
+                            *paths
+                                .entry(k.0.clone())
+                                .or_default()
+                                .entry(owner.clone())
+                                .or_default()
+                                .entry(k.1.clone())
+                                .or_default() += 1;
+                        }
                         let edge = edges.entry(k).or_default();
                         *edge.kinds.entry(r.kind).or_default() += 1;
                         if edge.evidence.len() < 5 {
@@ -522,6 +558,15 @@ pub(super) fn project(
                         }
                     }
                     Err(why) => {
+                        if let Some(alias) = r.alias.as_ref().filter(|_| r.scope.is_empty()) {
+                            unknown_bindings
+                                .entry(mapping[file].clone())
+                                .or_default()
+                                .insert(alias.clone());
+                        }
+                        if let Some(owner) = &r.declaration {
+                            opaque.insert((mapping[file].clone(), owner.clone()));
+                        }
                         if imports_pass {
                             unknown_imports += 1
                         }
@@ -530,6 +575,30 @@ pub(super) fn project(
                 }
             }
         }
+    }
+    let mut relocation = Map::new();
+    for (file, id) in &mapping {
+        let mut declarations = Map::new();
+        for (name, item) in &facts[file].declarations {
+            let mut uses = local_paths
+                .remove(&(id.clone(), name.clone()))
+                .unwrap_or_default();
+            uses.extend(item.names.iter().cloned());
+            declarations.insert(
+                name,
+                json!({
+                    "line":item.line,"uses":uses,"plain_struct":item.plain_struct,"types":item.concrete_types,
+                    "opaque":item.opaque || opaque.contains(&(id.clone(),name.clone())),
+                    "paths":paths.get(id).and_then(|m|m.get(name)).cloned().unwrap_or_default()
+                }),
+            );
+        }
+        relocation.insert(
+            id,
+            json!({"items":declarations,"imports":bindings.remove(id).unwrap_or_default(),
+                "unknown":unknown_bindings.remove(id).unwrap_or_default(),
+                "wildcard":facts[file].refs.iter().any(|r| r.is_glob() && !r.in_block && r.scope.is_empty())}),
+        );
     }
     let mut degree: Map<String, (usize, usize)> = Map::new();
     let mut arcs = vec![];
@@ -593,7 +662,7 @@ pub(super) fn project(
             "excluded":{"roles":["test","build","bench","example","inactive","unreachable"],"files":excluded.len()},
             "fileModules":mapping,"modules":modules,"edges":arcs,"unresolved":unknown
         },
-        "files":files,"public_api":signatures,
+        "files":files,"public_api":signatures,"relocation":relocation,
         "coverage":{"profile":"syn-rust-local-default-v1","complete":complete,
             "syntax_complete":syntax_complete,"semantic_complete":false,
             "imports_complete":syntax_complete && import_limits.is_empty() && unknown_imports==0,

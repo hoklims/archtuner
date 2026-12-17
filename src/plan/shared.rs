@@ -3,7 +3,206 @@ use crate::{
     J, hash,
     model::{Action, Graph},
 };
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(super) struct Projections {
+    pub details: BTreeMap<String, J>,
+    pub excluded: Vec<J>,
+}
+
+fn list(v: &J) -> &[J] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+// Keep implementations in the provider and follow the closure of the data
+// declarations imported by the reciprocal clients. Count every reference,
+// including multiple imports or uses on the same line.
+fn project(raw: &J, a: &mut Action) -> Option<J> {
+    let facts = &raw["relocation"];
+    let provider = &a.subject;
+    let data = &facts[provider];
+    let items = data["items"].as_object()?;
+    let clients: Vec<_> = a
+        .remove_edges
+        .iter()
+        .map(|(client, _)| client.clone())
+        .collect();
+    let mut pending = Vec::new();
+    for client in &clients {
+        let mut found = false;
+        for binding in list(&facts[client]["imports"])
+            .iter()
+            .filter(|b| b["to"] == *provider)
+        {
+            binding["local"].as_str()?;
+            pending.push(binding["symbol"].as_str()?);
+            found = true;
+        }
+        if !found {
+            return None;
+        }
+    }
+    let mut moved = BTreeSet::new();
+    let mut transferred = BTreeMap::<&str, u64>::new();
+    let mut carried = BTreeSet::new();
+    let mut uses = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if !moved.insert(name) {
+            continue;
+        }
+        let item = items.get(name)?;
+        if item["opaque"] == true {
+            return None;
+        }
+        for id in list(&item["uses"]).iter().filter_map(J::as_str) {
+            uses.insert(id);
+            if items.contains_key(id) {
+                pending.push(id)
+            }
+        }
+        for (target, count) in item["paths"].as_object()? {
+            carried.insert(target.as_str());
+            *transferred.entry(target).or_default() += count.as_u64()?;
+        }
+    }
+    if data["wildcard"] == true
+        || list(&data["unknown"])
+            .iter()
+            .filter_map(J::as_str)
+            .any(|s| uses.contains(s))
+    {
+        return None;
+    }
+    let in_use = |id: &str| {
+        items.iter().any(|(name, item)| {
+            !moved.contains(name.as_str()) && list(&item["uses"]).iter().any(|v| v == id)
+        })
+    };
+    let imported: Vec<_> = list(&data["imports"])
+        .iter()
+        .filter(|b| b["local"].as_str().is_some_and(|id| uses.contains(id)))
+        .collect();
+    // Narrow, explicit alternative to a literal move: parameterize one data
+    // type already in scope in multiple consumers. Keep the concrete alias.
+    let mut parameter = None;
+    if let [b] = imported.as_slice() {
+        let common = clients
+            .iter()
+            .filter(|client| {
+                list(&facts[*client]["imports"])
+                    .iter()
+                    .any(|i| i["to"] == b["to"] && i["symbol"] == b["symbol"])
+            })
+            .count();
+        if moved.len() == 1
+            && items[*moved.first()?]["plain_struct"] == true
+            && list(&items[*moved.first()?]["types"]).contains(&b["local"])
+            && facts[b["to"].as_str()?]["items"][b["symbol"].as_str()?].is_object()
+            && carried.is_empty()
+            && b["retain"] == true
+            && common >= 2
+        {
+            parameter = Some(b["local"].as_str()?);
+        }
+    }
+    for b in imported {
+        let local = b["local"].as_str()?;
+        if Some(local) == parameter {
+            continue;
+        }
+        let target = b["to"].as_str()?;
+        carried.insert(target);
+        if b["retain"] == false && !in_use(local) {
+            *transferred.entry(target).or_default() += 1;
+        }
+    }
+    let new = &a.targets[0];
+    if a.add_edges.len() + a.remove_edges.len() + carried.len() * 2 > 99 {
+        return None;
+    }
+    for target in &carried {
+        a.add_edges.push((new.clone(), target.to_string()));
+    }
+    let mut retired = Vec::new();
+    for e in list(&raw["graph"]["edges"])
+        .iter()
+        .filter(|e| e["from"] == *provider)
+    {
+        let to = e["to"].as_str()?;
+        if transferred
+            .get(to)
+            .is_some_and(|n| Some(*n) == e["weight"].as_u64())
+        {
+            a.remove_edges.push((provider.clone(), to.into()));
+            retired.push(to);
+        }
+    }
+    a.evidence.push("check_transferred_dependencies".into());
+    if parameter.is_some() {
+        a.evidence.push("parameterize_shared_data".into());
+    }
+    Some(
+        json!({"mode":if parameter.is_some() {"parameterized"} else {"declarations"},
+        "moved":moved,"carried":carried,"removed_from_provider":retired,"parameter":parameter}),
+    )
+}
+
+pub(super) fn refine(
+    raw: &J,
+    base: &Graph,
+    ops: &mut Vec<Action>,
+    base_cycles: usize,
+) -> Projections {
+    let mut output = Projections::default();
+    ops.retain_mut(|a| {
+        if !a.id.starts_with("generated.split.") {
+            return true;
+        }
+        if !raw["relocation"].is_object() {
+            output
+                .details
+                .insert(a.id.clone(), json!({"mode":"graph_only"}));
+            return true;
+        }
+        let Some(projection) = project(raw, a) else {
+            output
+                .excluded
+                .push(json!({"id":a.id,"subject":a.subject,"reason":"unresolved_declarations"}));
+            return false;
+        };
+        if let Some(predicted) = base.apply(a) {
+            if !list(&projection["carried"]).is_empty() {
+                let stats = predicted.stats();
+                if stats
+                    .iter()
+                    .any(|m| m.cycle && a.create.contains_key(&m.id))
+                {
+                    let n = stats.iter().filter(|m| m.cycle).count();
+                    let reason = if n > base_cycles {
+                        "would_expand_cycle"
+                    } else {
+                        "shared_module_still_cyclic"
+                    };
+                    output
+                        .excluded
+                        .push(json!({"id":a.id,"subject":a.subject,"reason":reason,
+                        "actions":[a],"projection":projection,"cycle_modules":n}));
+                    return false;
+                }
+            }
+            output.details.insert(a.id.clone(), projection);
+            true
+        } else {
+            output
+                .excluded
+                .push(json!({"id":a.id,"subject":a.subject,"reason":"invalid_projection"}));
+            false
+        }
+    });
+    output
+}
 
 pub(super) fn candidates(raw: &J, graph: &Graph, cost: i64) -> Vec<Action> {
     let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();

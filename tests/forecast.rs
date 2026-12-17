@@ -1,0 +1,505 @@
+use arch_engine::{J, model::Config, plan};
+use serde_json::json;
+use std::{fs, path::Path, process::Command};
+
+fn sample(root: &Path, imports: &str) {
+    project(
+        root,
+        &[
+            ("lib.rs", "mod a; mod b; mod c; mod error;"),
+            ("a.rs", "pub struct A;"),
+            ("b.rs", "pub struct B;"),
+            ("c.rs", "pub struct C;"),
+            ("error.rs", imports),
+        ],
+    );
+}
+fn fixture() -> (tempfile::TempDir, Config, J, J) {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().join("base");
+    sample(&base, "use crate::a::A;\nuse crate::b::B;\n");
+    let raw = arch_capture::capture(&base).unwrap();
+    let mut c = Config::load(
+        Some(Path::new("examples/semver-policy.json")),
+        Some(Path::new("examples/semver-forecast.json")),
+        None,
+    )
+    .unwrap();
+    c.cat.discover = false;
+    for (name, requires) in [("a", vec![]), ("b", vec!["a".to_string()])] {
+        c.cat.actions.push(arch_engine::model::Action {
+            id: name.into(),
+            kind: "move_symbol".into(),
+            subject: name.into(),
+            requires,
+            remove_edges: vec![("error".into(), name.into())],
+            files: vec!["src/error.rs".into()],
+            ..Default::default()
+        });
+    }
+    let report = plan::compute(&c, &raw, 10, "maintenance", 500, true).unwrap();
+    assert_eq!(report["chosen"].as_array().unwrap().len(), 2);
+    arch_engine::save(&d.path().join("decision.json"), &report).unwrap();
+    (d, c, raw, report)
+}
+
+fn cli(root: &Path, flags: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_archtuner"))
+        .current_dir(root)
+        .args([
+            "reconcile",
+            "--root",
+            "base",
+            "--candidate",
+            "copy",
+            "--decision",
+            "decision.json",
+            "--json",
+        ])
+        .args(flags)
+        .output()
+        .unwrap()
+}
+
+fn compare(root: &Path, flags: &[&str], code: i32) -> J {
+    let output = cli(root, flags);
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn reconciliation_distinguishes_first_step_from_full_plan() {
+    let (d, _, _, _) = fixture();
+    let r = d.path();
+    sample(&r.join("copy"), "use crate::b::B;\n");
+    let first = compare(r, &["--fail-on-mismatch"], 0);
+    assert_eq!(first["status"], "match");
+    assert_eq!(first["expected"]["edges"], 1);
+    assert_eq!(first["actions"], json!(["a"]));
+    let all = compare(
+        r,
+        &[
+            "--full-plan",
+            "--option",
+            "1",
+            "--fail-on-mismatch",
+            "--out",
+            "review",
+        ],
+        1,
+    );
+    assert_eq!(all["status"], "mismatch");
+    assert_eq!(all["actions"], json!(["a", "b"]));
+    assert_eq!(all["unexpected_edges"][0]["line"], 1);
+    assert_eq!(
+        arch_engine::read::<J>(&r.join("review/reconciliation.json")).unwrap(),
+        all
+    );
+    assert!(
+        fs::read_to_string(r.join("review/reconciliation.md"))
+            .unwrap()
+            .contains("src/error.rs:1")
+    );
+    assert!(!cli(r, &["--out", "review"]).status.success());
+    sample(&r.join("copy"), "");
+    assert_eq!(compare(r, &["--full-plan"], 0)["status"], "match");
+}
+
+#[test]
+fn an_explicit_alternative_uses_its_own_operations_and_legacy_matches_stay_uncertain() {
+    let (d, mut cfg, raw, _) = fixture();
+    let r = d.path();
+    cfg.cat.actions[1].requires.clear();
+    let mut p = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+    let alternative = &p["recommendations"]["options"][1];
+    assert_eq!(alternative["selected"], false);
+    assert_eq!(alternative["actions"][0]["id"], "b");
+    arch_engine::save(&r.join("decision.json"), &p).unwrap();
+    sample(&r.join("copy"), "use crate::a::A;");
+    let second = compare(r, &["--option", "2"], 0);
+    assert_eq!(second["actions"], json!(["b"]));
+    assert_eq!(second["status"], "match");
+    assert_eq!(compare(r, &["--option", "1"], 0)["status"], "mismatch");
+    p.as_object_mut().unwrap().remove("forecast");
+    arch_engine::save(&r.join("decision.json"), &p).unwrap();
+    assert!(!cli(r, &["--option", "2"]).status.success());
+    let legacy = compare(
+        r,
+        &["--option", "2", "--legacy-v05", "--fail-on-mismatch"],
+        1,
+    );
+    assert_eq!(legacy["status"], "indeterminate");
+    assert_eq!(legacy["limitations"], json!(["unbound_v05"]));
+}
+
+#[test]
+fn ownership_is_checked_independently_of_edges_and_node_counts() {
+    let (_, _, raw, _) = fixture();
+    let observed = arch_engine::model::Graph::from_snapshot(&raw).unwrap();
+    let mut expected = observed.clone();
+    expected.owners.insert("src/a.rs".into(), "c".into());
+    let delta = arch_engine::forecast::difference(&expected, &observed, &raw);
+    assert_eq!(delta["matches_topology"], false);
+    assert_eq!(
+        delta["owner_changes"],
+        json!([{"file":"src/a.rs","expected":"c","observed":"a"}])
+    );
+    expected = observed.clone();
+    expected.nodes.remove("c");
+    expected.nodes.insert("other".into());
+    let delta = arch_engine::forecast::difference(&expected, &observed, &raw);
+    assert_eq!(delta["matches_topology"], false);
+    assert_eq!(delta["unexpected_modules"], json!(["c"]));
+    assert_eq!(delta["missing_modules"], json!(["other"]));
+}
+
+#[test]
+fn swapped_edges_are_located_even_with_equal_counts_and_in_the_receipt() {
+    let (d, c, raw, p) = fixture();
+    let r = d.path();
+    sample(&r.join("copy"), "// change\n\nuse crate::c::C;\n");
+    let v = compare(r, &["--action", "a"], 0);
+    assert_eq!(v["status"], "mismatch");
+    assert_eq!(v["expected"]["edges"], v["observed"]["edges"]);
+    assert_eq!(v["missing_edges"], json!([{"from":"error","to":"b"}]));
+    assert_eq!(
+        v["unexpected_edges"],
+        json!([{"from":"error","to":"c","file":"src/error.rs","line":3}])
+    );
+    let receipt = arch_engine::verify::Verifier {
+        cfg: &c,
+        root: &r.join("base"),
+        candidate: &r.join("copy"),
+        runner: "off",
+        dir: &r.join("logs"),
+    }
+    .check(&raw, &p, "current")
+    .unwrap();
+    assert_eq!(receipt["artifact"]["result"], "fail");
+    assert!(
+        receipt["proof"]["failures"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("whole_graph"))
+    );
+    assert_eq!(
+        receipt["proof"]["graph_delta"]["unexpected_edges"],
+        v["unexpected_edges"]
+    );
+}
+
+#[test]
+fn matching_edges_do_not_override_incomplete_coverage_or_scope() {
+    let (d, _, _, _) = fixture();
+    let r = d.path();
+    sample(&r.join("copy"), "use crate::b::B; use crate::missing::T;");
+    let v = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(v["matches_topology"], true);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(v["observed"]["unresolved_imports"], 1);
+    sample(&r.join("copy"), "use crate::b::B;");
+    fs::write(r.join("copy/src/a.rs"), "pub struct A; // change").unwrap();
+    let v = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(v["outside_scope"], json!(["src/a.rs"]));
+    assert_eq!(v["status"], "mismatch");
+}
+
+#[test]
+fn matching_edges_with_a_macro_or_an_unrelated_file_never_pass_the_gate() {
+    let (d, _, _, _) = fixture();
+    let r = d.path();
+    sample(
+        &r.join("copy"),
+        "use crate::b::B; fn load(){ include!(\"generated.rs\"); }",
+    );
+    let v = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(v["matches_topology"], true);
+    assert_eq!(v["status"], "indeterminate");
+    assert!(
+        v["limitations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("incomplete_capture"))
+    );
+    sample(&r.join("copy"), "use crate::b::B;");
+    fs::write(r.join("copy/config.json"), "{}").unwrap();
+    let v = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(v["outside_scope"], json!(["config.json"]));
+    assert_eq!(v["status"], "mismatch");
+}
+
+#[test]
+fn reconciliation_rejects_stale_or_altered_forecasts_and_invalid_selectors() {
+    let (d, _, _, mut p) = fixture();
+    let r = d.path();
+    sample(&r.join("copy"), "");
+    for flags in [
+        &["--option", "0"][..],
+        &["--option", "99"],
+        &["--action", "absent"],
+        &["--option", "1", "--action", "a"],
+        &["--runner", "cargo"],
+    ] {
+        let out = cli(r, flags);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    fs::write(r.join("base/src/b.rs"), "pub struct B; // stale").unwrap();
+    assert!(String::from_utf8_lossy(&cli(r, &[]).stderr).contains("STALE_BASE"));
+    fs::write(r.join("base/src/b.rs"), "pub struct B;").unwrap();
+    let mut swapped = p.clone();
+    swapped["target_graph"]["modules"] = json!([]);
+    arch_engine::save(&r.join("decision.json"), &swapped).unwrap();
+    assert!(String::from_utf8_lossy(&cli(r, &[]).stderr).contains("INCONSISTENT_FORECAST"));
+    p["recommendations"]["options"][0]["actions"][0]["remove_edges"] = json!([]);
+    arch_engine::save(&r.join("decision.json"), &p).unwrap();
+    assert!(String::from_utf8_lossy(&cli(r, &[]).stderr).contains("INCONSISTENT_FORECAST"));
+    assert!(!r.join("logs").exists());
+}
+
+#[test]
+fn unclear_bindings_are_withheld_and_local_alias_uses_survive() {
+    let tmp = tempfile::tempdir().unwrap();
+    for dependency in [
+        "use crate::data::*;",
+        "use crate::missing::Key;",
+        "type Key = type_macro!();",
+    ] {
+        project(
+            tmp.path(),
+            &[
+                ("lib.rs", "mod service; mod a; mod b; mod data;"),
+                (
+                    "service.rs",
+                    &format!(
+                        "{dependency} pub struct Info(Key); fn run(){{crate::a::run();crate::b::run();}}"
+                    ),
+                ),
+                ("a.rs", "use crate::service::Info; pub fn run(){}"),
+                ("b.rs", "use crate::service::Info; pub fn run(){}"),
+                ("data.rs", "pub struct Key;"),
+            ],
+        );
+        let r = optimize(tmp.path());
+        assert_eq!(
+            r["recommendations"]["excluded"][0]["reason"],
+            "unresolved_declarations"
+        );
+    }
+    fs::write(tmp.path().join("src/service.rs"),"use crate::data::Key as Id; pub struct Info(self::Id); fn run(_:self::Id){crate::a::run();crate::b::run();}").unwrap();
+    let r = optimize(tmp.path());
+    let a = &r["recommendations"]["options"][0]["actions"][0];
+    assert_eq!(a["kind"], "split_module");
+    assert!(
+        a["add_edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([a["targets"][0], "data"]))
+    );
+    assert!(
+        !a["remove_edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["service", "data"]))
+    );
+}
+
+#[test]
+fn only_a_concrete_shared_type_can_be_parameterized() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (definition, field, other, mode) in [
+        (
+            "pub struct Key;",
+            "Vec<Key>",
+            "fn keep(_:Key){}",
+            "parameterized",
+        ),
+        (
+            "pub const Key:usize=4;",
+            "[u8; Key]",
+            "fn keep()->usize{Key}",
+            "declarations",
+        ),
+    ] {
+        project(
+            tmp.path(),
+            &[
+                ("lib.rs", "mod service; mod a; mod b; mod data;"),
+                (
+                    "service.rs",
+                    &format!(
+                        "use crate::data::Key; pub struct Info({field}); {other} fn run(){{crate::a::run();crate::b::run();}}"
+                    ),
+                ),
+                (
+                    "a.rs",
+                    "use crate::service::Info; use crate::data::Key; pub fn run(){}",
+                ),
+                (
+                    "b.rs",
+                    "use crate::service::Info; use crate::data::Key; pub fn run(){}",
+                ),
+                ("data.rs", definition),
+            ],
+        );
+        let r = optimize(tmp.path());
+        let o = &r["recommendations"]["options"][0];
+        let p = &o["steps"][0]["projection"];
+        assert_eq!(p["mode"], mode);
+        assert_eq!(p["parameter"] == "Key", mode == "parameterized");
+        assert_eq!(p["carried"] == json!(["data"]), mode == "declarations");
+    }
+}
+
+fn project(root: &Path, sources: &[(&str, &str)]) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='sample'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    for (name, src) in sources {
+        let f = root.join("src").join(name);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, src).unwrap();
+    }
+}
+
+fn optimize(root: &Path) -> J {
+    let c = Config::load(None, None, None).unwrap();
+    let raw = arch_capture::capture(root).unwrap();
+    plan::compute(&c, &raw, 10, "maintenance", 500, true).unwrap()
+}
+
+#[test]
+fn shared_types_carry_dependencies_and_reject_a_larger_cycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(
+        root,
+        &[
+            ("lib.rs", "mod service; mod a; mod b; mod data;"),
+            (
+                "service.rs",
+                "use crate::a::A as Model;\nuse crate::data::{Data, Other};\npub struct Order { value: Nested, model: Model, extra: Data }\nstruct Nested { id: crate::b::Id }\nfn keep(_:Other){}",
+            ),
+            ("a.rs", "use crate::service::Order; pub struct A;"),
+            ("b.rs", "use crate::service::Order; pub struct Id;"),
+            (
+                "data.rs",
+                "pub struct Data; pub struct Other; fn keep(_:crate::service::Order){}",
+            ),
+        ],
+    );
+    let r = optimize(root);
+    let excluded = &r["recommendations"]["excluded"][0];
+    assert_eq!(excluded["reason"], "would_expand_cycle");
+    let a = &excluded["actions"][0];
+    let shared = a["targets"][0].as_str().unwrap();
+    assert_eq!(excluded["projection"]["moved"], json!(["Nested", "Order"]));
+    assert_eq!(excluded["cycle_modules"], 5);
+    let pairs = a["add_edges"].as_array().unwrap();
+    for to in ["a", "b", "data"] {
+        assert!(pairs.contains(&json!([shared, to])));
+    }
+    let removed = a["remove_edges"].as_array().unwrap();
+    assert!(removed.contains(&json!(["service", "b"])));
+    assert!(removed.contains(&json!(["service", "a"])));
+    assert!(!removed.contains(&json!(["service", "data"])));
+    assert!(
+        !r["proof"]["catalogue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["id"] == a["id"])
+    );
+    arch_engine::save(&root.join("decision.json"), &r).unwrap();
+    let (selected, rejected) = arch_engine::forecast::selection(
+        &r,
+        &arch_capture::capture(root).unwrap(),
+        None,
+        a["id"].as_str(),
+        false,
+    )
+    .unwrap();
+    assert!(rejected);
+    assert_eq!(selected[0].id, a["id"]);
+}
+
+#[test]
+fn all_references_count_even_beyond_the_five_display_samples() {
+    let tmp = tempfile::tempdir().unwrap();
+    for keep in ["", "fn still_needed(_:crate::data::Key){}"] {
+        let fields = (0..7)
+            .map(|i| format!("k{i}:crate::data::Key,"))
+            .collect::<String>();
+        project(
+            tmp.path(),
+            &[
+                ("lib.rs", "mod service; mod a; mod b; mod data;"),
+                (
+                    "service.rs",
+                    &format!(
+                        "pub struct Info {{ {fields} }} {keep} fn run(){{crate::a::run();crate::b::run();}}"
+                    ),
+                ),
+                ("a.rs", "use crate::service::Info; pub fn run(){}"),
+                ("b.rs", "use crate::service::Info; pub fn run(){}"),
+                ("data.rs", "pub struct Key;"),
+            ],
+        );
+        let r = optimize(tmp.path());
+        let p = &r["recommendations"]["options"][0]["steps"][0]["projection"];
+        assert_eq!(p["carried"], json!(["data"]));
+        assert_eq!(
+            p["removed_from_provider"] == json!(["data"]),
+            keep.is_empty()
+        );
+    }
+}
+
+#[test]
+fn only_the_moved_declarations_transfer_their_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    project(
+        tmp.path(),
+        &[
+            ("lib.rs", "mod service; mod a; mod b; mod data;"),
+            (
+                "service.rs",
+                "use crate::data::Key as Id; pub struct Info(Id); pub struct Config; fn run(){crate::a::run();crate::b::run();}",
+            ),
+            ("a.rs", "use crate::service::Info; pub fn run(){}"),
+            ("b.rs", "use crate::service::Config; pub fn run(){}"),
+            ("data.rs", "pub struct Key;"),
+        ],
+    );
+    let r = optimize(tmp.path());
+    let options = r["recommendations"]["options"].as_array().unwrap();
+    let option = options
+        .iter()
+        .find(|o| o["actions"][0]["kind"] == "split_module");
+    assert!(option.is_some());
+    let o = option.unwrap();
+    let a = &o["actions"][0];
+    let new = &a["targets"][0];
+    assert!(
+        a["add_edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([new, "data"]))
+    );
+    assert!(
+        a["remove_edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["service", "data"]))
+    );
+    assert_eq!(o["steps"][0]["projection"]["mode"], "declarations");
+    assert_eq!(a["reviewed"], false);
+}

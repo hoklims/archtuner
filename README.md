@@ -88,7 +88,32 @@ Use `archtuner scan . --portable` for a mixed repository with a root Cargo manif
 
 In JSON, `cycles.evidence.base` and `cycles.evidence.head` contain one closed path per cyclic group with the file and outgoing line from that revision. This covers pre-existing and resolved groups as well as additions. `cycles.witnesses` focuses on newly observed edges in the proposed revision.
 
-## Compare recommendations (0.5)
+## Check a refactoring forecast against a copy (0.6)
+
+Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
+
+```sh
+archtuner optimize --root before --state state --out forecast
+```
+
+Read `forecast/recommendations.md` and apply the first operation of an option to the copy. Then run
+
+```sh
+archtuner reconcile --root before --candidate after --decision forecast/decision.json --option 1 --out delta --json --fail-on-mismatch
+```
+
+The command reports the original, predicted and observed graphs in `delta/reconciliation.md` and `delta/reconciliation.json`. It locates unexpected links on the candidate and lists missing links, new or missing modules, changed file ownership, cycle membership and out-of-scope edits. Missing evidence can also mean lost coverage. The scope comparison includes non-source files with the same exclusions as verification (Git metadata, build outputs, node_modules and environment files).
+
+- Select a one-based `--option N` or the first operation’s `--action ID`. A projected but rejected extraction is inspectable by ID. With neither selector, the chosen intervention is used. If keeping wins, specify a selector.
+- The default compares just the first step. Pass `--full-plan` to apply the entire ordered sequence to the model. The candidate itself is only read.
+- A fresh report is bound to the engine build, source inventory and recorded decision. This detects accidental mixing of files. It does not authenticate the author. A saved 0.5 report requires `--legacy-v05` and matching original sources. Legacy reports cannot produce a conclusive match.
+- `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. `status` is `mismatch` for topology differences or edits outside the declared scope, `indeterminate` for matching graphs with incomplete evidence, or `match` otherwise. By default a produced report exits 0. With `--fail-on-mismatch`, only `match` exits 0. Invalid inputs fail before a report is issued.
+
+This static check does not run the project, prove behavioral equivalence, compare edge weights or grant a lease. Existing verification still enforces the full set of checks. Its stored receipt includes `proof.graph_delta` for the first step.
+
+With Rust sources, shared-module discovery traces dependencies of moved declarations, including local types used transitively. It retains dependencies still used by the provider. A proposed type parameter is an explicit assumption to review. Generated extractions with unsupported bindings or a cyclic new module appear in `recommendations.excluded` and stay out of the search. Imported graphs lack declaration data and carry the `graph_only` label.
+
+## Compare recommendations
 
 ```sh
 archtuner optimize --root . --state ../archtuner-state --max-nodes 500 --out ../options

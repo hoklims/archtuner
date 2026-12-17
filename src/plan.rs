@@ -457,7 +457,15 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
                 .iter()
                 .all(|row| row.frequency.get(s).is_some_and(|freq| *freq > 0))
         });
-    let (ops, omitted) = available(raw, &base, c, mode, ticket)?;
+    let (mut ops, omitted) = available(raw, &base, c, mode, ticket)?;
+    let projections = shared::refine(
+        raw,
+        &base,
+        &mut ops,
+        start.details["geometry"]["cycle_modules"]
+            .as_u64()
+            .unwrap_or(0) as usize,
+    );
     let domain_id = hash(
         "domain",
         &json!([c.f.domain_id, mode, c.p.depth, c.p.radius, &ops]),
@@ -608,7 +616,13 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             d.start.score["coverage_bp"].as_u64().unwrap_or(0) < u64::from(c.p.min_coverage_bp),
             "baseline_metric_coverage",
         );
-        options.push(json!({"selected":is_selected,"actions":actions,"steps":review::explanation(raw,&actions),
+        let mut steps = review::explanation(raw, &actions);
+        for (i, action) in actions.iter().enumerate() {
+            steps[i]["projection"] = projections.details.get(&action.id).cloned().unwrap_or_else(
+                || json!({"mode":if action.reviewed {"reviewed_catalog"} else {"graph_only"}}),
+            );
+        }
+        options.push(json!({"selected":is_selected,"actions":actions,"steps":steps,
             "plan":review::economics(&full,min)?,"first_step":review::economics(&step,min)?,"blockers":blockers}));
     }
     let (pre, term, why) = d.gate(&d.start, &[]);
@@ -617,7 +631,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted,
         "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
             "cycle_modules":d.start.details["geometry"]["cycle_modules"],"admissible":pre==Check::Pass&&term==Check::Pass,"blockers":why},
-        "options":options});
+        "options":options,"excluded":projections.excluded});
     let denom = d.start.den;
     let conflicts = if r.status == solver::Status::Infeasible {
         d.rejected
@@ -648,7 +662,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             &proof["observed"]
         ]),
     );
-    Ok(
-        json!({"search":search,"recommendations":recommendations,"decision_id":decision_id,"proof":proof,"first":first,"chosen":selected,"target_graph":target}),
-    )
+    let mut report = json!({"search":search,"recommendations":recommendations,"decision_id":decision_id,"proof":proof,"first":first,"chosen":selected,"target_graph":target});
+    report["forecast"] = crate::forecast::binding(&report, raw);
+    Ok(report)
 }
