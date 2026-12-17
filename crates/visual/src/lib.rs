@@ -17,18 +17,43 @@ pub fn validate(graph: &Value) -> Result<(), String> {
     Graph::parse(graph).map(|_| ())
 }
 
+/// All cyclic strongly connected components, before the display limits.
+pub fn cyclic_components(raw: &Value) -> Result<Vec<Vec<String>>, String> {
+    let g = Graph::parse(raw)?;
+    let mut groups = BTreeMap::<usize, Vec<String>>::new();
+    for id in &g.cycles {
+        groups
+            .entry(g.component[g.ids[id]])
+            .or_default()
+            .push(id.clone());
+    }
+    let mut result: Vec<_> = groups.into_values().collect();
+    result.sort();
+    Ok(result)
+}
+
 /// Fournit l'architecture observée et le rapport, éventuellement comparatif.
 pub fn render(graph: &Value, target: Option<&Value>) -> Result<(Value, String), String> {
-    let (a, _, page) = build(graph, target)?;
+    let (a, _, page) = build(graph, target, None)?;
     Ok((a, page))
 }
 
 /// Les deux architectures partagent les mêmes coordonnées par identifiant.
 pub fn render_pair(graph: &Value, target: &Value) -> Result<(Value, Value, String), String> {
-    build(graph, Some(target))
+    build(graph, Some(target), None)
 }
 
-fn build(raw: &Value, target: Option<&Value>) -> Result<(Value, Value, String), String> {
+/// Render a comparison with review context, using the same escaped data block.
+pub fn render_review(base: &Value, head: &Value, review: &Value) -> Result<String, String> {
+    let (_, _, page) = build(base, Some(head), Some(review))?;
+    Ok(page)
+}
+
+fn build(
+    raw: &Value,
+    target: Option<&Value>,
+    review: Option<&Value>,
+) -> Result<(Value, Value, String), String> {
     let base = Graph::parse(raw)?;
     let other = target
         .map(Graph::parse)
@@ -57,7 +82,7 @@ fn build(raw: &Value, target: Option<&Value>) -> Result<(Value, Value, String), 
         .map(|v| v["diagram"].clone())
         .unwrap_or_default();
     // Les données ne traversent jamais un parseur HTML en tant que balisage.
-    let data = json!({"views":views,"comparable":comparable})
+    let data = json!({"views":views,"comparable":comparable,"review":review})
         .to_string()
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")

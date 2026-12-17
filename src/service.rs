@@ -24,6 +24,30 @@ impl Options {
             self.catalog.as_deref(),
         )
     }
+
+    /// Empreintes du contenu effectif. Un fichier local ignoré n'est jamais chargé ici.
+    pub fn settings_info(&self, cfg: &Config) -> J {
+        let mut ignored = Vec::new();
+        let mut setting = |name: &str, path: &Option<PathBuf>, id: String| {
+            let relative = format!(".archtuner/{name}.json");
+            let local = self.root.join(&relative);
+            let origin = match path {
+                None => "built-in",
+                Some(p) if p == &local || p.canonicalize().is_ok_and(|src| src == local) => {
+                    "project"
+                }
+                Some(_) => "explicit",
+            };
+            if origin != "project" && local.is_file() {
+                ignored.push(relative);
+            }
+            json!({"id":id, "origin":origin})
+        };
+        let policy = setting("policy", &self.policy, cfg.policy_id());
+        let forecast = setting("forecast", &self.forecast, hash("forecast", &cfg.f));
+        let catalog = setting("catalog", &self.catalog, hash("catalog", &cfg.cat));
+        json!({"policy":policy,"forecast":forecast,"catalog":catalog,"ignored_project_files":ignored})
+    }
 }
 pub struct Service {
     pub opts: Options,
@@ -156,6 +180,58 @@ impl Service {
         }
         Ok(())
     }
+    fn context(&self, time: u64) -> String {
+        hash(
+            "context",
+            &json!([self.config, self.config.freshness(time), crate::build_id()]),
+        )
+    }
+
+    fn describe_snapshot(&self, snapshot: &mut J, zone: &J, time: u64) {
+        let policy = &self.config.p;
+        let until = zone["cooldown_until"].as_u64().unwrap_or(0);
+        let ready = self.ready_at(zone, time);
+        let reason = if ready {
+            "ready"
+        } else if time < until {
+            "cooldown"
+        } else if zone["armed"] != true && until == 0 {
+            "disarmed"
+        } else if snapshot["score"]["drift_low_bp"].as_u64().unwrap_or(0)
+            < u64::from(policy.open_bp)
+        {
+            "below_open_threshold"
+        } else {
+            "waiting_for_distinct_source"
+        };
+        snapshot["settings"] = self.opts.settings_info(&self.config);
+        snapshot["observation"] = json!({
+            "open_bp":policy.open_bp, "required":policy.observations,
+            "streak":zone["streak"], "armed":zone["armed"], "cooldown_until":until,
+            "ready":ready, "reason":reason
+        });
+    }
+
+    // L'instantané archivé reste immuable. Seul le contexte actif peut actualiser
+    // le diagnostic de lecture, notamment lors d'un retour à une révision déjà vue.
+    fn read_resource(&self, db: &Store, uri: &str) -> R<J> {
+        let mut result = db.read(uri)?;
+        let time = now();
+        if result["kind"] == "snapshot"
+            && let Some(zone) = db.get("zone", self.config.zone())?
+            && zone["sid"] == result["artifact"]["snapshot_id"]
+            && zone["context"] == self.context(time)
+        {
+            self.describe_snapshot(&mut result["artifact"], &zone, time);
+        }
+        Ok(result)
+    }
+
+    pub fn snapshot(&self, db: &Store, sid: &str) -> R<J> {
+        let mut result = self.read_resource(db, &format!("arch://local/snapshot/{sid}"))?;
+        Ok(result["artifact"].take())
+    }
+
     pub fn analyze(&self, db: &Store, raw: &J) -> R<J> {
         let time = now();
         let sid = self.config.snapshot_at(raw, time);
@@ -169,11 +245,7 @@ impl Service {
             at: time,
         }
         .evaluate(&g, &[])?;
-        let s = json!({"snapshot_id":sid,"source_id":src,"policy_id":pid,"score":e.score,"observed_at":timestamp(time)});
-        let ctx = hash(
-            "context",
-            &json!([self.config, self.config.freshness(time), crate::build_id()]),
-        );
+        let ctx = self.context(time);
         let mut observed = db.get("zone", self.config.zone())?.unwrap_or(J::Null);
         if observed["context"] != ctx {
             observed = json!({"context":ctx,"streak":0,"armed":true,"cooldown_until":0})
@@ -227,24 +299,28 @@ impl Service {
         observed["sid"] = json!(sid);
         db.put("zone", self.config.zone(), &observed)?;
         if db.get("raw", &sid)?.is_none() {
+            let mut s = json!({"snapshot_id":sid,"source_id":src,"policy_id":pid,"score":e.score,"observed_at":timestamp(time)});
+            self.describe_snapshot(&mut s, &observed, time);
             db.put("raw", &sid, raw)?;
             db.put("snapshot", &sid, &s)?;
             db.put("details", &sid, &e.details)?;
             db.put("config", &sid, &json!(self.config))?;
+            return Ok(s);
         }
-        db.require("snapshot", &sid)
+        self.snapshot(db, &sid)
     }
     fn ready(&self, db: &Store, sid: &J) -> R<bool> {
         let z = db.require("zone", self.config.zone())?;
         if z["sid"] != *sid {
             return Err("STALE_SNAPSHOT".into());
         }
+        Ok(self.ready_at(&z, now()))
+    }
+    fn ready_at(&self, z: &J, time: u64) -> bool {
         let until = z["cooldown_until"].as_u64().unwrap_or(0);
-        Ok(
-            z["streak"].as_u64().unwrap_or(0) >= u64::from(self.config.p.observations)
-                && now() >= until
-                && (z["armed"] == true || until > 0),
-        )
+        z["streak"].as_u64().unwrap_or(0) >= u64::from(self.config.p.observations)
+            && time >= until
+            && (z["armed"] == true || until > 0)
     }
     pub fn save_plan(&self, db: &Store, id: &str, report: &J) -> R<()> {
         let s = &report["search"];
@@ -422,7 +498,7 @@ impl Service {
         let db = self.db()?;
         match name {
             "arch_job" => db.require("job", text(&a, "job_id")?),
-            "arch_read" => db.read(text(&a, "uri")?),
+            "arch_read" => self.read_resource(&db, text(&a, "uri")?),
             "arch_events" => db.events(number(&a, "after")?, number(&a, "limit")?),
             _ => db.atomic(|| {
                 let key = hash(
@@ -574,8 +650,7 @@ impl Service {
             match text(&j, "state")? {
                 "done" => {
                     return self
-                        .db()?
-                        .read(text(&j, "artifact_uri")?)
+                        .read_resource(&self.db()?, text(&j, "artifact_uri")?)
                         .map(|v| v["artifact"].clone());
                 }
                 "failed" | "cancelled" => return Err(j["error"].to_string()),

@@ -63,7 +63,7 @@ fn plain(path: &Path, dir: bool) -> R<bool> {
     Ok(true)
 }
 
-fn settings(root: &Path, init: bool, args: &mut Args) -> R<()> {
+pub(super) fn settings(root: &Path, init: bool, args: &mut Args) -> R<()> {
     let dir = root.join(".archtuner");
     if !plain(&dir, true)? {
         if !init {
@@ -178,10 +178,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
     if max > 100 {
         return Err("--max-drift expects an integer from 0 to 100".into());
     }
-    let cfg = args.options()?.config()?;
-    let raw=if args.0.contains_key("--portable"){arch_capture::portable::capture(&root)}else{arch_capture::capture(&root)}
-        .map_err(|e|if e=="PORTABLE_NO_SUPPORTED_SOURCE"{format!("{e}: no supported production sources. Try a subdirectory or import a module graph with 'simulate --graph FILE'.")}else{e})?;
-    let report = summarize(&raw, &cfg, max, args.0.contains_key("--strict"))?;
+    let (raw, report) = capture(&args, max, now())?;
     if let Some(out) = args.path("--out") {
         fs::create_dir_all(
             out.parent()
@@ -193,6 +190,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
             .map_err(|e| format!("choose a new report directory ({}): {e}", out.display()))?;
         output(&args, &raw, None)?;
         save(&out.join("summary.json"), &report)?;
+        save(&out.join("file-digests.json"), &raw["files"])?;
     }
     if args.0.contains_key("--json") {
         print(&report)
@@ -318,7 +316,28 @@ fn cycle_witness(graph: &J, root: &str) -> Vec<J> {
     steps
 }
 
-fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool) -> R<J> {
+pub(super) fn scan_id(graph: &J, coverage: &J, summary: &J) -> String {
+    hash("scan", &(graph, coverage, summary))
+}
+
+pub(super) fn capture(args: &Args, max: usize, at: u64) -> R<(J, J)> {
+    let opts = args.options()?;
+    let cfg = opts.config()?;
+    let raw = if args.0.contains_key("--portable") {
+        arch_capture::portable::capture(&opts.root)
+    } else {
+        arch_capture::capture(&opts.root)
+    }.map_err(|e| if e == "PORTABLE_NO_SUPPORTED_SOURCE" {
+        format!("{e}: no supported production sources. Try a subdirectory or import a module graph with 'simulate --graph FILE'.")
+    } else { e })?;
+    let mut report = summarize(&raw, &cfg, max, args.0.contains_key("--strict"), at)?;
+    report["settings"] = opts.settings_info(&cfg);
+    report["engine"] = json!(arch_engine::build_id());
+    report["scan_id"] = json!(scan_id(&raw["graph"], &raw["coverage"], &report));
+    Ok((raw, report))
+}
+
+fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
     let g = Graph::from_snapshot(raw)?;
     if g.nodes.is_empty() {
         return Err("no modules captured".into());
@@ -347,7 +366,7 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool) -> R<J> {
         cfg,
         raw,
         base: &g,
-        at: now(),
+        at,
     }
     .evaluate(&g, &[])?;
     let mut stats = g.stats();

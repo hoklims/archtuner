@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+mod compare;
+mod git_input;
+mod pull;
 mod quickstart;
 use arch_engine::{service::*, *};
 use serde_json::json;
@@ -10,6 +13,12 @@ const HELP: &str = "ArchTuner • local architecture diagnostics and planning
   archtuner [scan] [DIR] [--json] [--portable] [--out NEW_DIR]
   archtuner check [DIR] [--max-drift 0..100] [--strict] [--json] [--portable]
   --strict requires complete imports. Portable scans are always advisory.
+  archtuner diff BASE [HEAD] | diff --before SCAN_DIR --after SCAN_DIR
+  archtuner pr --base TARGET [--head HEAD]  (local merge base)
+  archtuner pr NUMBER [--repo OWNER/REPO] | pr https://github.com/OWNER/REPO/pull/NUMBER
+  Comparison flags: --root DIR --base REV --head REV --json | --markdown
+    --out NEW_DIR --fail-on-regression --portable --policy FILE --forecast FILE --catalog FILE
+  Only numbered or URL pull requests contact GitHub. No comment is posted.
   archtuner init [DIR]
   archtuner mcp-config [DIR] [--client codex|vscode|cursor|claude]
   archtuner mcp --stdio [--root DIR] [--state DIR]
@@ -169,6 +178,14 @@ fn simulate(args: &Args, mode: &str) -> R<()> {
 fn run() -> R<()> {
     let mut cli = std::env::args().skip(1);
     let cmd = cli.next().unwrap_or_default();
+    if matches!(cmd.as_str(), "diff" | "pr") {
+        let input: Vec<_> = cli.collect();
+        if input == ["--help"] {
+            println!("{HELP}");
+            return Ok(());
+        }
+        return compare::run(&cmd, input);
+    }
     if matches!(cmd.as_str(), "" | "scan" | "init" | "check" | "mcp-config")
         || Path::new(&cmd).is_dir()
             && !matches!(
@@ -334,7 +351,7 @@ fn run() -> R<()> {
             let mut last = String::new();
             loop {
                 let snapshot = if let Some(id) = args.path("--snapshot") {
-                    db.require("snapshot", &id.to_string_lossy())?
+                    service.snapshot(&db, &id.to_string_lossy())?
                 } else {
                     service.cli_job("arch_analyze",json!({"source_id":args.get("--source","current"),"policy_id":"current","forecast_id":"current"}))?.1
                 };

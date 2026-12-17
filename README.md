@@ -1,6 +1,6 @@
 # ArchTuner
 
-**Find dependency cycles, compare refactoring plans and give coding agents an architecture signal.** One local Rust executable. No account, project dependency or background service required for a scan.
+**Review dependency changes between commits, locate cycles and compare refactoring plans.** One local Rust executable. No account, project dependency or background service required for a scan.
 
 [Download](https://github.com/hoklims/archtuner/releases/latest) · [Français](README.fr.md) · [CLI and MCP](#connect-a-coding-agent) · [Solver](crates/search/README.md) · [MIT](LICENSE)
 
@@ -27,11 +27,40 @@ archtuner check . --max-drift 50 --json
 archtuner check . --strict --max-drift 50 --json
 ```
 
-The first command prints a summary without writing files or executing the project. Open `archtuner-report/architecture.html` in a browser to explore the second command's offline map. Choose a **new** directory for each export. The folder also contains `summary.json`, `module-graph.json`, `coverage.json` and `observed.architecture.json`. The visual overview prioritizes 24 modules and 54 links. The JSON graph preserves the full capture.
+The first command prints a summary without writing files or executing the project. Open `archtuner-report/architecture.html` in a browser to explore the second command's offline map. Choose a **new** directory for each export. The folder also contains `summary.json`, `module-graph.json`, `coverage.json`, `file-digests.json` and `observed.architecture.json`. The visual overview prioritizes 24 modules and 54 links. The JSON graph preserves the full capture.
 
 The check exits nonzero on input errors, failed or unknown hard rules, insufficient metric coverage, or an upper drift bound above the requested integer threshold. Choose a budget based on your own baseline. The default policy has no hard rules. A passing check only describes the measured graph. A partially resolved graph can hide dependencies.
 
-### Reading a check in 0.3
+## Compare commits and review pull requests (0.4)
+
+```sh
+archtuner diff v0.2.0 v0.3.0 --out comparison
+archtuner pr --base origin/main --head HEAD --markdown
+archtuner pr 42 --repo owner/repo --out review
+archtuner diff --before scan-before --after scan-after --json
+```
+
+`diff BASE [HEAD]` compares the two tips directly. `pr --base TARGET [--head HEAD]` starts at the unique common ancestor, isolating the proposed branch. Local comparisons require Git with `--no-lazy-fetch` and both revisions available. They read committed blobs in temporary directories, without changing branches, the index or uncommitted files. Use `--root DIR` to select the repository. Linked files, submodules, nonportable paths and ambiguous merge bases produce errors. The Git reader accepts UTF-8 paths, up to 50,000 input files, 4 MiB per file, 256 MiB in total and 16 MiB of tree or change metadata.
+
+Only a PR number or `https://github.com/owner/repo/pull/42` requests GitHub access. This requires the GitHub CLI (`gh`) and Git HTTPS access to the repository. Without `--repo`, a number uses the repository selected by `gh repo view`. The command pins the target and proposed commits, looks up their merge base and fetches missing revisions into a temporary bare repository. It never posts a comment. A review is a snapshot of those commits. It does not test the prospective merge.
+
+For CI with full branch history, a trusted 0.4 executable and a trusted policy outside the proposed tree, publish a step summary with
+
+```sh
+archtuner pr --base "$BASE_SHA" --head "$HEAD_SHA" --policy "$POLICY_PATH" --markdown --fail-on-regression >> "$GITHUB_STEP_SUMMARY"
+```
+
+By default both commands exit 0 for a successfully generated report. With `--fail-on-regression`, both `regression` and `indeterminate` exit 1 after the report is written. Invalid input also exits nonzero. Read `status` in the JSON to distinguish a completed review from a command error.
+
+- **regression** · A new or expanded cyclic component, a new internal dependency closing another cycle, or a newly failing hard rule under equivalent settings. The score alone never triggers this status.
+- **indeterminate** · An incompatible profile, changed settings, incomplete evidence or an unknown hard rule prevents a conclusion. A newly visible cycle whose added link was previously obscured is flagged for review. Missing dependencies are kept uncertain when coverage deteriorates.
+- **clear** · No new structural regression was observed. Existing cycles can remain. Identical analyzed inputs can be clear even when the score is withheld. Check how many changed paths are in the module graph, especially on mixed projects.
+
+Choose `--json` or `--markdown` for standard output. `--out NEW_DIR` writes `comparison.json`, `summary.md` and an interactive `architecture.html`. The JSON compares strongly connected components on the full graph and supplies a cycle path beginning at an added dependency with head file and line numbers. Removed evidence uses the base paths. Git similarity detection handles renames. The map uses each revision's own IDs. Two saved 0.4 scan directories can be compared without Git. Their file digests permit unique exact-content rename matching. Regenerate incompatible or incomplete exports. The fingerprints detect mixed files, not malicious replacements.
+
+Each revision reads its own committed `.archtuner` settings. Supply `--policy`, `--forecast` or `--catalog` to apply the same external input to both revisions. `--portable` selects the advisory portable profile on both sides. A score delta is expressed in basis points using the upper bounds. The report explains why a delta is unavailable if the profiles, builds, settings or coverage do not allow it.
+
+### Reading a check
 
 `check --strict` additionally requires `imports_complete`. A definite violation takes precedence over missing evidence. The portable profile stays advisory even with zero unresolved imports. The Rust profile is syntax based. Complete import coverage does not guarantee complete semantic analysis.
 
@@ -55,7 +84,11 @@ For a cycle such as `src/a.rs:1 → src/b.rs:2 → src/a.rs`, each line identifi
 
 Use `archtuner scan . --portable` for a mixed repository with a root Cargo manifest. Large scans give a map without a score when `V × (V + E) > 30,000,000`. Narrow the directory before running a full optimization. Paths, dependency examples and repository metadata can appear in reports. Review before sharing. The report UI and some diagnostics are in French.
 
+In JSON, `cycles.evidence.base` and `cycles.evidence.head` contain one closed path per cyclic group with the file and outgoing line from that revision. This covers pre-existing and resolved groups as well as additions. `cycles.witnesses` focuses on newly observed edges in the proposed revision.
+
 ## Tune the policy
+
+The `settings` object in scan/check JSON and service snapshots records the origin and content fingerprint of the policy, forecast and catalog. Stateful commands keep host-controlled settings. Check `ignored_project_files` for local files that did not take effect. On an `observe` decision, `snapshot.observation` explains the opening threshold, current streak, required count and cooldown. Repeating the same source does not increment the streak.
 
 ```sh
 archtuner init .

@@ -1,6 +1,6 @@
 [package]
 name = "archtuner"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 edition = "2024"
 publish = false
@@ -38,7 +38,6 @@ syn = {version = "2",features=["full","visit","extra-traits"]}
 quote = "1"
 
 toml = "1"
-[dev-dependencies]
 tempfile = "3"
 
 [profile.release]

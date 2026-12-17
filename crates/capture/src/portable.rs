@@ -100,6 +100,13 @@ fn manifest(name: &str) -> bool {
     ) || name.ends_with(".csproj")
 }
 
+/// Apply the same source and manifest filters when reading Git objects.
+pub fn accepts_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or("");
+    !path.split('/').any(skip) && (language(name).is_some() || manifest(name))
+}
+
 fn test_file(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or("");
@@ -318,7 +325,9 @@ pub fn capture(root: &Path) -> Result<Value, String> {
                     let reason = other.err().unwrap_or("self_reference");
                     *unknown_reasons.entry(reason).or_insert(0usize) += 1;
                     if unknown.len() < MAX_UNKNOWN {
-                        unknown.push(json!({"file":file,"line":import.line,"kind":import.kind,"reason":reason}));
+                        // Keep two opaque imports distinct when their line numbers move.
+                        let key = digest(json!([import.path, import.member]).to_string());
+                        unknown.push(json!({"file":file,"line":import.line,"kind":import.kind,"reason":reason,"target_id":key}));
                     }
                 }
             }
