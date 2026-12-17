@@ -64,7 +64,13 @@ Chaque commit fournit ses propres réglages par défaut. Les options `--policy`,
 
 Le volet « Localiser les cycles par révision » donne les lignes à examiner de chaque côté. Le JSON contient un chemin fermé par groupe dans `cycles.evidence.base` et `cycles.evidence.head`, y compris pour un cycle déjà présent ou disparu. Les lignes du côté de départ conservent le nom du fichier avant renommage.
 
-## Vérifier une prévision sur une copie en 0.6
+## Imports Rust en 0.7
+
+La capture lit l’édition de chaque paquet, y compris celle héritée du workspace. En Rust 2015, un `use` sans préfixe part de la racine de la cible. Dans les éditions suivantes, un module enfant peut porter le même nom qu’une dépendance externe. Le préfixe `::` permet de viser la dépendance.
+
+ArchTuner suit les alias déclarés avec `extern crate` et rattache un import explicite de macro `#[macro_export]` au fichier qui la définit dans la cible concernée. Les appels restent opaques. Un `use Mode::*` dans un bloc peut aussi être confirmé par une variante sans champ dans un bras de `match` si l’énumération locale est connue et qu’aucune autre liaison ne masque la variante.
+
+## Vérifier une prévision sur une copie en 0.7
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 
@@ -82,10 +88,19 @@ Ouvre `ecarts/reconciliation.md` pour voir les nombres de modules, de dépendanc
 
 - `--option N` commence à 1. Sans sélecteur, la commande prend la proposition retenue. Si le statu quo est préféré, indique une option explicitement. `--action ID` permet aussi d’examiner une extraction écartée dont le graphe a pu être calculé.
 - `--full-plan` compare le résultat de toute la séquence dans son ordre prévu. Par défaut, seule la première opération est appliquée au modèle.
-- `--json` écrit le rapport sur la sortie standard. `--fail-on-mismatch` renvoie 1 après le rapport en cas de divergence (`mismatch`) ou de couverture insuffisante (`indeterminate`). Une erreur de lecture ou un rapport périmé provoque aussi une sortie non nulle.
+- `--json` écrit le rapport sur la sortie standard. Par défaut, la production du rapport renvoie 0. Avec `--fail-on-mismatch`, seul `match` renvoie 0. Une erreur de lecture ou un rapport périmé provoque aussi une sortie non nulle.
 - Le rapport d’origine doit provenir d’un `optimize` sur les mêmes sources avec le même moteur. `--legacy-v05` autorise explicitement une comparaison indicative avec une décision 0.5 sans empreinte de prévision. Elle ne peut pas obtenir `match`.
 
-Le résultat `match` porte sur les modules, les paires orientées et l’association des fichiers aux modules. Les poids, la nature précise de chaque lien et l’équivalence fonctionnelle ne sont pas établis. La commande ne lance aucun code du projet et ne donne aucun droit d’exécution. Le parcours de vérification habituel conserve ses contrôles et joint les écarts au reçu dans `proof.graph_delta`.
+| Statut | Interprétation | Code avec `--fail-on-mismatch` |
+|---|---|---:|
+| `match` | Le graphe et le périmètre concordent avec une capture complète. | 0 |
+| `observed_match` | Le graphe et le périmètre concordent. Les mêmes incertitudes syntaxiques persistent, avec le même nombre d’occurrences. | 1 |
+| `indeterminate` | Le graphe concorde, mais une incertitude a changé ou un obstacle subsiste, par exemple un import inconnu ou une inclusion de code. | 1 |
+| `mismatch` | Le graphe diffère ou un fichier a changé hors du périmètre prévu. Ce constat est prioritaire. | 1 |
+
+Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode, certaines références qualifiées et les macros non développées restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Il faut régénérer les prévisions 0.6.
+
+La comparaison porte sur les modules, les paires orientées et l’association des fichiers aux modules. Les poids, la nature précise de chaque lien et l’équivalence fonctionnelle ne sont pas établis. La commande ne lance aucun code du projet et ne donne aucun droit d’exécution. Le parcours de vérification habituel conserve ses contrôles et joint les écarts au reçu dans `proof.graph_delta`.
 
 Pour une extraction automatique, le moteur suit les types locaux utilisés par les déclarations qui se déplacent. Il conserve les dépendances encore nécessaires aux implémentations du module d’origine. Une hypothèse de paramétrisation apparaît explicitement dans le rapport. Une extraction qui rend le nouveau module cyclique ou dont les déclarations restent incertaines apparaît dans `recommendations.excluded`. Les graphes importés sans sources ne permettent qu’une hypothèse structurelle.
 

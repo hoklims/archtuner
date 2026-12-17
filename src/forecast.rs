@@ -144,6 +144,122 @@ pub fn difference(expected: &Graph, actual: &Graph, raw: &J) -> J {
         "owner_changes":owners,"missing_edges":missing,"unexpected_edges":unexpected})
 }
 
+// A diagnostic line is a location for the reader, never a site identity.
+// Retain multiplicity: deleting one of two equal calls must be visible.
+type Sites = BTreeMap<(String, String, String), Vec<u64>>;
+
+fn sites(raw: &J, other: &J, blockers: &mut BTreeSet<String>) -> Sites {
+    let c = &raw["coverage"];
+    let unresolved = &raw["graph"]["unresolved"];
+    let evidence = &raw["uncertainty"];
+    let items = rows(&unresolved["items"]);
+    let keys = rows(&evidence["keys"]);
+    let mut result = Sites::new();
+    if c["profile"] != "syn-rust-local-default-v1"
+        || c["syntax_complete"] != true
+        || unresolved["truncated"] == true
+        || !evidence["keys"].is_array()
+        || keys.len() != items.len()
+        || (items.is_empty() && c["complete"] != true)
+    {
+        blockers.insert("incomplete_evidence".into());
+        return result;
+    }
+    if c["unresolved_imports"] != 0 {
+        blockers.insert("unknown_import".into());
+    }
+    if c["imports_complete"] != true
+        && (c["import_limitations"] != json!(["opaque_item"])
+            || !items.iter().any(|i| i["reason"] == "opaque_item"))
+    {
+        blockers.insert("incomplete_imports".into());
+    }
+    for (item, keys) in items.iter().zip(keys) {
+        let (Some(file), Some(line), Some(reason)) = (
+            item["file"].as_str(),
+            item["line"].as_u64(),
+            item["reason"].as_str(),
+        ) else {
+            blockers.insert("incomplete_evidence".into());
+            continue;
+        };
+        match (item["kind"].as_str(), reason) {
+            (Some("path"), "unbound_path" | "unknown_module" | "associated_path")
+            | (None, "method_dispatch" | "opaque_macro") => (),
+            (None, "opaque_item")
+                if raw["files"][file].is_string() && raw["files"][file] == other["files"][file] => {
+            }
+            _ => {
+                blockers.insert(reason.into());
+                continue;
+            }
+        }
+        let context = &evidence["contexts"][file];
+        if context.is_null()
+            || context != &other["uncertainty"]["contexts"][file]
+            || rows(keys).is_empty()
+        {
+            blockers.insert("missing_or_changed_context".into());
+            continue;
+        }
+        for key in rows(keys) {
+            if let Some(id) = key
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                result
+                    .entry((file.into(), reason.into(), id.into()))
+                    .or_default()
+                    .push(line);
+            } else {
+                blockers.insert("incomplete_evidence".into());
+            }
+        }
+    }
+    result
+}
+
+fn confidence(base: &J, raw: &J, legacy: bool) -> J {
+    let mut blockers = BTreeSet::new();
+    if legacy {
+        blockers.insert("unbound_v05".into());
+    }
+    if base["coverage"]["packages"] != raw["coverage"]["packages"]
+        || base["coverage"]["profile"] != raw["coverage"]["profile"]
+    {
+        blockers.insert("profile_changed".into());
+    }
+    if base["uncertainty"]["macro_definitions"] != raw["uncertainty"]["macro_definitions"] {
+        blockers.insert("macro_definitions_changed".into());
+    }
+    if base["uncertainty"]["macro_imports"] != raw["uncertainty"]["macro_imports"] {
+        blockers.insert("macro_imports_changed".into());
+    }
+    let before = sites(base, raw, &mut blockers);
+    let after = sites(raw, base, &mut blockers);
+    let mut examples = vec![];
+    let mut difference = |a: &Sites, b: &Sites, change: &str| {
+        let mut count = 0;
+        for (key, lines) in a {
+            let matched = b.get(key).map_or(0, Vec::len);
+            for line in lines.iter().skip(matched) {
+                count += 1;
+                if examples.len() < 30 {
+                    examples.push(json!({"change":change,"file":key.0,"line":line,"reason":key.1}));
+                }
+            }
+        }
+        count
+    };
+    let added = difference(&after, &before, "added");
+    let removed = difference(&before, &after, "removed");
+    let stable = before.values().map(Vec::len).sum::<usize>() - removed;
+    if added > 0 || removed > 0 {
+        blockers.insert("sites_changed".into());
+    }
+    json!({"stable":stable,"added":added,"removed":removed,"examples":examples,"blockers":blockers})
+}
+
 pub fn reconcile(
     base: &J,
     raw: &J,
@@ -188,13 +304,22 @@ pub fn reconcile(
     }) {
         limits.push("unresolved_paths")
     }
+    let evidence = confidence(base, raw, legacy);
+    if limits.is_empty() && evidence["blockers"] != json!([]) {
+        limits.push("inconsistent_evidence");
+    }
     let status = if !outside.is_empty() || result["matches_topology"] == false {
         "mismatch"
-    } else if !limits.is_empty() {
-        "indeterminate"
-    } else {
+    } else if limits.is_empty() {
         "match"
+    } else if evidence["stable"].as_u64().unwrap_or_default() > 0
+        && evidence["blockers"] == json!([])
+    {
+        "observed_match"
+    } else {
+        "indeterminate"
     };
+    result["coverage_evidence"] = evidence;
     result["status"] = json!(status);
     result["advisory"] = json!(true);
     result["excluded"] = json!(excluded);

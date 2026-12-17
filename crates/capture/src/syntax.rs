@@ -84,7 +84,11 @@ pub struct Parsed {
     pub enum_globs: Set<usize>,
     pub declarations: Map<String, Declaration>,
     pub other_uses: Set<String>,
-    pub externals: Set<Parts>,
+    pub externals: Vec<(Parts, String, Line, Access)>,
+    pub exported_macros: Vec<(String, Line)>,
+    pub macro_definitions: Vec<String>,
+    pub macro_names: Set<String>,
+    pub sites: Map<(Line, &'static str), Vec<String>>,
     pub api: Set<String>,
     pub gaps: Vec<(Line, &'static str)>,
     pub tests: Vec<(Line, Line, String)>,
@@ -98,6 +102,7 @@ pub struct Module {
     pub path: Option<String>,
 }
 pub struct Reference {
+    pub site: Option<String>,
     pub declaration: Option<String>,
     pub scope: Parts,
     pub path: Parts,
@@ -117,6 +122,14 @@ impl Reference {
 
 fn name(i: &syn::Ident) -> String {
     i.to_string().trim_start_matches("r#").into()
+}
+
+fn inclusion(id: &str) -> Option<&'static str> {
+    match id {
+        "include" => Some("source_include"),
+        "include_str" | "include_bytes" => Some("data_include"),
+        _ => None,
+    }
 }
 
 fn item_attrs(i: &Item) -> &[Attribute] {
@@ -189,13 +202,31 @@ struct Collector<'a> {
     used: Set<(String, Usage)>,
     bound: Set<String>,
     block_glob: bool,
-    variants: Map<Parts, Set<String>>,
+    variants: Map<Parts, Map<String, bool>>,
+    enclosing: Parts,
+    expression: Option<String>,
     block_uses: Map<usize, Set<String>>,
     block_candidates: Vec<(usize, usize)>,
     declaration: Option<String>,
 }
 
 impl Collector<'_> {
+    fn fingerprint(&self, tokens: &impl ToTokens) -> String {
+        digest(format!(
+            "{:?}|{:?}|{:?}|{:?}|{}",
+            self.scope,
+            self.enclosing,
+            self.declaration,
+            self.expression,
+            tokens.to_token_stream()
+        ))
+    }
+
+    fn site(&mut self, line: Line, kind: &'static str, hash: String) {
+        self.facts.gaps.push((line, kind));
+        self.facts.sites.entry((line, kind)).or_default().push(hash);
+    }
+
     fn uncertain_declaration(&mut self) {
         if let Some(item) = self
             .declaration
@@ -242,7 +273,7 @@ impl Collector<'_> {
                     key.push(id.clone());
                     !explicit.contains(&key)
                         && self.variants.get(&key).is_some_and(|variants| {
-                            variants.iter().any(|name| {
+                            variants.keys().any(|name| {
                                 let mut local = r.scope.clone();
                                 local.push(name.clone());
                                 available(&local)
@@ -390,6 +421,9 @@ impl Collector<'_> {
                 None
             }
         };
+        if let Some(reason) = path.last().and_then(|id| inclusion(id)) {
+            self.facts.gaps.push((t.span().start().line, reason));
+        }
         let alias = if self.block == 0 {
             if !absolute && path.len() > 1 {
                 self.record(path[0].clone(), Usage::Prefix);
@@ -408,6 +442,7 @@ impl Collector<'_> {
             None
         };
         self.facts.refs.push(Reference {
+            site: None,
             declaration: None,
             scope: self.scope.clone(),
             path,
@@ -495,7 +530,12 @@ impl<'s> Visit<'s> for Collector<'_> {
                                             == Some(true))
                             })
                         })
-                        .map(|variant| name(&variant.ident))
+                        .map(|variant| {
+                            (
+                                name(&variant.ident),
+                                matches!(variant.fields, syn::Fields::Unit),
+                            )
+                        })
                         .collect();
                     self.variants.insert(key, active);
                 }
@@ -519,11 +559,17 @@ impl<'s> Visit<'s> for Collector<'_> {
             Item::ExternCrate(v) => {
                 let mut symbol = self.scope.clone();
                 symbol.push(name(v.rename.as_ref().map_or(&v.ident, |(_, n)| n)));
-                if matches!(
-                    v.ident.to_string().as_str(),
-                    "alloc" | "std" | "core" | "proc_macro"
-                ) {
-                    self.facts.externals.insert(symbol);
+                if self.block == 0 {
+                    if matches!(v.vis, Visibility::Public(_)) {
+                        self.facts.api.insert(format!(
+                            "{}:extern:{}",
+                            symbol.join("::"),
+                            digest(v.to_token_stream().to_string())
+                        ));
+                    }
+                    self.facts
+                        .externals
+                        .push((symbol, name(&v.ident), line, (&v.vis).into()));
                 } else {
                     self.facts.gaps.push((line, "extern_alias"))
                 }
@@ -554,9 +600,23 @@ impl<'s> Visit<'s> for Collector<'_> {
                     ));
                 }
             }
-            Item::Macro(_) | Item::ForeignMod(_) | Item::Verbatim(_) => {
-                self.facts.gaps.push((line, "opaque_item"))
+            Item::Macro(v) if v.mac.path.is_ident("macro_rules") && v.ident.is_some() => {
+                // A definition alone cannot import anything. Its call sites
+                // remain opaque. Exported names live at their target root.
+                let signature = self.fingerprint(v);
+                self.facts.macro_definitions.push(signature.clone());
+                if self.block == 0
+                    && v.attrs.iter().any(|a| a.path().is_ident("macro_export"))
+                    && !v.attrs.iter().any(|a| a.path().is_ident("cfg_attr"))
+                {
+                    let id = name(v.ident.as_ref().unwrap());
+                    self.facts.exported_macros.push((id.clone(), line));
+                    self.facts.api.insert(format!("{id}:macro:{signature}"));
+                }
+                return;
             }
+            Item::Macro(v) => self.site(line, "opaque_item", self.fingerprint(v)),
+            Item::ForeignMod(_) | Item::Verbatim(_) => self.facts.gaps.push((line, "opaque_item")),
             _ => (),
         }
         // Only a top-level data declaration moves. Inherent and trait
@@ -584,7 +644,22 @@ impl<'s> Visit<'s> for Collector<'_> {
                 self.declaration = Some(key);
             }
         }
+        let context = match item {
+            Item::Fn(f) => Some(f.sig.to_token_stream().to_string()),
+            Item::Impl(i) => Some(format!(
+                "impl {:?} for {}",
+                i.trait_.as_ref().map(|t| t.1.to_token_stream().to_string()),
+                i.self_ty.to_token_stream()
+            )),
+            Item::Trait(t) => Some(format!("trait {}", t.ident)),
+            Item::Const(c) => Some(format!("const {}", c.ident)),
+            Item::Static(s) => Some(format!("static {}", s.ident)),
+            _ => None,
+        };
+        let depth = self.enclosing.len();
+        self.enclosing.extend(context);
         visit::visit_item(self, item);
+        self.enclosing.truncate(depth);
         self.declaration = previous;
         // Une liaison locale peut masquer un import. Écarter le nom dans
         // l'élément entier, sans contaminer les fonctions voisines.
@@ -603,6 +678,60 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
     }
 
+    fn visit_impl_item_fn(&mut self, f: &'s syn::ImplItemFn) {
+        self.enclosing.push(f.sig.to_token_stream().to_string());
+        visit::visit_impl_item_fn(self, f);
+        self.enclosing.pop();
+    }
+    fn visit_trait_item_fn(&mut self, f: &'s syn::TraitItemFn) {
+        self.enclosing.push(f.sig.to_token_stream().to_string());
+        visit::visit_trait_item_fn(self, f);
+        self.enclosing.pop();
+    }
+    fn visit_expr(&mut self, e: &'s syn::Expr) {
+        // Hash each outer expression once, even for long chains of calls.
+        let outer = self.expression.is_none();
+        if outer {
+            self.expression = Some(digest(e.to_token_stream().to_string()));
+        }
+        visit::visit_expr(self, e);
+        if outer {
+            self.expression = None;
+        }
+    }
+    fn visit_arm(&mut self, arm: &'s syn::Arm) {
+        // syn also uses PatIdent for a bare unit variant. Only disambiguate
+        // direct arms under a known block glob. Retain the normal shadow
+        // checks for let, ref, mut, @, cfg and competing imports.
+        if let syn::Pat::Ident(p) = &arm.pat {
+            let id = name(&p.ident);
+            if p.by_ref.is_none()
+                && p.mutability.is_none()
+                && p.subpat.is_none()
+                && p.attrs.is_empty()
+                && arm.attrs.is_empty()
+                && self.block_candidates.last().is_some_and(|(i, depth)| {
+                    let r = &self.facts.refs[*i];
+                    let mut key = self.scope.clone();
+                    match r.path.as_slice() {
+                        [ty, _] => key.push(ty.clone()),
+                        [root, ty, _] if root == "self" => key.push(ty.clone()),
+                        _ => return false,
+                    }
+                    *depth == self.block
+                        && self.variants.get(&key).and_then(|v| v.get(&id)) == Some(&true)
+                })
+            {
+                self.used.insert((id, Usage::Variant));
+                if let Some((_, guard)) = &arm.guard {
+                    self.visit_expr(guard);
+                }
+                self.visit_expr(&arm.body);
+                return;
+            }
+        }
+        visit::visit_arm(self, arm);
+    }
     fn visit_pat_ident(&mut self, p: &'s syn::PatIdent) {
         self.bound.insert(name(&p.ident));
         visit::visit_pat_ident(self, p);
@@ -678,14 +807,47 @@ impl<'s> Visit<'s> for Collector<'_> {
     }
     fn visit_macro(&mut self, m: &'s syn::Macro) {
         self.uncertain_declaration();
-        self.facts
-            .gaps
-            .push((m.span().start().line, "opaque_macro"));
+        let line = m.span().start().line;
+        if let Some(first) = m.path.segments.first() {
+            self.facts.macro_names.insert(name(&first.ident));
+        }
+        if let Some(reason) = m
+            .path
+            .segments
+            .last()
+            .and_then(|s| inclusion(&name(&s.ident)))
+        {
+            self.facts.gaps.push((line, reason));
+        }
+        // syn does not visit the contents of a macro invocation. Walk token
+        // groups without interpreting literals or expanding any macros.
+        use proc_macro2::TokenTree;
+        let mut pending = vec![m.tokens.clone()];
+        while let Some(group) = pending.pop() {
+            let mut tokens = group.into_iter().peekable();
+            while let Some(token) = tokens.next() {
+                match token {
+                    TokenTree::Group(g) => pending.push(g.stream()),
+                    TokenTree::Ident(id) if matches!(tokens.peek(),Some(TokenTree::Punct(p)) if p.as_char()=='!') =>
+                    {
+                        let nested = name(&id);
+                        if let Some(reason) = inclusion(&nested) {
+                            self.facts.gaps.push((line, reason));
+                        }
+                        self.facts.macro_names.insert(nested);
+                    }
+                    _ => (),
+                }
+            }
+        }
+        self.site(line, "opaque_macro", self.fingerprint(m));
     }
     fn visit_expr_method_call(&mut self, e: &'s syn::ExprMethodCall) {
-        self.facts
-            .gaps
-            .push((e.method.span().start().line, "method_dispatch"));
+        self.site(
+            e.method.span().start().line,
+            "method_dispatch",
+            self.fingerprint(&e.method),
+        );
         visit::visit_expr_method_call(self, e);
     }
     fn visit_expr_path(&mut self, v: &'s syn::ExprPath) {
@@ -761,6 +923,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                     .insert((name(&v.segments[0].ident), Usage::Prefix));
             }
             self.facts.refs.push(Reference {
+                site: Some(self.fingerprint(v)),
                 declaration: self.declaration.clone(),
                 scope: self.scope.clone(),
                 path: v.segments.iter().map(|s| name(&s.ident)).collect(),
@@ -789,6 +952,8 @@ pub fn parse(source: &str, features: &Set<String>) -> Parsed {
         bound: Set::new(),
         block_glob: false,
         variants: Map::new(),
+        enclosing: vec![],
+        expression: None,
         block_uses: Map::new(),
         block_candidates: Vec::new(),
         declaration: None,

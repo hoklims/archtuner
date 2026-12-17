@@ -77,6 +77,193 @@ fn degree_check(v: &Value) {
 }
 
 #[test]
+fn included_data_and_private_externs_do_not_invent_import_edges() {
+    let r = Repo::new("mod left; mod right; const D:&str = include_str!(\"note.txt\");");
+    r.put("src/left.rs", "extern crate std as runtime;");
+    r.put("src/right.rs", "use crate::left::runtime::fmt;");
+    assert_eq!(r.read()["coverage"]["unresolved_imports"], 1);
+    r.put("src/left.rs", "pub extern crate std as runtime;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["coverage"]["external_imports"], 1);
+    assert_eq!(v["coverage"]["public_signatures"], 1);
+}
+
+#[test]
+fn root_symbols_and_macro_aliases_keep_their_real_owners() {
+    let r = Repo::new("pub struct Token; mod consumer; mod logger;");
+    r.put("Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\n");
+    r.put(
+        "src/logger.rs",
+        "#[macro_export] macro_rules! info {() => {1}}",
+    );
+    r.put("src/consumer.rs", "use Token;");
+    let v = r.read();
+    assert_eq!(v["graph"]["edges"][0]["to"], "lib");
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    r.put(
+        "src/consumer.rs",
+        "use crate::info as say; use say as renamed;",
+    );
+    let v = r.read();
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(v["graph"]["edges"][0]["to"], "logger");
+    assert_eq!(v["graph"]["edges"][0]["weight"], 2);
+}
+
+#[test]
+fn enum_unit_match_arms_require_an_active_unshadowed_variant() {
+    let r = Repo::new(
+        "enum Size { U8, U16 } fn bits(s:Size)->u8 { use Size::*; match s { U8 => 8, U16 => 16 } }",
+    );
+    assert_eq!(r.read()["coverage"]["confirmed_imports"], 1);
+    for arm in [
+        "Other",
+        "mut U8",
+        "Hidden",
+        "Pair",
+        "ref U8",
+        "x @ U8",
+        "#[cfg(any())] U8",
+    ] {
+        r.put("src/lib.rs", &format!("enum Size {{ U8, Pair(u8), #[cfg(test)] Hidden }} fn bits(s:Size) {{ use Size::*; match s {{ {arm} => (), _ => () }} }}"));
+        assert_eq!(r.read()["coverage"]["confirmed_imports"], 0, "{arm}");
+    }
+}
+
+#[test]
+fn exported_macros_use_the_defining_file_in_their_own_target() {
+    let r = Repo::new("mod logger; mod client;");
+    r.put(
+        "src/logger.rs",
+        "#[macro_export] macro_rules! info {() => {1}}",
+    );
+    r.put(
+        "src/client.rs",
+        "\nuse crate::info as say; pub fn run()->u8{say!()}",
+    );
+    r.put("src/main.rs", "use crate::info; fn main(){}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["confirmed_imports"], 1);
+    assert_eq!(v["coverage"]["unresolved_imports"], 1);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edge(&v, "client", "logger")["evidence"][0]["line"], 2);
+    assert_eq!(v["coverage"]["complete"], false);
+    r.put("src/lib.rs", "mod logger; mod client; mod duplicate;");
+    r.put(
+        "src/duplicate.rs",
+        "#[macro_export] macro_rules! info {() => {2}}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["confirmed_imports"], 0);
+    assert_eq!(v["coverage"]["unresolved_imports"], 2);
+    r.put(
+        "src/logger.rs",
+        "#[cfg(test)] #[macro_export] macro_rules! info {() => {1}}",
+    );
+    r.put("src/duplicate.rs", "macro_rules! info {() => {2}}");
+    assert_eq!(r.read()["coverage"]["unresolved_imports"], 2);
+}
+
+#[test]
+fn modern_child_takes_precedence_and_absolute_external_stays_external() {
+    let r = Repo::new("pub mod scanner; pub use scanner::Named;");
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nresolver='1'\n",
+    );
+    r.put(
+        "src/scanner.rs",
+        "pub mod resolver;\npub use resolver::Named;\nuse ::resolver::External;",
+    );
+    r.put("src/scanner/resolver.rs", "pub struct Named;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_imports"], 0);
+    assert_eq!(v["coverage"]["external_imports"], 1);
+    assert_eq!(
+        edge(&v, "scanner", "scanner__resolver")["evidence"][0]["line"],
+        2
+    );
+    assert_eq!(edge(&v, "lib", "scanner")["weight"], 1);
+    for src in ["struct Named;", "pub struct Different;"] {
+        r.put("src/scanner/resolver.rs", src);
+        let v = r.read();
+        assert_eq!(v["coverage"]["external_imports"], 1);
+        assert_eq!(v["coverage"]["unresolved_imports"], 2);
+    }
+}
+
+#[test]
+fn classic_use_starts_at_target_root_and_respects_workspace_edition() {
+    let r = Repo::new("pub mod api; mod consumer;");
+    r.put("src/api.rs", "pub struct Entry;");
+    r.put(
+        "src/consumer.rs",
+        "use api::Entry; use ::api::Entry as Again;",
+    );
+    for edition in [
+        "",
+        "edition='2015'",
+        "edition.workspace=true\n[workspace.package]\nedition='2015'",
+    ] {
+        r.put(
+            "Cargo.toml",
+            &format!("[package]\nname='app'\nversion='1.0.0'\n{edition}\n"),
+        );
+        let v = r.read();
+        assert_eq!(v["coverage"]["unresolved_imports"], 0);
+        assert_eq!(edge(&v, "consumer", "api")["weight"], 2);
+    }
+    r.put("Cargo.toml","[package]\nname='app'\nversion='1.0.0'\nedition.workspace=true\n[workspace.package]\nedition='2021'\n");
+    assert_eq!(r.read()["coverage"]["unresolved_imports"], 2);
+}
+
+#[test]
+fn edition_changes_rebind_cached_sources_and_reject_cross_scope_enum_globs() {
+    let r = Repo::new("pub mod api; mod consumer;");
+    r.put("src/api.rs", "pub struct Entry;");
+    r.put(
+        "src/consumer.rs",
+        "use api::Entry; enum Mode { Short } fn f()->Mode { use Mode::*; Short }",
+    );
+    let mut cache = CaptureCache::default();
+    let modern = cache.capture(&r.0).unwrap();
+    assert_eq!(modern["coverage"]["unresolved_imports"], 1);
+    assert_eq!(modern["graph"]["edges"], serde_json::json!([]));
+    r.put("Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\n");
+    let classic = cache.capture(&r.0).unwrap();
+    assert_eq!(classic, r.read());
+    assert_eq!(classic["coverage"]["unresolved_imports"], 1);
+    assert_eq!(edge(&classic, "consumer", "api")["weight"], 1);
+    r.put(
+        "src/consumer.rs",
+        "use api::Entry; enum Mode { Short } fn f()->Mode { use self::Mode::*; Short }",
+    );
+    assert_eq!(
+        cache.capture(&r.0).unwrap()["coverage"]["unresolved_imports"],
+        0
+    );
+}
+
+#[test]
+fn declared_external_alias_is_distinct_from_missing_dependencies() {
+    let r = Repo::new("extern crate thing as helper; mod consumer;");
+    r.put("src/consumer.rs", "use crate::helper::Token;");
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='p'\nversion='1.0.0'\nedition='2018'\n[dependencies]\nthing='1'\n",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["external_imports"], 1);
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    r.put("src/lib.rs", "extern crate absent as helper; mod consumer;");
+    assert_eq!(r.read()["coverage"]["imports_complete"], false);
+}
+
+#[test]
 fn absolute_and_relative_imports() {
     let r = Repo::new("pub mod cart; pub mod discount; pub mod solo;");
     r.put(

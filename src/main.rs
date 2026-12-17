@@ -25,6 +25,7 @@ const HELP: &str = "ArchTuner • local architecture diagnostics and planning
   archtuner reconcile --root BASE --candidate COPY --decision DIR/decision.json
     [--option N | --action ID] [--full-plan] [--json] [--out NEW_DIR] [--fail-on-mismatch]
     Compare the first step by default. Use --legacy-v05 for an archived 0.5 report.
+    --fail-on-mismatch accepts only match. Stable partial evidence yields observed_match (exit 1).
   archtuner init [DIR]
   archtuner mcp-config [DIR] [--client codex|vscode|cursor|claude]
   archtuner mcp --stdio [--root DIR] [--state DIR]

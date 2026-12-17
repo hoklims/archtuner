@@ -5,6 +5,7 @@ use toml::{Table, Value};
 #[derive(Default)]
 pub struct Package {
     pub name: String,
+    pub edition: String,
     pub lib: Option<String>,
     pub bins: Set<String>,
     pub features: Set<String>,
@@ -73,6 +74,27 @@ pub fn packages(
             dev: keys(m, "dev-dependencies"),
             build: keys(m, "build-dependencies"),
             ..Package::default()
+        };
+        let edition = match info.get("edition") {
+            None => Some("2015"),
+            Some(v) if v.get("workspace").and_then(Value::as_bool) == Some(true) => manifests
+                .iter()
+                .filter_map(|(path, doc)| {
+                    let base = parent(path);
+                    (base.is_empty() || dir == base || dir.starts_with(&format!("{base}/")))
+                        .then(|| table(doc, "workspace").map(|ws| (base, ws)))
+                        .flatten()
+                })
+                .max_by_key(|(base, _)| base.len())
+                .and_then(|(_, ws)| table(ws, "package")?.get("edition")?.as_str()),
+            Some(v) => v.as_str(),
+        };
+        p.edition = match edition {
+            Some(e @ ("2015" | "2018" | "2021" | "2024")) => e.into(),
+            _ => {
+                p.gaps.insert("unknown_edition");
+                "unknown".into()
+            }
         };
         let lib = table(m, "lib");
         let lib_path = relative(

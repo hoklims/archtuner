@@ -28,7 +28,8 @@ struct Index {
     owners: Map<Parts, String>,
     files: Map<String, (String, Parts)>,
     symbols: Map<Parts, Symbol>,
-    externals: Set<Parts>,
+    externals: Map<Parts, Access>,
+    macros: Map<Parts, Option<String>>,
     gaps: Set<Gap>,
 }
 
@@ -59,7 +60,7 @@ impl Index {
         self.gaps.insert((file.into(), line.max(1), kind));
     }
 
-    fn discover(&mut self, package: &str, target: &str, facts: &Facts) {
+    fn discover(&mut self, package: &str, target: &str, facts: &Facts, manifest: &Package) {
         let mut queue = vec![(
             target.to_owned(),
             vec![target.to_owned()],
@@ -80,8 +81,23 @@ impl Index {
             for (path, &symbol) in &parsed.symbols {
                 self.symbols.insert(joined(&scope, path), symbol);
             }
-            for path in &parsed.externals {
-                self.externals.insert(joined(&scope, path));
+            for (path, dep, line, access) in &parsed.externals {
+                if manifest.external.contains(dep) && !manifest.local.contains_key(dep) {
+                    self.externals.insert(joined(&scope, path), *access);
+                } else {
+                    self.gap(&file, *line, "extern_alias");
+                }
+            }
+            for (name, line) in &parsed.exported_macros {
+                let key = vec![target.to_owned(), name.clone()];
+                if self
+                    .macros
+                    .insert(key.clone(), Some(file.clone()))
+                    .is_some()
+                {
+                    self.macros.insert(key, None);
+                    self.gap(&file, *line, "ambiguous_macro");
+                }
             }
             for &(line, kind) in &parsed.gaps {
                 self.gap(&file, line, kind)
@@ -188,7 +204,7 @@ impl Index {
                 if let Some(dest) = dest {
                     aliases.insert(key, Some(dest));
                 } else {
-                    self.externals.insert(key);
+                    self.externals.insert(key, access);
                 }
             }
         }
@@ -330,15 +346,37 @@ impl Index {
                 }
             }
             _ => {
+                // Rust 2015 use paths start at the target root. In newer
+                // editions a leading :: requests a crate from the extern prelude.
+                let classic = p.edition == "2015";
+                if classic && (r.kind == "import" || r.absolute) {
+                    current.truncate(1);
+                }
+                let relative = !r.absolute || classic;
                 let pref = joined(&current, &tail[..1]);
-                if !r.absolute && self.owners.contains_key(&pref) {
-                    if p.local.contains_key(first) || p.external.contains(first) {
+                if relative
+                    && (self.owners.contains_key(&pref)
+                        || (r.kind == "import"
+                            && tail.len() == 1
+                            && self.macros.contains_key(&pref)))
+                {
+                    if p.edition == "unknown"
+                        && (p.local.contains_key(first) || p.external.contains(first))
+                    {
                         return Err("ambiguous_root");
                     }
-                } else if !r.absolute && aliases.contains_key(&pref) {
+                } else if relative && aliases.contains_key(&pref) {
                     current = aliases[&pref].clone().ok_or("ambiguous_alias")?;
                     tail = &tail[1..];
-                    if (tail.is_empty() || self.externals.contains(&current))
+                    if tail.is_empty() && r.kind == "import" {
+                        if let Some(definition) = self.macros.get(&current) {
+                            return Ok(Some((
+                                definition.as_deref().ok_or("ambiguous_macro")?,
+                                current,
+                            )));
+                        }
+                    }
+                    if (tail.is_empty() || self.externals.contains_key(&current))
                         && !self.owners.contains_key(&current)
                     {
                         let owner = self
@@ -355,10 +393,10 @@ impl Index {
                     current = vec![root.clone()];
                     tail = &tail[1..];
                 } else if p.external.contains(first)
-                    || (!r.absolute && self.externals.contains(&pref))
+                    || (relative && self.externals.contains_key(&pref))
                 {
                     return Ok(None);
-                } else if self.symbols.contains_key(&pref) && !r.absolute {
+                } else if self.symbols.contains_key(&pref) && relative {
                     // Les types et fonctions du même module ne créent pas d'arc.
                     if r.is_glob() {
                         return Err("unsupported_glob_target");
@@ -367,7 +405,7 @@ impl Index {
                         return Err("associated_path");
                     }
                     return Ok(Some((
-                        self.owners.get(&scope).ok_or("unknown_module")?,
+                        self.owners.get(&current).ok_or("unknown_module")?,
                         pref,
                     )));
                 } else {
@@ -382,6 +420,17 @@ impl Index {
                 return Ok(Some((facade.unwrap_or(owner), current)));
             }
             current.push(s.clone());
+            if r.kind == "import" && i + 1 == tail.len() {
+                if let Some(definition) = self.macros.get(&current) {
+                    if self.symbols.contains_key(&current) || self.owners.contains_key(&current) {
+                        return Err("ambiguous_macro");
+                    }
+                    return Ok(Some((
+                        definition.as_deref().ok_or("ambiguous_macro")?,
+                        current,
+                    )));
+                }
+            }
             if self
                 .symbols
                 .get(&current)
@@ -391,7 +440,10 @@ impl Index {
             }
             if let Some(f) = self.owners.get(&current) {
                 owner = f;
-            } else if self.externals.contains(&current) {
+            } else if let Some(access) = self.externals.get(&current) {
+                if !visible(*access, &current[..current.len() - 1], &scope) {
+                    return Err("private_symbol");
+                }
                 // A re-export belongs to its local facade. An extern crate
                 // declaration only names the external dependency.
                 if self.symbols.contains_key(&current) && self.owners.get(&scope) != Some(owner) {
@@ -437,12 +489,12 @@ pub(super) fn project(
     let mut profiles = vec![];
     for (dir, p) in packages {
         for target in p.lib.iter().chain(p.bins.iter()) {
-            index.discover(dir, target, facts)
+            index.discover(dir, target, facts, p)
         }
         for &gap in &p.gaps {
             index.gap(&relative(dir, "Cargo.toml").unwrap(), 1, gap)
         }
-        profiles.push(json!({"package":p.name,"dir":dir,"lib":p.lib,"bins":p.bins,"features":p.features,
+        profiles.push(json!({"package":p.name,"edition":p.edition,"dir":dir,"lib":p.lib,"bins":p.bins,"features":p.features,
             "dev_dependencies":p.dev,"build_dependencies":p.build,"local_dependencies":p.local.keys().collect::<Vec<_>>()}));
     }
     let mut mapping = Map::new();
@@ -484,6 +536,25 @@ pub(super) fn project(
     let mut imports = 0;
     let mut unknown_imports = 0;
     let mut unresolved = vec![];
+    // Keep per-occurrence fingerprints outside the public graph. A single
+    // diagnostic line can contain several method calls or macros.
+    let mut site_keys = vec![];
+    let mut definitions = Map::new();
+    let mut macro_imports = Set::new();
+    for file in index.files.keys() {
+        if !facts[file].macro_definitions.is_empty() {
+            definitions.insert(file, &facts[file].macro_definitions);
+        }
+        for r in &facts[file].refs {
+            if let Some(id) = r
+                .alias
+                .as_ref()
+                .filter(|id| facts[file].macro_names.contains(*id))
+            {
+                macro_imports.insert((file, &r.scope, id, r.absolute, &r.path));
+            }
+        }
+    }
     // Imports first, then paths. Bindings live in a concrete crate and module.
     for imports_pass in [true, false] {
         for (file, (package, base)) in &index.files {
@@ -498,7 +569,14 @@ pub(super) fn project(
                     imports += 1
                 }
                 let result = if facts[file].enum_globs.contains(&i) {
-                    Ok(Some((file.as_str(), base.clone())))
+                    if matches!(p.edition.as_str(), "2015" | "unknown")
+                        && r.path.len() == 2
+                        && (base.len() > 1 || !r.scope.is_empty())
+                    {
+                        Err("unproven_glob")
+                    } else {
+                        Ok(Some((file.as_str(), base.clone())))
+                    }
                 } else if r.is_glob() {
                     glob_errors
                         .remove(&(file.clone(), i))
@@ -571,6 +649,7 @@ pub(super) fn project(
                             unknown_imports += 1
                         }
                         unresolved.push(json!({"file":file,"line":r.line,"kind":r.kind,"reason":why,"path":r.path.join("::")}));
+                        site_keys.push(r.site.as_slice());
                     }
                 }
             }
@@ -628,7 +707,7 @@ pub(super) fn project(
         limits.insert(*why);
         if !matches!(
             *why,
-            "method_dispatch" | "opaque_macro" | "block_import" | "nested_cfg"
+            "method_dispatch" | "opaque_macro" | "data_include" | "block_import" | "nested_cfg"
         ) {
             import_limits.insert(*why);
             api_scope = false;
@@ -637,6 +716,13 @@ pub(super) fn project(
             import_limits.insert(*why);
         }
         unresolved.push(json!({"file":file,"line":line,"reason":why}));
+        site_keys.push(
+            facts
+                .get(file)
+                .and_then(|f| f.sites.get(&(*line, *why)))
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
     }
     let excluded: Vec<_> = facts.keys().filter(|s| !mapping.contains_key(*s)).collect();
     let test_files: Vec<_> = excluded
@@ -663,6 +749,7 @@ pub(super) fn project(
             "fileModules":mapping,"modules":modules,"edges":arcs,"unresolved":unknown
         },
         "files":files,"public_api":signatures,"relocation":relocation,
+        "uncertainty":{"keys":site_keys,"macro_definitions":definitions,"macro_imports":macro_imports,"contexts":index.files},
         "coverage":{"profile":"syn-rust-local-default-v1","complete":complete,
             "syntax_complete":syntax_complete,"semantic_complete":false,
             "imports_complete":syntax_complete && import_limits.is_empty() && unknown_imports==0,

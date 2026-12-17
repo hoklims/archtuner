@@ -88,7 +88,11 @@ Use `archtuner scan . --portable` for a mixed repository with a root Cargo manif
 
 In JSON, `cycles.evidence.base` and `cycles.evidence.head` contain one closed path per cyclic group with the file and outgoing line from that revision. This covers pre-existing and resolved groups as well as additions. `cycles.witnesses` focuses on newly observed edges in the proposed revision.
 
-## Check a refactoring forecast against a copy (0.6)
+## Rust imports in 0.7
+
+Capture reads each package’s edition, including workspace inheritance. Rust 2015 bare imports start at the target root. In newer editions a child module can shadow an external dependency, while `::` selects the external crate. Capture tracks declared `extern crate` aliases and maps explicitly imported `#[macro_export]` macros to their defining file within the target. Calls remain opaque. A direct, unshadowed unit variant in a match arm can establish use of a local enum glob in the same block.
+
+## Check a refactoring forecast against a copy (0.7)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 
@@ -107,7 +111,16 @@ The command reports the original, predicted and observed graphs in `delta/reconc
 - Select a one-based `--option N` or the first operation’s `--action ID`. A projected but rejected extraction is inspectable by ID. With neither selector, the chosen intervention is used. If keeping wins, specify a selector.
 - The default compares just the first step. Pass `--full-plan` to apply the entire ordered sequence to the model. The candidate itself is only read.
 - A fresh report is bound to the engine build, source inventory and recorded decision. This detects accidental mixing of files. It does not authenticate the author. A saved 0.5 report requires `--legacy-v05` and matching original sources. Legacy reports cannot produce a conclusive match.
-- `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. `status` is `mismatch` for topology differences or edits outside the declared scope, `indeterminate` for matching graphs with incomplete evidence, or `match` otherwise. By default a produced report exits 0. With `--fail-on-mismatch`, only `match` exits 0. Invalid inputs fail before a report is issued.
+- Regenerate 0.6 forecasts with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
+
+| Status | Meaning | Exit with `--fail-on-mismatch` |
+|---|---|---:|
+| `match` | Topology and scope agree with complete capture. | 0 |
+| `observed_match` | Topology and scope agree. The same syntactic uncertainties remain with identical multiplicity. | 1 |
+| `indeterminate` | Topology agrees but uncertainty changed or a blocker remains, such as an unknown import or code inclusion. | 1 |
+| `mismatch` | Topology differs or edits exceed the declared scope. This takes precedence. | 1 |
+
+`coverage_evidence` counts stable, added and removed comparable occurrences, lists blockers and shows up to 30 changes. Identification uses the file, module, syntactic context and tokens, allowing line shifts. Method dispatch, some qualified paths and unexpanded macros remain uncertain. Item macro invocations additionally require an unchanged file. This comparison cannot determine runtime types or macro expansions.
 
 This static check does not run the project, prove behavioral equivalence, compare edge weights or grant a lease. Existing verification still enforces the full set of checks. Its stored receipt includes `proof.graph_delta` for the first step.
 

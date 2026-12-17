@@ -73,6 +73,188 @@ fn compare(root: &Path, flags: &[&str], code: i32) -> J {
 }
 
 #[test]
+fn classic_imports_can_match_but_changed_macro_definitions_block_success() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for (side, first) in [("base", "use a::A;"), ("copy", "")] {
+        sample(
+            &r.join(side),
+            &format!("{first} use b::B; macro_rules! m {{ () => {{ 1 }} }}"),
+        );
+        fs::write(
+            r.join(side).join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+    }
+    let raw = arch_capture::capture(&r.join("base")).unwrap();
+    let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+    arch_engine::save(&r.join("decision.json"), &report).unwrap();
+    assert_eq!(compare(r, &["--fail-on-mismatch"], 0)["status"], "match");
+    fs::write(
+        r.join("copy/src/error.rs"),
+        "use b::B; macro_rules! m { () => { 2 } }",
+    )
+    .unwrap();
+    let v = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(
+        v["coverage_evidence"]["blockers"],
+        json!(["macro_definitions_changed"])
+    );
+}
+
+#[test]
+fn changing_the_macro_import_is_visible_even_with_identical_calls() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    sample(
+        &r.join("base"),
+        "use crate::a::A; use crate::b::B; use std::println as p; fn f(){p!(\"ok\");}",
+    );
+    let raw = arch_capture::capture(&r.join("base")).unwrap();
+    let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+    arch_engine::save(&r.join("decision.json"), &report).unwrap();
+    sample(
+        &r.join("copy"),
+        "use crate::b::B; use std::eprintln as p; fn f(){p!(\"ok\");}",
+    );
+    let v = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(
+        v["coverage_evidence"]["blockers"],
+        json!(["macro_imports_changed"])
+    );
+}
+
+#[test]
+fn stable_rust_sites_are_informative_but_never_pass_the_strict_gate() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    let code = "fn read(x:&str){ x.len(); x.len(); trace!(x); Other::run(); }";
+    sample(
+        &r.join("base"),
+        &format!("use crate::a::A;\nuse crate::b::B;\n{code}"),
+    );
+    let raw = arch_capture::capture(&r.join("base")).unwrap();
+    let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+    arch_engine::save(&r.join("decision.json"), &report).unwrap();
+    sample(&r.join("copy"), &format!("use crate::b::B;\n{code}"));
+    let v = compare(r, &["--fail-on-mismatch", "--out", "summary"], 1);
+    assert_eq!(v["status"], "observed_match");
+    assert_eq!(v["coverage_evidence"]["stable"], 4);
+    assert_eq!(v["coverage_evidence"]["blockers"], json!([]));
+    assert!(
+        fs::read_to_string(r.join("summary/reconciliation.md"))
+            .unwrap()
+            .contains("observed_match")
+    );
+    for replacement in [
+        code.replacen("x.len();", "", 1),
+        code.replacen("x.len()", "x.is_empty()", 1),
+        code.replace("trace!(x)", "trace!(y)"),
+        code.replace("Other::run", "Other::stop"),
+        code.replace("fn read", "fn copied"),
+    ] {
+        sample(&r.join("copy"), &format!("use crate::b::B;\n{replacement}"));
+        let diff = compare(r, &["--fail-on-mismatch"], 1);
+        assert_eq!(diff["status"], "indeterminate");
+        assert!(diff["coverage_evidence"]["removed"].as_u64().unwrap() > 0);
+    }
+    sample(
+        &r.join("copy"),
+        &format!("use crate::b::B;\n{code}\nfn extra(y:&str) {{ y.len(); }}"),
+    );
+    let diff = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(diff["status"], "indeterminate");
+    assert_eq!(diff["coverage_evidence"]["added"], 1);
+    assert_eq!(diff["coverage_evidence"]["examples"][0]["line"], 3);
+    assert_eq!(
+        diff["coverage_evidence"]["examples"][0]["file"],
+        "src/error.rs"
+    );
+}
+
+#[test]
+fn fixed_opaque_inputs_and_unknown_imports_are_not_stable_evidence() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for gap in [
+        "use crate::missing::T;",
+        "fn f(){ include!(\"generated.rs\"); }",
+        "fn f(){ dbg!(include!(\"generated.rs\")); }",
+        "use std::include as inc; fn f(){ inc!(\"generated.rs\"); }",
+        "const D:&str = include_str!(\"note.txt\");",
+        "#[cfg(unix)] mod native;",
+        "register!(A);",
+    ] {
+        sample(
+            &r.join("base"),
+            &format!("use crate::a::A;\nuse crate::b::B;\n{gap}"),
+        );
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        sample(&r.join("copy"), &format!("use crate::b::B;\n{gap}"));
+        let v = compare(r, &["--fail-on-mismatch"], 1);
+        assert_eq!(v["status"], "indeterminate", "{gap}");
+        assert!(
+            !v["coverage_evidence"]["blockers"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn unchanged_opaque_items_are_confined_to_unchanged_files() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    sample(&r.join("copy"), "use crate::b::B;");
+    for side in ["base", "copy"] {
+        fs::write(r.join(side).join("src/c.rs"), "register!(C);").unwrap();
+    }
+    let raw = arch_capture::capture(&r.join("base")).unwrap();
+    let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+    arch_engine::save(&r.join("decision.json"), &report).unwrap();
+    let v = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(v["status"], "observed_match");
+    assert_eq!(v["observed"]["imports_complete"], false);
+    let mut candidate = arch_capture::capture(&r.join("copy")).unwrap();
+    let (actions, _) =
+        arch_engine::forecast::selection(&report, &raw, Some(1), None, false).unwrap();
+    for (field, value) in [("profile", json!("portable")), ("packages", json!([]))] {
+        let mut modified = candidate.clone();
+        modified["coverage"][field] = value;
+        let v = arch_engine::forecast::reconcile(
+            &raw,
+            &modified,
+            &actions[..1],
+            false,
+            false,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(v["status"], "indeterminate");
+    }
+    for (field, value) in [("truncated", json!(true)), ("items", json!([]))] {
+        candidate["graph"]["unresolved"][field] = value;
+        let v = arch_engine::forecast::reconcile(
+            &raw,
+            &candidate,
+            &actions[..1],
+            false,
+            false,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(v["status"], "indeterminate");
+        candidate = arch_capture::capture(&r.join("copy")).unwrap();
+    }
+}
+
+#[test]
 fn reconciliation_distinguishes_first_step_from_full_plan() {
     let (d, _, _, _) = fixture();
     let r = d.path();

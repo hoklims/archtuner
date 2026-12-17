@@ -14,6 +14,7 @@ fn list(v: &J) -> &[J] {
 fn summary(v: &J) -> String {
     let verdict = match text(&v["status"]) {
         "match" => "Prévision conforme au graphe observé",
+        "observed_match" => "Graphe concordant, incertitudes stables",
         "mismatch" => "Écarts constatés",
         _ => "Graphe concordant, couverture insuffisante",
     };
@@ -48,6 +49,35 @@ fn summary(v: &J) -> String {
             v["base"][k], v["expected"][k], v["observed"][k]
         )
         .unwrap();
+    }
+    let evidence = &v["coverage_evidence"];
+    if v["status"] == "observed_match" {
+        s.push_str("\n`observed_match` · Les mêmes incertitudes subsistent. Le contrôle strict reste bloquant.\n");
+    }
+    if !list(&v["limitations"]).is_empty() {
+        writeln!(
+            s,
+            "\nSites d’incertitude comparables · {} stables, {} ajoutés, {} retirés.",
+            evidence["stable"], evidence["added"], evidence["removed"]
+        )
+        .unwrap();
+        for b in list(&evidence["blockers"]) {
+            writeln!(s, "\n- Limite bloquante · {}", code(text(b))).unwrap();
+        }
+        for item in list(&evidence["examples"]).iter().take(10) {
+            writeln!(
+                s,
+                "- {} · {} · {}",
+                if item["change"] == "added" {
+                    "Ajout"
+                } else {
+                    "Retrait"
+                },
+                code(&format!("{}:{}", text(&item["file"]), item["line"])),
+                code(text(&item["reason"]))
+            )
+            .unwrap();
+        }
     }
     for (k, name) in [
         ("unexpected_edges", "Liens imprévus"),
