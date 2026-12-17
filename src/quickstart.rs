@@ -1,5 +1,5 @@
 //! First run and project-local defaults. Never invoke a compiler or write into the source tree on scan.
-use super::{Args, output, print};
+use crate::cli::{Args, output, print};
 use arch_engine::{
     J, R,
     evaluate::EvaluationContext,
@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     env, fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const DEFAULTS: [(&str, &str); 3] = [
@@ -26,23 +26,6 @@ const DEFAULTS: [(&str, &str); 3] = [
         "{\n  \"discover\": true,\n  \"discovery_cost_min\": 120\n}\n",
     ),
 ];
-
-pub fn state_dir(root: &Path) -> PathBuf {
-    let dir = ["LOCALAPPDATA", "XDG_STATE_HOME"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .map(PathBuf::from)
-        .find(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/state"))
-        })
-        .unwrap_or_else(|| root.parent().unwrap_or(root).join(".archtuner-state"));
-    dir.join("archtuner")
-        .join(hash("root", &root.to_string_lossy()))
-}
 
 fn plain(path: &Path, dir: bool) -> R<bool> {
     let meta = match fs::symlink_metadata(path) {
@@ -247,6 +230,23 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
             "Advisory · {} unresolved imports · imports complete: {} · observed graph only",
             report["unresolved_imports"], report["imports_complete"]
         );
+        if let Some(limits) = report["import_coverage"]["limitations"].as_array() {
+            let c = &report["import_coverage"];
+            println!(
+                "Imports · {} local · {} external · {} total",
+                c["local"], c["external"], c["total"]
+            );
+            if !limits.is_empty() {
+                println!(
+                    "Import coverage limited by {}",
+                    limits
+                        .iter()
+                        .filter_map(J::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
         for issue in report["import_issues"].as_array().into_iter().flatten() {
             println!(
                 "  {}:{}   {}",
@@ -357,6 +357,11 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
         "unresolved_imports":coverage["unresolved_imports"],"imports_complete":g.complete,"import_issues":issues,
         "max_drift_bp":max*100,"advisory":true,"strict":strict,"check_passed":false,
         "check_status":"indeterminate","cycle_witness":null,"score":null});
+    if coverage["import_limitations"].is_array() {
+        summary["import_coverage"] = json!({"total":coverage["imports"], "local":coverage["confirmed_imports"],
+            "external":coverage["external_imports"], "unresolved":coverage["unresolved_imports"],
+            "limitations":coverage["import_limitations"]});
+    }
     // Transitive impact traverses the reverse graph once for every node.
     if g.nodes.len().saturating_mul(g.nodes.len() + g.edges.len()) > 30_000_000 {
         summary["reason"] = json!("graph too large for full scoring");

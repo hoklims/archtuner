@@ -347,6 +347,97 @@ fn glob_local_enum_is_not_an_external_import() {
 }
 
 #[test]
+fn local_enum_globs_need_a_variant_in_the_import_scope() {
+    for body in [
+        "fn f() -> Side { use Side::*; if true { Left } else { Right } }",
+        "fn f(s:Side) { use self::Side::*; match s { Pair(_) => (), _ => () } }",
+        "use self::Side::*; fn f(s:Side) { if let Named { x } = s {} }",
+    ] {
+        let r = Repo::new(&format!(
+            "enum Side {{ Left, Right, Pair(u8), Named {{ x:u8 }} }} {body}"
+        ));
+        let v = r.read();
+        assert_eq!(v["coverage"]["confirmed_imports"], 1, "{body}");
+        assert_eq!(v["coverage"]["external_imports"], 0);
+        assert_eq!(v["coverage"]["imports_complete"], true);
+        assert!(v["graph"]["edges"].as_array().unwrap().is_empty());
+    }
+    let r = Repo::new(
+        "enum Side { Left, Right } struct S; impl S {
+        fn a() -> Side { use Side::*; Left }
+        fn b() -> Side { use Side::*; Right }
+    }",
+    );
+    assert_eq!(r.read()["coverage"]["confirmed_imports"], 2);
+}
+
+#[test]
+fn ambiguous_shadowed_and_inactive_variants_remain_unknown() {
+    for body in [
+        "fn f(){ use Side::*; } fn g() { Left; }",
+        "fn f(){ {use Side::*;} Left; }",
+        "fn f(Left:u8){ use Side::*; Left; }",
+        "fn f<Side>(){ use Side::*; Left; }",
+        "fn f(){ use Side::*; let Left = 1; Left; }",
+        "fn f(){ use Side::*; #[cfg(feature=\"off\")] Left; }",
+        "fn f(){ use Side::*; #[cfg_attr(all(), cfg(any()))] Left; }",
+        "fn f(){ use Side::*; Hidden; }",
+        "fn f(){ use Side::*; use Other::*; Left; }",
+        "const Left:u8 = 0; fn f(){ use Side::*; Left; }",
+        "fn f(){ use Side::*; Side::Left; }",
+    ] {
+        let r = Repo::new(&format!(
+            "enum Side {{ Left, #[cfg(feature=\"off\")] Hidden }} enum Other {{ Left }} {body}"
+        ));
+        let v = r.read();
+        assert_eq!(v["coverage"]["imports_complete"], false, "{body}");
+        assert_eq!(v["coverage"]["confirmed_imports"], 0, "{body}");
+    }
+}
+
+#[test]
+fn external_aliases_preserve_the_local_facade() {
+    let r = Repo::new("mod io; use crate::io::Write;");
+    r.put(
+        "src/io.rs",
+        "use std::io as imp; pub use self::imp::{Write, Read};",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["external_imports"], 3);
+    assert_eq!(v["coverage"]["confirmed_imports"], 1);
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(edge(&v, "lib", "io")["weight"], 1);
+    r.put("src/io.rs", "struct Imp; pub use self::Imp::Write;");
+    let bad = r.read();
+    assert_eq!(bad["coverage"]["external_imports"], 0);
+    assert_eq!(bad["coverage"]["unresolved_imports"], 2);
+    let r = Repo::new("mod facade; use crate::facade::io as disk; use disk::Write;");
+    r.put("src/facade.rs", "pub use std::io;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(edge(&v, "lib", "facade")["kinds"]["import"], 2);
+}
+
+#[test]
+fn extern_crate_is_not_a_local_facade() {
+    let r = Repo::new("extern crate alloc; mod a;");
+    r.put("src/a.rs", "use crate::alloc::alloc::{alloc, Layout};");
+    let v = r.read();
+    assert_eq!(v["coverage"]["external_imports"], 2);
+    assert!(v["graph"]["edges"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn named_symbol_reexport_follows_the_original_owner() {
+    let r = Repo::new("mod a; pub use a::Item; pub use Item as Alias;");
+    r.put("src/a.rs", "pub struct Item;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["coverage"]["confirmed_imports"], 2);
+    assert_eq!(edge(&v, "lib", "a")["kinds"]["import"], 2);
+}
+
+#[test]
 fn glob_via_a_module_alias_keeps_the_facade_as_owner() {
     let r = Repo::new("pub mod origin; mod facade; mod a;");
     r.put("src/origin.rs", "pub fn f(){}");

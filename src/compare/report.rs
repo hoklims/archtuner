@@ -1,28 +1,7 @@
 use arch_engine::J;
 use std::fmt::Write as _;
 
-// Paths and rule names can come from an untrusted pull request. Never accept
-// raw Markdown, mentions, control sequences or HTML from repository content.
-fn code(value: &str) -> String {
-    let mut escaped = String::new();
-    for c in value.chars() {
-        if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
-            escaped.extend(c.escape_unicode());
-        } else {
-            escaped.push(c)
-        }
-    }
-    format!(
-        "<code>{}</code>",
-        escaped
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('@', "&#64;")
-            .replace('|', "&#124;")
-            .replace('`', "&#96;")
-    )
-}
+use crate::markdown::code;
 fn string(j: &J) -> &str {
     j.as_str().unwrap_or("?")
 }

@@ -88,6 +88,22 @@ Use `archtuner scan . --portable` for a mixed repository with a root Cargo manif
 
 In JSON, `cycles.evidence.base` and `cycles.evidence.head` contain one closed path per cyclic group with the file and outgoing line from that revision. This covers pre-existing and resolved groups as well as additions. `cycles.witnesses` focuses on newly observed edges in the proposed revision.
 
+## Compare recommendations (0.5)
+
+```sh
+archtuner optimize --root . --state ../archtuner-state --max-nodes 500 --out ../options
+archtuner simulate --graph docs/self/before.json --out ../discovery
+archtuner simulate --graph docs/self/before.json --catalog examples/self-catalog.json --out ../scenario
+```
+
+Read `recommendations.md` alongside `decision.json`. The French summary shows up to three distinct interventions plus keeping the current structure. The selected non-empty plan comes first, followed by distinct trade-offs and eligible single steps. Exploratory options can have negative value. The new `split_module` hypothesis redirects imports from multiple reciprocal consumers to a shared Rust module. Check that the consumers actually use a common responsibility. No source file is written by discovery.
+
+The `recommendations` object is also returned by `optimize`, `watch` and stored plan explanations. Each option records its actions, source evidence, blockers, full plan and first step. Only `search.decision` governs the existing service workflow. Alternatives have no claimable plan ID. `NODE_LIMIT` reports a partial search. The 512-action discovery cap preserves the existing families first. If `omitted_extractions` is positive, optimality refers only to the retained domain and the engine withholds automatic execution.
+
+On the historical graph with the supplied catalog, the model estimates 126.5 net minutes for the plan and 81.5 for the first step alone. Only the full plan clears the 120-minute threshold. Adding seven minutes of migration in every scenario would change that. `migration_max_min` and `risk_min` are minutes. `net_milli_min` is rounded down in thousandths of a minute, or null when an alternative exceeds the safe JSON integer range. The numerator and denominator strings preserve the exact gain in minutes. The threshold uses the exact value and requires positive gain. `extra_cost_to_miss_min` is zero for an option already below that criterion. Actual time saved requires separate measurement.
+
+Rust scans also recognize local enum wildcards backed by active, unshadowed variant uses, external aliases and named re-exports. `import_coverage` separates local, external and unresolved imports. Check `limitations` even if all listed imports resolve. Build scripts and block-local bindings can still prevent a strict pass.
+
 ## Tune the policy
 
 The `settings` object in scan/check JSON and service snapshots records the origin and content fingerprint of the policy, forecast and catalog. Stateful commands keep host-controlled settings. Check `ignored_project_files` for local files that did not take effect. On an `observe` decision, `snapshot.observation` explains the opening threshold, current streak, required count and cooldown. Repeating the same source does not increment the streak.

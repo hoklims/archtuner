@@ -1,7 +1,7 @@
-use super::{Map, Pair, Scan, Set};
+use super::input::{Pair, Scan};
 use arch_engine::{J, R};
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 
 type Edge = (String, String);
 type Group = Vec<String>;

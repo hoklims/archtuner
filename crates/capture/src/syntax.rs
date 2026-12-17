@@ -36,6 +36,7 @@ pub enum Usage {
     Value,
     Type,
     Prefix,
+    Variant,
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +54,7 @@ impl Kind {
             Usage::Value => matches!(self, Self::Value | Self::Constructor),
             Usage::Type => matches!(self, Self::Type | Self::Constructor),
             Usage::Prefix => matches!(self, Self::Module | Self::Type | Self::Constructor),
+            Usage::Variant => false,
         }
     }
 }
@@ -69,6 +71,7 @@ pub struct Parsed {
     pub refs: Vec<Reference>,
     pub symbols: Map<Parts, Symbol>,
     pub uses: Map<Parts, Set<Usage>>,
+    pub enum_globs: Set<usize>,
     pub externals: Set<Parts>,
     pub api: Set<String>,
     pub gaps: Vec<(Line, &'static str)>,
@@ -173,9 +176,71 @@ struct Collector<'a> {
     used: Set<(String, Usage)>,
     bound: Set<String>,
     block_glob: bool,
+    variants: Map<Parts, Set<String>>,
+    block_uses: Map<usize, Set<String>>,
+    block_candidates: Vec<(usize, usize)>,
 }
 
 impl Collector<'_> {
+    // Rust permits `use Enum::*` inside a block. Only confirm a local enum
+    // when an active, unshadowed variant is used in that very scope.
+    fn finish_globs(&mut self) {
+        let mut explicit = Set::new();
+        let mut globs = Map::<&Parts, usize>::new();
+        for r in &self.facts.refs {
+            if let Some(alias) = &r.alias {
+                let mut key = r.scope.clone();
+                key.push(alias.clone());
+                explicit.insert(key);
+            } else if r.is_glob() && !r.in_block {
+                *globs.entry(&r.scope).or_default() += 1;
+            }
+        }
+        for (i, r) in self
+            .facts
+            .refs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.is_glob())
+        {
+            let path = match &r.path[..] {
+                [id, _] => Some(id),
+                [root, id, _] if root == "self" => Some(id),
+                _ => None,
+            };
+            let available =
+                |p: &Parts| !explicit.contains(p) && !self.facts.symbols.contains_key(p);
+            let proven = !r.absolute
+                && r.access == Access::Private
+                && globs.get(&r.scope).copied().unwrap_or_default() == usize::from(!r.in_block)
+                && path.is_some_and(|id| {
+                    let mut key = r.scope.clone();
+                    key.push(id.clone());
+                    !explicit.contains(&key)
+                        && self.variants.get(&key).is_some_and(|variants| {
+                            variants.iter().any(|name| {
+                                let mut local = r.scope.clone();
+                                local.push(name.clone());
+                                available(&local)
+                                    && if r.in_block {
+                                        self.block_uses.get(&i).is_some_and(|s| s.contains(name))
+                                    } else {
+                                        self.facts
+                                            .uses
+                                            .get(&local)
+                                            .is_some_and(|s| s.contains(&Usage::Variant))
+                                    }
+                            })
+                        })
+                });
+            if proven {
+                self.facts.enum_globs.insert(i);
+            } else if r.in_block {
+                self.facts.gaps.push((r.line, "block_import"));
+            }
+        }
+    }
+
     fn skip(&mut self, attrs: &[Attribute], item: &impl ToTokens, span: proc_macro2::Span) -> bool {
         for attr in attrs {
             let p = attr.path();
@@ -309,12 +374,13 @@ impl Collector<'_> {
         } else {
             if let Some(local) = alias {
                 self.bound.insert(local);
+                self.facts
+                    .gaps
+                    .push((t.span().start().line, "block_import"));
             } else {
-                self.block_glob = true;
+                self.block_candidates
+                    .push((self.facts.refs.len(), self.block));
             }
-            self.facts
-                .gaps
-                .push((t.span().start().line, "block_import"));
             None
         };
         self.facts.refs.push(Reference {
@@ -388,6 +454,26 @@ impl<'s> Visit<'s> for Collector<'_> {
             Item::Enum(v) => {
                 let mut decl = v.clone();
                 decl.attrs.clear();
+                if self.block == 0 {
+                    let mut key = self.scope.clone();
+                    key.push(name(&v.ident));
+                    let active = v
+                        .variants
+                        .iter()
+                        .filter(|variant| {
+                            variant.attrs.iter().all(|a| {
+                                !a.path().is_ident("cfg_attr")
+                                    && (!a.path().is_ident("cfg")
+                                        || a.parse_args::<Meta>()
+                                            .ok()
+                                            .and_then(|m| enabled(&m, self.features))
+                                            == Some(true))
+                            })
+                        })
+                        .map(|variant| name(&variant.ident))
+                        .collect();
+                    self.variants.insert(key, active);
+                }
                 self.def(&v.ident, &v.vis, "enum", decl)
             }
             Item::Union(v) => self.def(&v.ident, &v.vis, "union", v),
@@ -453,12 +539,16 @@ impl<'s> Visit<'s> for Collector<'_> {
         // l'élément entier, sans contaminer les fonctions voisines.
         if self.block == 0 {
             for (ident, usage) in std::mem::take(&mut self.used) {
-                if !self.block_glob && !self.bound.contains(&ident) {
+                if !self.block_glob
+                    && self.block_candidates.is_empty()
+                    && !self.bound.contains(&ident)
+                {
                     self.record(ident, usage);
                 }
             }
             self.bound.clear();
             self.block_glob = false;
+            self.block_candidates.clear();
         }
     }
 
@@ -475,11 +565,48 @@ impl<'s> Visit<'s> for Collector<'_> {
         visit::visit_const_param(self, p);
     }
     fn visit_block(&mut self, v: &'s syn::Block) {
+        let outer = std::mem::take(&mut self.used);
+        let start = self.block_candidates.len();
         self.block += 1;
         visit::visit_block(self, v);
         self.block -= 1;
+        if !self.block_glob {
+            let candidates = &self.block_candidates[start..];
+            if let [(i, depth)] = candidates {
+                let r = &self.facts.refs[*i];
+                // Include descendants but never another method or an enclosing block.
+                if *depth == self.block + 1 && !r.path.iter().any(|p| self.bound.contains(p)) {
+                    self.block_uses.entry(*i).or_insert_with(|| {
+                        self.used
+                            .iter()
+                            .filter_map(|(id, usage)| {
+                                (*usage == Usage::Variant && !self.bound.contains(id))
+                                    .then_some(id.clone())
+                            })
+                            .collect()
+                    });
+                }
+            } else if candidates.iter().any(|(_, depth)| *depth == self.block + 1) {
+                for (i, _) in candidates {
+                    self.block_uses.remove(i);
+                }
+            }
+        }
+        self.used.extend(outer);
     }
     fn visit_attribute(&mut self, a: &'s Attribute) {
+        if a.path().is_ident("cfg_attr") {
+            let nested = a.parse_args_with(
+                syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+            );
+            if !nested.is_ok_and(|args| {
+                args.iter()
+                    .skip(1)
+                    .all(|m| !m.path().is_ident("cfg") && !m.path().is_ident("cfg_attr"))
+            }) {
+                self.block_glob = true;
+            }
+        }
         // Les déclarations sont filtrées dans skip. Une configuration plus
         // fine inconnue (expression, champ, méthode) limite la couverture.
         if a.path().is_ident("cfg") {
@@ -510,14 +637,28 @@ impl<'s> Visit<'s> for Collector<'_> {
     fn visit_expr_path(&mut self, v: &'s syn::ExprPath) {
         if v.qself.is_none() {
             self.bare(&v.path, Usage::Value);
+            self.bare(&v.path, Usage::Variant);
         }
         visit::visit_expr_path(self, v);
     }
     fn visit_expr_struct(&mut self, v: &'s syn::ExprStruct) {
         if v.qself.is_none() {
             self.bare(&v.path, Usage::Type);
+            self.bare(&v.path, Usage::Variant);
         }
         visit::visit_expr_struct(self, v);
+    }
+    fn visit_pat_struct(&mut self, v: &'s syn::PatStruct) {
+        if v.qself.is_none() {
+            self.bare(&v.path, Usage::Variant);
+        }
+        visit::visit_pat_struct(self, v);
+    }
+    fn visit_pat_tuple_struct(&mut self, v: &'s syn::PatTupleStruct) {
+        if v.qself.is_none() {
+            self.bare(&v.path, Usage::Variant);
+        }
+        visit::visit_pat_tuple_struct(self, v);
     }
     fn visit_type_path(&mut self, v: &'s syn::TypePath) {
         if v.qself.is_none() {
@@ -562,6 +703,9 @@ pub fn parse(source: &str, features: &Set<String>) -> Parsed {
         used: Set::new(),
         bound: Set::new(),
         block_glob: false,
+        variants: Map::new(),
+        block_uses: Map::new(),
+        block_candidates: Vec::new(),
     };
     match syn::parse_file(source) {
         Ok(f) => {
@@ -574,5 +718,6 @@ pub fn parse(source: &str, features: &Set<String>) -> Parsed {
             .gaps
             .push((e.span().start().line.max(1), "parse_error")),
     }
+    c.finish_globs();
     c.facts
 }

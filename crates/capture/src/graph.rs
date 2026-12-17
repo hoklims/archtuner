@@ -36,7 +36,8 @@ fn joined(path: &Parts, tail: &[String]) -> Parts {
     path.iter().chain(tail).cloned().collect()
 }
 
-fn id(file: &str) -> String {
+/// First-choice identifier for a repository-relative Rust source file.
+pub fn rust_module_id(file: &str) -> String {
     let raw = file.strip_suffix(".rs").unwrap_or(file);
     let mut parts: Vec<_> = raw.split('/').collect();
     if let Some(i) = parts.iter().position(|&s| s == "src") {
@@ -186,6 +187,8 @@ impl Index {
                 self.symbols.insert(key.clone(), Symbol { access, kind });
                 if let Some(dest) = dest {
                     aliases.insert(key, Some(dest));
+                } else {
+                    self.externals.insert(key);
                 }
             }
         }
@@ -215,7 +218,10 @@ impl Index {
             let mut candidates = Map::<Parts, Vec<_>>::new();
             let mut opaque = Set::new();
             for (i, r) in parsed.refs.iter().enumerate() {
-                if !r.is_glob() || facades.contains(&r.scope) != reexports {
+                if !r.is_glob()
+                    || parsed.enum_globs.contains(&i)
+                    || facades.contains(&r.scope) != reexports
+                {
                     continue;
                 }
                 let id = (file.clone(), i);
@@ -332,6 +338,15 @@ impl Index {
                 } else if !r.absolute && aliases.contains_key(&pref) {
                     current = aliases[&pref].clone().ok_or("ambiguous_alias")?;
                     tail = &tail[1..];
+                    if (tail.is_empty() || self.externals.contains(&current))
+                        && !self.owners.contains_key(&current)
+                    {
+                        let owner = self
+                            .owners
+                            .get(&current[..current.len() - 1])
+                            .ok_or("unknown_module")?;
+                        return Ok(Some((owner, current)));
+                    }
                 } else if let Some(package) = p.local.get(first) {
                     let root = packages
                         .get(package)
@@ -339,14 +354,22 @@ impl Index {
                         .ok_or("unknown_dependency")?;
                     current = vec![root.clone()];
                     tail = &tail[1..];
-                } else if p.external.contains(first) {
+                } else if p.external.contains(first)
+                    || (!r.absolute && self.externals.contains(&pref))
+                {
                     return Ok(None);
                 } else if self.symbols.contains_key(&pref) && !r.absolute {
                     // Les types et fonctions du même module ne créent pas d'arc.
                     if r.is_glob() {
                         return Err("unsupported_glob_target");
                     }
-                    return Ok(None);
+                    if r.kind == "import" && tail.len() > 1 {
+                        return Err("associated_path");
+                    }
+                    return Ok(Some((
+                        self.owners.get(&scope).ok_or("unknown_module")?,
+                        pref,
+                    )));
                 } else {
                     return Err("unbound_path");
                 }
@@ -369,6 +392,11 @@ impl Index {
             if let Some(f) = self.owners.get(&current) {
                 owner = f;
             } else if self.externals.contains(&current) {
+                // A re-export belongs to its local facade. An extern crate
+                // declaration only names the external dependency.
+                if self.symbols.contains_key(&current) && self.owners.get(&scope) != Some(owner) {
+                    return Ok(Some((facade.unwrap_or(owner), current)));
+                }
                 return Ok(None);
             } else if self.symbols.contains_key(&current) {
                 if i + 1 < tail.len() {
@@ -424,7 +452,7 @@ pub(super) fn project(
     let mut syntax_ok = true;
     let mut inactive = 0;
     for file in index.files.keys() {
-        let mut key = id(file);
+        let mut key = rust_module_id(file);
         if !taken.insert(key.clone()) {
             key = format!("rs_{}", digest(file));
             if !taken.insert(key.clone()) {
@@ -462,7 +490,9 @@ pub(super) fn project(
                 if imports_pass {
                     imports += 1
                 }
-                let result = if r.is_glob() {
+                let result = if facts[file].enum_globs.contains(&i) {
+                    Ok(Some((file.as_str(), base.clone())))
+                } else if r.is_glob() {
                     glob_errors
                         .remove(&(file.clone(), i))
                         .map_or_else(|| index.resolve(base, r, p, packages, &aliases), Err)
@@ -523,7 +553,7 @@ pub(super) fn project(
         .filter(|e| e["kinds"]["import"].is_number())
         .count();
     let mut limits = Set::new();
-    let mut imports_scope = true;
+    let mut import_limits = Set::new();
     let mut api_scope = true;
     for (file, line, why) in &index.gaps {
         limits.insert(*why);
@@ -531,11 +561,11 @@ pub(super) fn project(
             *why,
             "method_dispatch" | "opaque_macro" | "block_import" | "nested_cfg"
         ) {
-            imports_scope = false;
+            import_limits.insert(*why);
             api_scope = false;
         }
         if *why == "block_import" {
-            imports_scope = false
+            import_limits.insert(*why);
         }
         unresolved.push(json!({"file":file,"line":line,"reason":why}));
     }
@@ -566,7 +596,8 @@ pub(super) fn project(
         "files":files,"public_api":signatures,
         "coverage":{"profile":"syn-rust-local-default-v1","complete":complete,
             "syntax_complete":syntax_complete,"semantic_complete":false,
-            "imports_complete":syntax_complete && imports_scope && unknown_imports==0,
+            "imports_complete":syntax_complete && import_limits.is_empty() && unknown_imports==0,
+            "import_limitations":import_limits,
             "public_api_complete":syntax_complete && api_scope,
             "confirmed_imports":resolved,"confirmed_import_edges":import_edges,
             "unresolved_imports":unknown_imports,"external_imports":external,

@@ -1,12 +1,21 @@
 //! Recherche sur des transitions déclaratives du graphe, avec espace et preuve explicites.
+mod review;
+mod shared;
 use crate::{J, R, evaluate::*, hash, model::*};
 use arch_search::{self as solver, Assessment, Check, Problem};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
-fn available(raw: &J, base: &Graph, c: &Config, mode: &str, only_ticket: bool) -> R<Vec<Action>> {
+fn available(
+    raw: &J,
+    base: &Graph,
+    c: &Config,
+    mode: &str,
+    only_ticket: bool,
+) -> R<(Vec<Action>, usize)> {
     let mut out = c.cat.actions.clone();
+    let mut omitted = 0;
     let f = &c.f;
     if c.cat.discover {
         // Une frontière potentielle est une hypothèse. Elle ne reçoit pas de bail d'écriture.
@@ -127,6 +136,14 @@ fn available(raw: &J, base: &Graph, c: &Config, mode: &str, only_ticket: bool) -
                 return Err("LIMIT_EXCEEDED: narrow the catalogue or disable discovery".into());
             }
         }
+        // Never displace the existing domain to make room for a new family.
+        if c.p.operators.iter().any(|op| op == "split_module") {
+            let mut candidates = shared::candidates(raw, base, c.cat.discovery_cost_min);
+            let room = 512usize.saturating_sub(out.len());
+            omitted = candidates.len().saturating_sub(room);
+            candidates.truncate(room);
+            out.splice(c.cat.actions.len()..c.cat.actions.len(), candidates);
+        }
     }
     let members = &f.module_bit_order;
     if !members.is_empty() {
@@ -233,7 +250,7 @@ fn available(raw: &J, base: &Graph, c: &Config, mode: &str, only_ticket: bool) -
     if out.iter().any(|a| !seen.insert(&a.id)) {
         return Err("DUPLICATE_ACTION_ID".into());
     }
-    Ok(out)
+    Ok((out, omitted))
 }
 
 struct Domain<'a> {
@@ -242,6 +259,8 @@ struct Domain<'a> {
     ops: Vec<Action>,
     admissible: Cell<usize>,
     rejected: RefCell<Map<String, usize>>,
+    // Keep feasible one-step proposals even if the no-op dominates them.
+    singles: RefCell<Vec<(i128, usize)>>,
 }
 impl Domain<'_> {
     fn at(&self, path: &[usize]) -> R<(Graph, Evaluation)> {
@@ -339,7 +358,10 @@ impl Problem for Domain<'_> {
         }
         let ok = prefix == Check::Pass && terminal == Check::Pass;
         if ok {
-            self.admissible.set(self.admissible.get() + 1)
+            self.admissible.set(self.admissible.get() + 1);
+            if let [i] = path {
+                self.singles.borrow_mut().push((e.gain, *i));
+            }
         }
         // Tous les coûts absolus sont positifs, les coûts déjà engagés sont irréversibles.
         let committed: i128 = path
@@ -435,7 +457,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
                 .iter()
                 .all(|row| row.frequency.get(s).is_some_and(|freq| *freq > 0))
         });
-    let ops = available(raw, &base, c, mode, ticket)?;
+    let (ops, omitted) = available(raw, &base, c, mode, ticket)?;
     let domain_id = hash(
         "domain",
         &json!([c.f.domain_id, mode, c.p.depth, c.p.radius, &ops]),
@@ -446,6 +468,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         ops,
         admissible: Cell::new(0),
         rejected: RefCell::new(Map::new()),
+        singles: RefCell::new(Vec::new()),
     };
     let limit = budget.min(c.p.max_nodes);
     if limit == 0 {
@@ -489,34 +512,18 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
  "cost_min":e.cost,"value_milli_min":down(e.gain,e.den)?,"target":e.score,"checks":checks,"scope":scope});
         target = end.export(&raw["graph"]);
         details = json!({"id":pid,"metrics":e.details,"scenarios":e.money,"gain_numerator":e.gain.to_string(),"gain_denominator":e.den.to_string()});
-        let min_gain = e
-            .den
-            .checked_mul(c.p.minimum_gain_min.into())
-            .ok_or("NUMERIC_OVERFLOW")?;
         if !actions.is_empty() {
-            value_ok = e.gain >= min_gain && e.gain > 0;
+            value_ok = review::clears(&e, c.p.minimum_gain_min)?;
             let (fg, fe) = d.at(&b.path[..1])?;
-            let (pre, terminal, _) = d.gate(&fe, &b.path[..1]);
             let act = &actions[0];
-            executable = actions.iter().all(|a| a.reviewed)
-                && act.files.iter().all(|f| {
-                    f.ends_with(".rs")
-                        && !f.starts_with("tests/")
-                        && !f.ends_with("/build.rs")
-                        && f != "build.rs"
-                })
-                && pre == Check::Pass
-                && terminal == Check::Pass
-                && fe.gain >= min_gain
-                && fe.gain > 0
-                && fe.score["coverage_bp"].as_u64().unwrap_or(0) >= u64::from(c.p.min_coverage_bp)
-                && raw["coverage"]["syntax_complete"] == true
-                && base.complete
-                && base.api
-                && !d.start.details["rules"]
-                    .as_array()
-                    .is_some_and(|rules| rules.iter().any(|r| !r["exception"].is_null()))
-                && (base.total || c.f.observed_only);
+            executable = review::first_blockers(
+                &d.ctx,
+                &d.start,
+                &actions.iter().collect::<Vec<_>>(),
+                &fe,
+                d.gate(&fe, &b.path[..1]),
+            )?
+            .is_empty();
             first = json!({"operation":act,"expected_graph":fg.export(&raw["graph"]),"value_milli_min":down(fe.gain,fe.den)?,"score":fe.score});
         }
         chosen = actions.iter().map(|a| a.id.clone()).collect();
@@ -552,7 +559,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         )
     } else if mode != "ticket" && !ready {
         ("observe", "La dérive n’est pas encore persistante.")
-    } else if r.status != solver::Status::Optimal {
+    } else if r.status != solver::Status::Optimal || omitted > 0 {
         (
             "refactor.defer",
             "Recherche partielle, aucun mandat automatique.",
@@ -573,6 +580,44 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             "Le premier lot vérifiable respecte les contraintes et le seuil de gain.",
         )
     };
+    let mut options = Vec::new();
+    let min = c.p.minimum_gain_min;
+    for path in review::shortlist(&r, &d.ops, d.singles.take()) {
+        let actions = path.iter().map(|&i| &d.ops[i]).collect::<Vec<_>>();
+        let is_selected = r.best.as_ref().is_some_and(|b| b.path == path);
+        let (_, full) = d.at(&path)?;
+        let (_, step) = d.at(&path[..1])?;
+        let mut blockers =
+            review::first_blockers(&d.ctx, &d.start, &actions, &step, d.gate(&step, &path[..1]))?;
+        let mut block = |condition: bool, reason: &str| {
+            if condition {
+                blockers.push(reason.to_owned())
+            }
+        };
+        block(!is_selected, "alternative_only");
+        block(!review::clears(&full, min)?, "plan_below_threshold");
+        block(c.p.execution != "isolated_patch", "execution_disabled");
+        block(r.status != solver::Status::Optimal, "search_incomplete");
+        block(omitted > 0, "discovery_limit");
+        block(mode == "bootstrap", "bootstrap_review");
+        block(mode == "maintenance" && !ready, "awaiting_observations");
+        block(ticket_missing, "ticket_missing");
+        block(urgent, "policy_violation");
+        block(!d.start.unknown.is_empty(), "unknown_rule");
+        block(
+            d.start.score["coverage_bp"].as_u64().unwrap_or(0) < u64::from(c.p.min_coverage_bp),
+            "baseline_metric_coverage",
+        );
+        options.push(json!({"selected":is_selected,"actions":actions,"steps":review::explanation(raw,&actions),
+            "plan":review::economics(&full,min)?,"first_step":review::economics(&step,min)?,"blockers":blockers}));
+    }
+    let (pre, term, why) = d.gate(&d.start, &[]);
+    let recommendations = json!({"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
+        "cut_bp":c.p.cut_bp,"lambda_bp":c.p.lambda_bp,"tail_bp":c.p.tail_bp,
+        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted,
+        "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
+            "cycle_modules":d.start.details["geometry"]["cycle_modules"],"admissible":pre==Check::Pass&&term==Check::Pass,"blockers":why},
+        "options":options});
     let denom = d.start.den;
     let conflicts = if r.status == solver::Status::Infeasible {
         d.rejected
@@ -604,6 +649,6 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         ]),
     );
     Ok(
-        json!({"search":search,"decision_id":decision_id,"proof":proof,"first":first,"chosen":selected,"target_graph":target}),
+        json!({"search":search,"recommendations":recommendations,"decision_id":decision_id,"proof":proof,"first":first,"chosen":selected,"target_graph":target}),
     )
 }

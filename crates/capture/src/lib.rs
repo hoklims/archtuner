@@ -8,6 +8,7 @@ pub mod portable;
 mod syntax;
 
 use fingerprint::digest;
+pub use graph::rust_module_id;
 use serde_json::Value;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs;

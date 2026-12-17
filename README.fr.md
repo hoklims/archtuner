@@ -64,6 +64,24 @@ Chaque commit fournit ses propres réglages par défaut. Les options `--policy`,
 
 Le volet « Localiser les cycles par révision » donne les lignes à examiner de chaque côté. Le JSON contient un chemin fermé par groupe dans `cycles.evidence.base` et `cycles.evidence.head`, y compris pour un cycle déjà présent ou disparu. Les lignes du côté de départ conservent le nom du fichier avant renommage.
 
+## Comparer les recommandations en 0.5
+
+```sh
+archtuner optimize --root . --state ../etat-archtuner --max-nodes 500 --out ../options
+archtuner simulate --graph docs/self/before.json --out ../decouverte
+archtuner simulate --graph docs/self/before.json --catalog examples/self-catalog.json --out ../scenario
+```
+
+Ouvre `recommendations.md` dans chaque dossier. Le rapport compare le statu quo et jusqu’à trois interventions distinctes. Il sépare le coût maximal de migration, le risque et le gain net estimé du plan complet et de sa première étape. Chaque option indique les liens visés et leurs lignes lorsqu’elles sont disponibles. Dans `decision.json`, `recommendations.options[].selected` désigne le plan retenu par le calcul. Seule la décision `search.decision` peut déclencher le parcours de vérification habituel. Les alternatives ne délivrent aucun droit d’écriture.
+
+Sur le graphe historique, la découverte propose d’isoler une responsabilité partagée par plusieurs modules qui s’importent mutuellement. Vérifie dans le code que les imports désignent bien la même responsabilité. Avec le catalogue fourni, les deux étapes valent ensemble **126,5 minutes** estimées sur 90 jours, dont **81,5 minutes** pour le premier lot pris isolément. Le lot reste sous le seuil de 120 minutes. Un surcoût uniforme de 7 minutes suffirait à faire passer le plan entier sous ce seuil. Ces valeurs modélisent une hypothèse économique. Le temps réellement gagné reste à mesurer.
+
+Le plafond de 500 états n’augmente pas. `NODE_LIMIT` indique une recherche interrompue. `omitted_extractions` compte les extractions écartées lorsque le catalogue de découverte est plein. Dans les deux cas, aucune exécution automatique n’est proposée. Une option sous le seuil peut apparaître pour expliquer pourquoi conserver l’existant.
+
+### Comprendre la couverture des imports
+
+Le profil Rust reconnaît les variantes d’un enum local importées avec `*` lorsqu’un usage actif, visible et non masqué en apporte la preuve. Il suit aussi les alias externes et les réexportations simples. `scan --json` et `check --json` donnent les totaux dans `import_coverage`. Même avec zéro import non résolu, `limitations` peut signaler un script de construction ou des imports de bloc dont la portée reste incertaine. Dans ce cas, le contrôle strict reste indéterminé en l’absence de violation établie.
+
 ## Politique et agents
 
 Le champ JSON `settings` des scans et des instantanés indique l’origine et l’empreinte des trois réglages. Les commandes à état gardent les paramètres fournis par l’hôte. Vérifie `ignored_project_files` pour identifier les fichiers locaux ignorés. Quand le moteur reste en observation, `snapshot.observation` précise le seuil, le compteur, le nombre attendu et le motif. Relancer le même état source ne fait pas progresser le compteur.
