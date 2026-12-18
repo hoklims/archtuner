@@ -128,6 +128,21 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
+## Rust collection and path calls in 0.12
+
+```rust
+fn sample(values: &[Meter]) -> Option<u64> {
+    let first = values.first()?;
+    Some(first.read())
+}
+```
+
+With a known element type, the slice lookup counts as a standard library call. The call to `read` can add a dependency on the module implementing `Meter::read(&self)`. Capture follows shared elements from `first()`, `last()` and simple loops over borrowed slices, vectors and their shared iterators. It also checks shared access through standard `Rc` and `Arc`.
+
+The resolver recognizes selected iterator adapters, paths and path buffers, string literals, collection methods and integer operations. It checks the receiver, argument count and competing method names. It does not infer a transformed item from `map`, a collection type from `collect`, or an element from an arbitrary range. Unknown signatures, layered references and competing traits can leave a call unresolved. This static projection does not type-check arguments or analyze external trait implementations.
+
+Recreate your forecast with `archtuner optimize` on the original tree after upgrading. Only `match` passes `reconcile --fail-on-mismatch`. The counters `local_method_calls` and `standard_method_calls` distinguish the two origins.
+
 ## Rust method resolution and platform checks in 0.11
 
 For `load()?.read()`, capture follows the declared success type of an accessible, synchronous, non-generic function. The same rule applies to simple `Some(x)` and `Ok(x)` bindings in `if let` and `match`. For a borrowed container, explicit `mut` bindings and borrowed payloads remain unresolved. A mutable local can call an inherent method requiring `&mut self`. An implementation of a trait can also call inherent methods on its concrete `self`.
@@ -151,7 +166,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.11)
+## Check a refactoring forecast against a copy (0.12)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 

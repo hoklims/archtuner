@@ -1898,3 +1898,291 @@ fn f(x:&mut Option<Item>,y:&mut Option<&Item>,z:&mut Option<View>,r:&mut Result<
     assert_eq!(calls[0]["line"], 10);
     assert_eq!(calls[1]["line"], 11);
 }
+
+#[test]
+fn standard_sequences_keep_adapters_separate_from_local_methods() {
+    let r = Repo::new(
+        r#"mod local;
+fn f(x:&[f64], y:[u8;4], z:Vec<u8>) {
+    let _=x.iter().cloned().fold(0.,|a,b|a+b);
+    let _=y.iter().map(|n|n+1).collect::<Vec<_>>();
+    let _=z.iter().enumerate().count();
+    let _=x.is_empty() || y.len()==0;
+    let _=z.first().is_some();
+}"#,
+    );
+    r.put(
+        "src/local.rs",
+        "pub struct Other; impl Other{pub fn iter(&self){} pub fn count(&self){}}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 13);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 0);
+    assert_eq!(v["graph"]["edges"], serde_json::json!([]));
+}
+
+#[test]
+fn borrowed_sequence_items_resolve_only_shared_methods_on_the_exact_element() {
+    let r = Repo::new("mod model; mod reader; mod client; mod unrelated;");
+    r.put("src/model.rs", "pub struct Meter;");
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Meter { pub fn read(&self){} pub fn reset(&mut self){} }",
+    );
+    r.put(
+        "src/unrelated.rs",
+        "pub struct Meter; impl Meter {pub fn read(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Meter as Unit;
+fn f(x:&[Unit],y:Vec<Unit>)->Option<()> {
+    x.first()?.read();
+    y.last().expect("item").read();
+    for elem in x {elem.read();}
+    for elem in y.iter() {elem.read();}
+    x.first()?.reset();
+    y.last().unwrap().reset();
+    y.iter().map(|_|"").next().unwrap().read();
+    Some(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 4);
+    let calls = &edge(&v, "client", "reader")["evidence"];
+    assert_eq!(
+        calls
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["line"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![3, 4, 5, 6]
+    );
+    assert!(v["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["to"] != "unrelated"));
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+}
+
+#[test]
+fn path_and_integer_receivers_require_a_known_origin() {
+    let r = Repo::new(
+        r#"use std::path::{Path as P, PathBuf as Owned};
+fn f(input:&P,n:usize) {
+    let p=Owned::from(input);
+    let _=p.as_path().join("child").display().to_string();
+    let _=input.to_path_buf().file_name().is_some();
+    let _=n.saturating_sub(1).saturating_add(2);
+    let _="word".to_string();
+    let _=p.display(1);
+    let _=input.unknown().display();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 10);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+}
+
+#[test]
+fn sequence_lookalikes_and_competing_traits_do_not_create_standard_evidence() {
+    let r = Repo::new(
+        r#"mod api;
+use crate::api::{Fake as Vec,Other as Path};
+trait Extension {fn iter(&self)->usize;}
+impl Extension for [u8;4] { fn iter(&self)->usize{0} }
+fn f(x:Vec,y:&Path,a:[u8;4],z:&[u8]) {
+    x.iter().count();
+    y.display();
+    a.iter();
+    z.first(2);
+    z.missing().count();
+}"#,
+    );
+    r.put("src/api.rs", "pub struct Fake; pub struct Other;");
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 7);
+}
+
+#[test]
+fn shared_pointer_projection_does_not_invent_mutable_receivers() {
+    let r = Repo::new("mod domain; mod reader; mod client;");
+    r.put("src/domain.rs", "pub struct Packet {pub data: Vec<u8>}");
+    r.put("src/reader.rs","impl crate::domain::Packet{pub fn size(&self)->usize{0} pub fn reset(&mut self){} pub fn take(self){} }");
+    r.put(
+        "src/client.rs",
+        r#"use std::{rc::Rc as Handle,sync::Arc};
+use crate::domain::Packet;
+fn f(x:Handle<Packet>, y:&Arc<Packet>) {
+    x.size();
+    y.size();
+    x.data.len();
+    x.reset();
+    y.take();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 2);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 2);
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn standard_adapters_respect_local_extension_scope_and_missing_prelude() {
+    let r = Repo::new("mod extension; mod client;");
+    r.put(
+        "src/extension.rs",
+        "pub trait Extra {fn iter(&self)->u8;} impl Extra for Vec<u8> {fn iter(&self)->u8{0}}",
+    );
+    r.put(
+        "src/client.rs",
+        "pub fn f(v:Vec<u8>) {let _=v.iter().count();}",
+    );
+    assert_eq!(r.read()["coverage"]["standard_method_calls"], 2);
+    r.put(
+        "src/client.rs",
+        "use crate::extension::Extra as _; pub fn f(v:Vec<u8>)->u8 {v.iter()}",
+    );
+    assert_eq!(r.read()["coverage"]["unresolved_method_calls"], 1);
+    let bare = Repo::new("#![no_implicit_prelude] fn f(x:&[u8]) {let _=x.iter().count();}");
+    let v = bare.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn owned_handle_clone_is_standard_and_never_uses_the_inner_clone() {
+    let r = Repo::new("mod model;mod client;mod wrong;");
+    r.put("src/model.rs", "pub struct Node;");
+    r.put(
+        "src/wrong.rs",
+        "impl crate::model::Node {pub fn clone(&self)->u8{0}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use std::{rc::Rc,sync::Arc};
+use crate::model::Node;
+fn f(x:&Rc<Node>,y:Arc<Node>){
+    let _:Rc<Node>=x.clone();
+    let _:Arc<Node>=y.clone();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert!(v["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["to"] != "wrong"));
+}
+
+#[test]
+fn an_imported_trait_impl_on_a_handle_precedes_the_pointee() {
+    let r = Repo::new("mod model;mod client;mod wrong;");
+    r.put("src/model.rs", "pub struct Node; pub struct Delta;");
+    r.put(
+        "src/wrong.rs",
+        "impl crate::model::Node {pub fn add(&self,_:crate::model::Delta)->u8{0}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use std::{ops::Add,rc::Rc as Handle};
+use crate::model::{Node,Delta};
+impl Add<Delta> for Handle<Node> {type Output=(); fn add(self,_:Delta){}}
+fn f(x:Handle<Node>){let _:()=x.add(Delta);}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert!(v["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["to"] != "wrong"));
+}
+
+#[test]
+fn conditional_or_workspace_traits_can_change_the_item_type() {
+    let r = Repo::new("mod model;mod client;");
+    r.put(
+        "src/model.rs",
+        "pub struct A; impl A{pub fn read(&self)->u8{0}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::A;
+trait Ext {#[cfg(unix)] fn first(&self)->Option<&u8>;}
+impl Ext for Vec<A>{#[cfg(unix)] fn first(&self)->Option<&u8>{None}}
+fn f(x:Vec<A>){x.first().unwrap().read();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    r.put("Cargo.toml","[workspace]\nmembers=['extra']\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nextra={path='extra'}\n");
+    r.put(
+        "extra/Cargo.toml",
+        "[package]\nname='extra'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    r.put(
+        "extra/src/lib.rs",
+        r#"pub trait Ext {fn iter(&self)->Vec<B>;}
+pub struct B; impl B{pub fn read(&self)->u16{1}}
+impl<T> Ext for Vec<T>{fn iter(&self)->Vec<B>{vec![B]}}"#,
+    );
+    r.put(
+        "src/client.rs",
+        "use extra::Ext as _; fn f(x:Vec<crate::model::A>){for v in x.iter(){let _:u16=v.read();}}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+}
+
+#[test]
+fn unknown_transformations_and_nested_references_never_reuse_the_item_provider() {
+    let r = Repo::new("mod model;mod client;mod reader;");
+    r.put("src/model.rs", "pub struct Item;");
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Item {pub fn read(&self)->u8{0}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Item;
+fn f(x:&[Item],refs:&[&Item],a:Result<Item,()>,b:Result<Item,()>) {
+    x.get(1..).unwrap().read();
+    refs.first().unwrap().read();
+    for y in x.iter().map(|_|"text"){y.read();}
+    b.map(|_|"text").unwrap().read();
+    a.map_err(|_|0).unwrap().read();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "reader")["evidence"][0]["line"], 7);
+}
+
+#[test]
+fn path_buffer_mutation_requires_writable_access() {
+    let r = Repo::new(
+        r#"use std::path::PathBuf;
+fn f(x:&PathBuf,y:&mut PathBuf) {
+    x.push("no");
+    y.push("ok");
+    let fixed=PathBuf::new();
+    fixed.push("no");
+    let mut owned=PathBuf::new();
+    owned.push("ok");
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}

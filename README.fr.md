@@ -106,6 +106,21 @@ Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` 
 
 Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
 
+## Appels sur les collections et chemins Rust en 0.12
+
+```rust
+fn sample(values: &[Meter]) -> Option<u64> {
+    let first = values.first()?;
+    Some(first.read())
+}
+```
+
+Ici, `first()` compte comme un appel à la bibliothèque standard. Le type des éléments permet de rattacher `read()` au module qui implémente `Meter::read(&self)`. ArchTuner suit les références partagées obtenues par `first()`, `last()` et les boucles simples sur les tranches, les vecteurs empruntés et leurs itérateurs partagés. Il vérifie aussi les accès partagés via les types standard `Rc` et `Arc`.
+
+La résolution couvre certaines chaînes d’itérateurs, les chemins, les chaînes littérales, des opérations sur les collections et les entiers. Elle tient compte du récepteur, du nombre d’arguments et des noms de méthodes concurrents. Elle s’arrête quand le type dépend de la transformation dans `map`, de la collection produite par `collect` ou d’un intervalle d’indices. Les références imbriquées et les traits concurrents peuvent laisser un appel indéterminé. L’analyse statique ne vérifie ni les types des arguments ni les implémentations de traits externes au projet.
+
+Après mise à jour, régénère la prévision sur les sources d’origine avec `archtuner optimize`. Seul `match` passe le contrôle `reconcile --fail-on-mismatch`.
+
 ## Méthodes Rust et variantes de plateforme en 0.11
 
 Dans `load()?.read()`, ArchTuner suit le type de succès déclaré par une fonction accessible, synchrone et non générique. Il reconnaît aussi les liaisons simples `Some(x)` et `Ok(x)` dans `if let` et `match`. Sur un conteneur emprunté, un motif avec `mut` explicite ou un contenu lui-même emprunté reste indéterminé. Une variable mutable peut appeler une méthode qui exige `&mut self`. Dans une implémentation de trait, le type concret de `self` permet de retrouver ses méthodes propres.
@@ -129,7 +144,7 @@ Pour un port généré à partir d’un type autonome importé, ArchTuner examin
 
 Le champ `coverage_evidence.relocated` distingue les incertitudes de méthode déplacées avec la même implémentation des ajouts et retraits. Jusqu’à 30 correspondances sont décrites dans `relocation_examples`. Le changement de contexte reste bloquant. Le rejeu d’une archive 0.5 conserve sa prévision d’origine.
 
-## Vérifier une prévision sur une copie en 0.11
+## Vérifier une prévision sur une copie en 0.12
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 

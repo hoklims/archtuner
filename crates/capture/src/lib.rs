@@ -7,6 +7,7 @@ mod graph;
 mod macro_args;
 pub mod portable;
 mod receivers;
+mod standard;
 mod syntax;
 
 use fingerprint::digest;

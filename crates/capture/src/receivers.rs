@@ -1,5 +1,6 @@
 //! Receiver evidence is captured at the binding site. The type name is
 //! resolved against the module and block where it was written, not the call.
+use super::standard::Standard;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, Pat, Type};
 
@@ -24,6 +25,7 @@ impl Borrow {
 
 #[derive(Clone, Debug)]
 pub struct TypeName {
+    pub intrinsic: Option<Standard>,
     pub segments: Vec<String>,
     // A Result<T, ()> still identifies T even when its full specialization is unknown.
     pub first_only: Option<Box<TypeName>>,
@@ -39,6 +41,7 @@ pub enum Step {
     Field(String),
     Bind(bool),
     Deref,
+    IterItem,
     Success(Option<(String, usize, bool)>),
     Method(String, usize),
     Borrow(Borrow),
@@ -268,6 +271,7 @@ impl Scope<'_> {
             _ => None,
         };
         Some(TypeName {
+            intrinsic: None,
             first_only,
             arguments,
             segments,
@@ -276,6 +280,20 @@ impl Scope<'_> {
             block: self.block,
             borrow: Borrow::Owned,
         })
+    }
+
+    // These forms denote built-in types regardless of imports or aliases.
+    fn builtin(&self, kind: Standard, borrow: Borrow, element: Option<&Type>) -> TypeName {
+        TypeName {
+            intrinsic: Some(kind),
+            first_only: element.and_then(|t| self.ty(t)).map(Box::new),
+            arguments: None,
+            segments: vec![],
+            absolute: false,
+            scope: self.path.to_vec(),
+            block: self.block,
+            borrow,
+        }
     }
 
     pub fn ty(&self, ty: &Type) -> Option<TypeName> {
@@ -289,6 +307,8 @@ impl Scope<'_> {
                 };
                 Some(ty)
             }
+            Type::Slice(s) => Some(self.builtin(Standard::Slice, Borrow::Owned, Some(&s.elem))),
+            Type::Array(a) => Some(self.builtin(Standard::Slice, Borrow::Owned, Some(&a.elem))),
             Type::Paren(p) => self.ty(&p.elem),
             Type::Group(g) => self.ty(&g.elem),
             Type::Path(p) if p.qself.is_none() => self.path(&p.path),
@@ -299,6 +319,22 @@ impl Scope<'_> {
     pub fn receiver(&self, expr: &Expr, locals: &Locals) -> Option<Receiver> {
         match expr {
             Expr::Path(p) if p.qself.is_none() => locals.get(&ident(p.path.get_ident()?))?.clone(),
+            Expr::Lit(l) => {
+                let (kind, borrow) = match &l.lit {
+                    syn::Lit::Str(_) => (Standard::Text, Borrow::Shared),
+                    syn::Lit::ByteStr(_) => (Standard::Slice, Borrow::Shared),
+                    syn::Lit::Int(n) if Standard::path(n.suffix()) == Some(Standard::Integer) => {
+                        (Standard::Integer, Borrow::Owned)
+                    }
+                    _ => return None,
+                };
+                Some(Receiver::typed(self.builtin(kind, borrow, None)))
+            }
+            Expr::Array(_) | Expr::Repeat(_) => Some(Receiver::typed(self.builtin(
+                Standard::Slice,
+                Borrow::Owned,
+                None,
+            ))),
             Expr::Try(t) => self.receiver(&t.expr, locals)?.then(Step::Success(None)),
             Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
                 self.receiver(&u.expr, locals)?.then(Step::Deref)
@@ -345,94 +381,6 @@ impl Scope<'_> {
                 Some(owner)
             }
             _ => None,
-        }
-    }
-}
-
-/// Small, explicit set of inherent standard library APIs. These never
-/// introduce dependencies between project files.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Standard {
-    AtomicBool,
-    Mutex,
-    Condvar,
-    Option,
-    Result,
-    Vec,
-    String,
-    Map,
-    Set,
-    OrderedMap,
-    OrderedSet,
-}
-
-impl Standard {
-    pub fn path(path: &str) -> Option<Self> {
-        Some(match path {
-            "std::sync::atomic::AtomicBool" | "core::sync::atomic::AtomicBool" => Self::AtomicBool,
-            "std::sync::Mutex" => Self::Mutex,
-            "std::sync::Condvar" => Self::Condvar,
-            "Option" | "std::option::Option" | "core::option::Option" => Self::Option,
-            "Result" | "std::result::Result" | "core::result::Result" => Self::Result,
-            "Vec" | "std::vec::Vec" => Self::Vec,
-            "String" | "std::string::String" => Self::String,
-            "std::collections::HashMap" => Self::Map,
-            "std::collections::BTreeMap" => Self::OrderedMap,
-            "std::collections::HashSet" => Self::Set,
-            "std::collections::BTreeSet" => Self::OrderedSet,
-            _ => return None,
-        })
-    }
-
-    pub fn constructs(self, name: &str, arity: usize) -> bool {
-        matches!(
-            (self, name, arity),
-            (
-                Self::Vec
-                    | Self::String
-                    | Self::Map
-                    | Self::Set
-                    | Self::OrderedMap
-                    | Self::OrderedSet,
-                "new",
-                0
-            ) | (
-                Self::Vec | Self::String | Self::Map | Self::Set,
-                "with_capacity",
-                1
-            )
-        )
-    }
-
-    pub fn accepts(self, method: &str, arity: usize, borrow: Borrow, mutable: bool) -> bool {
-        let family = match self {
-            Self::OrderedMap => Self::Map,
-            Self::OrderedSet => Self::Set,
-            other => other,
-        };
-        match (family, method, arity) {
-            (Self::AtomicBool, "load", 1)
-            | (Self::AtomicBool, "store", 2)
-            | (Self::Mutex, "lock" | "try_lock", 0)
-            | (Self::Condvar, "notify_one" | "notify_all", 0)
-            | (Self::Condvar, "wait", 1)
-            | (Self::Vec | Self::String | Self::Map | Self::Set, "len" | "is_empty", 0)
-            | (Self::Map, "get" | "contains_key", 1)
-            | (Self::Set, "contains", 1)
-            | (Self::Option, "is_some" | "is_none", 0)
-            | (Self::Result, "is_ok" | "is_err", 0) => true,
-            (Self::Option | Self::Result, "unwrap" | "unwrap_or_default", 0)
-            | (Self::Option | Self::Result, "expect" | "unwrap_or" | "unwrap_or_else", 1) => {
-                borrow == Borrow::Owned
-            }
-            (Self::Vec | Self::String, "push", 1)
-            | (Self::String, "push_str", 1)
-            | (Self::Map, "insert", 2)
-            | (Self::Set, "insert", 1)
-            | (Self::Vec | Self::String | Self::Map | Self::Set, "clear", 0) => {
-                borrow == Borrow::Mutable || (borrow == Borrow::Owned && mutable)
-            }
-            _ => false,
         }
     }
 }

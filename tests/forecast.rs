@@ -1116,3 +1116,44 @@ fn platform_only_edge_substitution_blocks_an_otherwise_stable_projection() {
         }
     }
 }
+
+#[test]
+fn complete_sequence_calls_can_pass_strict_reconcile_but_opaque_adapters_cannot() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for (chain, status, code) in [
+        ("v.iter().cloned().sum::<u64>()", "match", 0),
+        ("v.unknown().cloned().sum::<u64>()", "observed_match", 1),
+    ] {
+        let body = format!("fn total(v:&[u64])->u64{{{chain}}}");
+        sample(
+            &r.join("base"),
+            &format!("use crate::a::A;\nuse crate::b::B;\n{body}"),
+        );
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        sample(&r.join("copy"), &format!("use crate::b::B;\n{body}"));
+        let v = compare(r, &["--fail-on-mismatch"], code);
+        assert_eq!(v["status"], status);
+        assert_eq!(v["observed"]["method_calls"], 3);
+        assert_eq!(
+            v["observed"]["standard_method_calls"],
+            if code == 0 { 3 } else { 0 }
+        );
+        assert_eq!(
+            v["coverage_evidence"]["stable"],
+            if code == 0 { 0 } else { 3 }
+        );
+        sample(
+            &r.join("copy"),
+            &format!(
+                "use crate::b::B;\n{}",
+                body.replace(".cloned()", ".unproven()")
+            ),
+        );
+        let drift = compare(r, &["--fail-on-mismatch"], 1);
+        assert_eq!(drift["status"], "indeterminate");
+        assert!(drift["coverage_evidence"]["added"].as_u64().unwrap() > 0);
+    }
+}

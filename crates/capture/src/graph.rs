@@ -2,7 +2,8 @@ use super::{
     cargo::{parent, relative, Package},
     fingerprint::digest,
     macro_args::Policy,
-    receivers::{Borrow, Standard, Step, TypeName},
+    receivers::{Borrow, Step, TypeName},
+    standard::{Output, Standard},
     syntax::{Access, Call, Kind, Method, Parsed, Parts, Reference, Symbol, Usage},
 };
 use serde_json::{json, Value};
@@ -982,10 +983,14 @@ struct Dispatch<'a> {
     providers: Map<(Parts, String), Vec<Provider<'a>>>,
     conversions: Map<Parts, Option<Vec<Parts>>>,
     traits: Set<(&'a str, &'a str)>,
+    pointer_methods: Set<(&'a str, &'a str)>,
 }
 
 impl<'a> Dispatch<'a> {
     fn scoped(&self, file: &str, ty: &TypeName) -> Option<Reference> {
+        if ty.intrinsic.is_some() {
+            return None;
+        }
         let (package, _) = &self.index.files[file];
         let p = &self.packages[package];
         let reference = Reference {
@@ -1138,6 +1143,14 @@ impl<'a> Dispatch<'a> {
             }
             for method in &parsed.methods {
                 let Some((key, arguments)) = self.type_key(file, &method.owner) else {
+                    if !method.factory
+                        && matches!(
+                            self.value(file, &method.owner),
+                            Some(ValueType::Library(Standard::SharedPointer, _, _))
+                        )
+                    {
+                        self.pointer_methods.insert((&base[0], &method.name));
+                    }
                     continue;
                 };
                 if key.first() != base.first() {
@@ -1234,6 +1247,9 @@ impl<'a> Dispatch<'a> {
     }
 
     fn standard(&self, file: &str, ty: &TypeName) -> Option<Standard> {
+        if let Some(intrinsic) = ty.intrinsic {
+            return Some(intrinsic);
+        }
         let (package, base) = &self.index.files[file];
         let p = &self.packages[package];
         let scope = joined(base, &ty.scope);
@@ -1366,10 +1382,144 @@ impl<'a> Dispatch<'a> {
             })
     }
 
+    fn shared_item(&self, owner: &'a str, item: &'a TypeName) -> Option<ValueType<'a>> {
+        let mut ty = self.value(owner, item)?;
+        if *ty.borrow() != Borrow::Owned {
+            return None;
+        }
+        *ty.borrow() = Borrow::Shared;
+        Some(ty)
+    }
+
+    // Only shared access to a concrete local pointee is modeled. Calling a
+    // method on the smart pointer itself must not select a homonym on T.
+    fn project_pointer(
+        &self,
+        target: &str,
+        ty: ValueType<'a>,
+        method: Option<&str>,
+    ) -> Option<ValueType<'a>> {
+        let ValueType::Library(Standard::SharedPointer, _, payload) = ty else {
+            return Some(ty);
+        };
+        if method.is_some_and(|id| self.pointer_methods.contains(&(target, id))) {
+            return None;
+        }
+        if method == Some("clone") {
+            return Some(ty);
+        }
+        if method.is_some_and(|id| {
+            matches!(
+                id,
+                "clone_from"
+                    | "borrow"
+                    | "borrow_mut"
+                    | "as_ref"
+                    | "deref"
+                    | "to_owned"
+                    | "to_string"
+                    | "into"
+                    | "try_into"
+                    | "eq"
+                    | "ne"
+                    | "cmp"
+                    | "partial_cmp"
+                    | "hash"
+                    | "fmt"
+                    | "type_id"
+                    | "drop"
+                    | "lt"
+                    | "le"
+                    | "gt"
+                    | "ge"
+                    | "max"
+                    | "min"
+                    | "clamp"
+                    | "into_iter"
+                    | "downgrade"
+                    | "strong_count"
+                    | "weak_count"
+            )
+        }) {
+            return None;
+        }
+        let (owner, item) = payload?;
+        let t = self.shared_item(owner, item)?;
+        matches!(t, ValueType::Local(_)).then_some(t)
+    }
+
+    fn library_return(
+        &self,
+        api: Standard,
+        payload: Option<(&'a str, &'a TypeName)>,
+        output: Output,
+    ) -> Option<ValueType<'a>> {
+        match output {
+            Output::Stop => None,
+            Output::Known(result) => Some(ValueType::Library(result, Borrow::Owned, None)),
+            Output::Shared(result) => Some(ValueType::Library(result, Borrow::Shared, None)),
+            Output::Items => Some(ValueType::Library(
+                Standard::SliceIter,
+                Borrow::Owned,
+                payload,
+            )),
+            Output::First => Some(ValueType::Library(
+                Standard::SharedOption,
+                Borrow::Owned,
+                payload,
+            )),
+            Output::Preserve => Some(ValueType::Library(api, Borrow::Owned, payload)),
+            Output::Payload => {
+                let (owner, out) = payload?;
+                if api == Standard::SharedOption {
+                    self.shared_item(owner, out)
+                } else {
+                    self.value(owner, out)
+                }
+            }
+        }
+    }
+
     fn resolve(&self, file: &'a str, call: &'a Call) -> Option<Destination<'a>> {
         let receiver = call.receiver.as_ref()?;
         let source = joined(&self.index.files[file].1, &call.scope);
-        let clash = |name: &str| self.traits.contains(&(source[0].as_str(), name));
+        let parsed = self.facts[file];
+        // An extension from another file requires a binding in the caller.
+        // Include renames, anonymous imports and globs. Never infer the
+        // provider from a trait name or activate a conditional definition.
+        let imports = parsed
+            .refs
+            .iter()
+            .any(|r| r.kind == "import" && r.scope == call.scope);
+        let package = &self.packages[&self.index.files[file].0];
+        let clash = |name: &str| {
+            parsed.traits.contains(name)
+                || (imports
+                    && (self.traits.contains(&(source[0].as_str(), name))
+                        || package
+                            .local
+                            .values()
+                            .filter_map(|dep| self.packages.get(dep)?.lib.as_deref())
+                            .any(|target| self.traits.contains(&(target, name)))))
+        };
+        let prelude = !(1..=source.len()).any(|n| self.index.no_prelude.contains(&source[..n]));
+        let operation = |api: Standard, name: &str, arity: usize, b: Borrow, mutable: bool| {
+            if clash(name)
+                || (!prelude
+                    && (matches!(api, Standard::Iterator | Standard::SliceIter)
+                        || matches!(name, "clone" | "into_iter" | "to_string" | "to_owned")))
+                || (self.index.no_std.contains(&source[0])
+                    && matches!(name, "to_string" | "to_owned" | "to_vec"))
+            {
+                return None;
+            }
+            api.operation(
+                name,
+                arity,
+                b == Borrow::Owned,
+                b == Borrow::Mutable || (b == Borrow::Owned && mutable),
+            )
+        };
         let mut ty = match self.value(file, &receiver.ty) {
             Some(ValueType::Local(mut ty)) => {
                 if receiver.constructor.is_some()
@@ -1413,7 +1563,10 @@ impl<'a> Dispatch<'a> {
                             let ctor = self.lookup(&initial, name, *arity, true, file, &source)?;
                             self.returned(initial, ctor)?
                         }
-                        value @ ValueType::Library(api, _, _) if api.constructs(name, *arity) => {
+                        value @ ValueType::Library(api, _, _)
+                            if api.constructs(name, *arity)
+                                && (name != "from" || prelude && !clash(name)) =>
+                        {
                             value
                         }
                         _ => return None,
@@ -1451,8 +1604,23 @@ impl<'a> Dispatch<'a> {
                         *b = *borrow;
                     }
                 }
+                Step::IterItem => {
+                    let (owner, element) = match ty {
+                        ValueType::Library(
+                            Standard::Slice | Standard::Vec,
+                            Borrow::Shared,
+                            Some(item),
+                        ) if reference => item,
+                        ValueType::Library(Standard::SliceIter, Borrow::Owned, Some(item)) => item,
+                        _ => return None,
+                    };
+                    ty = self.shared_item(owner, element)?;
+                    reference = true;
+                    mutable = false;
+                }
                 Step::Field(field) => {
-                    let ValueType::Local(parent) = ty else {
+                    let ValueType::Local(parent) = self.project_pointer(&source[0], ty, None)?
+                    else {
                         return None;
                     };
                     let (owner, local) = self.local(&parent.key)?;
@@ -1474,7 +1642,7 @@ impl<'a> Dispatch<'a> {
                     // explicitly dereferenced Option is an owned place.
                     let borrow = if reference { borrow } else { Borrow::Owned };
                     let expected = match api {
-                        Standard::Option => "Some",
+                        Standard::Option | Standard::SharedOption => "Some",
                         Standard::Result => "Ok",
                         _ => return None,
                     };
@@ -1484,7 +1652,11 @@ impl<'a> Dispatch<'a> {
                     {
                         return None;
                     }
-                    ty = self.value(owner, payload)?;
+                    ty = if api == Standard::SharedOption {
+                        self.shared_item(owner, payload)?
+                    } else {
+                        self.value(owner, payload)?
+                    };
                     if borrow != Borrow::Owned {
                         // Only model the default binding mode over an owned
                         // payload. An explicit mut can reset binding mode in
@@ -1500,55 +1672,33 @@ impl<'a> Dispatch<'a> {
                     mutable = false;
                 }
                 Step::Method(name, arity) => {
-                    ty = match ty {
+                    ty = match self.project_pointer(&source[0], ty, Some(name))? {
                         ValueType::Local(mut t) => {
                             t.reference = reference;
                             t.mutable = mutable;
                             let previous = self.lookup(&t, name, *arity, false, file, &source)?;
                             self.returned(t, previous)?
                         }
-                        ValueType::Library(api, b, payload)
-                            if !clash(name) && api.accepts(name, *arity, b, mutable) =>
-                        {
-                            match api {
-                                Standard::Mutex | Standard::Condvar
-                                    if matches!(name.as_str(), "wait" | "lock" | "try_lock") =>
-                                {
-                                    ValueType::Library(Standard::Result, Borrow::Owned, None)
-                                }
-                                Standard::Result | Standard::Option
-                                    if matches!(
-                                        name.as_str(),
-                                        "unwrap"
-                                            | "expect"
-                                            | "unwrap_or"
-                                            | "unwrap_or_else"
-                                            | "unwrap_or_default"
-                                    ) =>
-                                {
-                                    let (owner, out) = payload?;
-                                    self.value(owner, out)?
-                                }
-                                _ => return None,
-                            }
+                        ValueType::Library(api, b, payload) => {
+                            let output = operation(api, name, *arity, b, mutable)?;
+                            self.library_return(api, payload, output)?
                         }
-                        _ => return None,
                     };
                     reference = *ty.borrow() != Borrow::Owned;
-                    mutable = false;
+                    mutable = matches!(ty, ValueType::Library(_, Borrow::Owned, _));
                 }
             }
         }
-        match ty {
+        match self.project_pointer(&source[0], ty, Some(&call.name))? {
             ValueType::Local(mut t) => {
                 t.reference = reference;
                 t.mutable = mutable;
                 let method = self.lookup(&t, &call.name, call.args, false, file, &source)?;
                 Some(Destination::Local(method.file, t.key))
             }
-            ValueType::Library(api, b, _) => (!clash(&call.name)
-                && api.accepts(&call.name, call.args, b, mutable))
-            .then_some(Destination::Standard),
+            ValueType::Library(api, b, _) => {
+                operation(api, &call.name, call.args, b, mutable).map(|_| Destination::Standard)
+            }
         }
     }
 }
@@ -1652,6 +1802,7 @@ pub(super) fn project(
         providers: Map::new(),
         conversions: Map::new(),
         traits: Set::new(),
+        pointer_methods: Set::new(),
     };
     dispatch.collect();
     // Imports first, then paths. Bindings live in a concrete crate and module.

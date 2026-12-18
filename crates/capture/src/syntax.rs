@@ -872,6 +872,19 @@ impl<'s> Visit<'s> for Collector<'_> {
         if let Item::Impl(i) = item {
             self.register_conversion(i);
         }
+        // An unknown condition may expose a competing method. Collect its
+        // name before pruning the item, but never activate its body here.
+        if let Item::Trait(v) = item {
+            if !inactive(&v.attrs, self.features) {
+                for member in &v.items {
+                    if let syn::TraitItem::Fn(f) = member {
+                        if f.sig.receiver().is_some() && !inactive(&f.attrs, self.features) {
+                            self.facts.traits.insert(name(&f.sig.ident));
+                        }
+                    }
+                }
+            }
+        }
         if self.skip(item_attrs(item), item, item.span()) {
             return;
         }
@@ -1011,13 +1024,6 @@ impl<'s> Visit<'s> for Collector<'_> {
                 self.def(&v.ident, &v.vis, "type", v)
             }
             Item::Trait(v) => {
-                for item in &v.items {
-                    if let syn::TraitItem::Fn(f) = item {
-                        if f.sig.receiver().is_some() && !conditional(&f.attrs, self.features) {
-                            self.facts.traits.insert(name(&f.sig.ident));
-                        }
-                    }
-                }
                 let mut decl = v.clone();
                 decl.attrs.clear();
                 for m in &mut decl.items {
@@ -1233,8 +1239,22 @@ impl<'s> Visit<'s> for Collector<'_> {
         for attr in &expr.attrs {
             self.visit_attribute(attr);
         }
+        let binding = match expr.pat.as_ref() {
+            syn::Pat::Ident(p)
+                if p.by_ref.is_none() && p.subpat.is_none() && p.attrs.is_empty() =>
+            {
+                self.receiver_scope()
+                    .receiver(&expr.expr, &self.locals)
+                    .and_then(|value| value.then(Step::IterItem))
+                    .map(|value| (name(&p.ident), value))
+            }
+            _ => None,
+        };
         self.visit_expr(&expr.expr);
         self.visit_pat(&expr.pat);
+        if let Some((id, value)) = binding {
+            self.locals.insert(id, Some(value));
+        }
         self.visit_block(&expr.body);
         self.locals = saved;
     }
