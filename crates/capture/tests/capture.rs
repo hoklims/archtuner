@@ -1802,3 +1802,68 @@ fn a_standard_method_never_targets_an_unrelated_local_provider() {
     assert_eq!(v["coverage"]["local_method_calls"], 0);
     assert_eq!(v["graph"]["edges"], serde_json::json!([]));
 }
+
+#[test]
+fn copying_a_dereferenced_place_resets_the_binding_borrow() {
+    let r = Repo::new("mod model; mod provider; mod client;");
+    r.put(
+        "src/model.rs",
+        "#[derive(Copy,Clone)] pub struct Item; pub struct Parent(pub Item);",
+    );
+    r.put(
+        "src/provider.rs",
+        "impl crate::model::Item { pub fn bump(&mut self){} }",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::{Item,Parent};
+fn f(x:&mut Item,p:&mut Parent) {
+    let frozen=*x;
+    frozen.bump();
+    let mut local=*x;
+    local.bump();
+    x.bump();
+    let field=p.0;
+    field.bump();
+    let mut other=p.0;
+    other.bump();
+    (*x).bump();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 4);
+    let lines: Vec<_> = edge(&v, "client", "provider")["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, vec![6, 7, 11, 12]);
+}
+
+#[test]
+fn success_patterns_distinguish_reference_matching_from_a_copied_value() {
+    let r = Repo::new("mod model; mod provider; mod client;");
+    r.put("src/model.rs", "#[derive(Copy,Clone)] pub struct Item;");
+    r.put(
+        "src/provider.rs",
+        "impl crate::model::Item {pub fn clone(&mut self)->u8{1}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Item;
+fn f(x:&mut Option<Item>) {
+    if let Some(v)=x { let _:u8=v.clone(); }
+    if let Some(v)=*x { let _:Item=v.clone(); }
+    match x { Some(v)=>{let _:u8=v.clone();}, None=>{} }
+    match *x { Some(v)=>{let _:Item=v.clone();}, None=>{} }
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 2);
+    let calls = &edge(&v, "client", "provider")["evidence"];
+    assert_eq!(calls[0]["line"], 3);
+    assert_eq!(calls[1]["line"], 5);
+}

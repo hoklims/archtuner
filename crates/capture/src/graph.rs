@@ -1429,7 +1429,14 @@ impl<'a> Dispatch<'a> {
         let mut reference = *ty.borrow() != Borrow::Owned;
         for step in &receiver.steps {
             match step {
-                Step::Bind(binding) => mutable = *binding,
+                Step::Bind(binding) => {
+                    // A borrowed place (e.g. *x or x.field) can be read into
+                    // a fresh owned binding. Its mutability is then local.
+                    if !reference {
+                        *ty.borrow() = Borrow::Owned;
+                    }
+                    mutable = *binding;
+                }
                 Step::Deref => {
                     // Only built-in reference dereference, never user-defined Deref.
                     if !reference {
@@ -1463,6 +1470,9 @@ impl<'a> Dispatch<'a> {
                     let ValueType::Library(api, borrow, Some((owner, payload))) = ty else {
                         return None;
                     };
+                    // Match ergonomics apply to the scrutinee type. An
+                    // explicitly dereferenced Option is an owned place.
+                    let borrow = if reference { borrow } else { Borrow::Owned };
                     let expected = match api {
                         Standard::Option => "Some",
                         Standard::Result => "Ok",
