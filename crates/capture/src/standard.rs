@@ -28,6 +28,14 @@ pub enum Standard {
     RefMut,
     Slice,
     SliceIter,
+    VecIter,
+    BoundItems,
+    Enumerated(super::receivers::Borrow),
+    IndexedPair(super::receivers::Borrow),
+    EnumeratedIndex,
+    Peekable,
+    Boxed,
+    Writer,
     MapIter,
     OsStr,
     CowText,
@@ -57,6 +65,7 @@ impl Standard {
         Some(match path {
             "std::sync::atomic::AtomicBool" | "core::sync::atomic::AtomicBool" => Self::AtomicBool,
             "str" => Self::Text,
+            "Box" | "std::boxed::Box" => Self::Boxed,
             "std::fmt::Formatter" | "core::fmt::Formatter" => Self::Formatter,
             "std::fmt::DebugStruct" | "core::fmt::DebugStruct" => Self::DebugStruct,
             "std::fmt::DebugTuple" | "core::fmt::DebugTuple" => Self::DebugTuple,
@@ -64,6 +73,7 @@ impl Standard {
             "std::fmt::DebugSet" | "core::fmt::DebugSet" => Self::DebugSet,
             "std::fmt::DebugList" | "core::fmt::DebugList" => Self::DebugList,
             "std::fs::Metadata" => Self::Metadata,
+            "std::fs::File" | "std::io::Stdout" => Self::Writer,
             "std::time::SystemTime" => Self::SystemTime,
             "std::sync::atomic::AtomicUsize" | "core::sync::atomic::AtomicUsize" => {
                 Self::AtomicCount
@@ -148,7 +158,19 @@ impl Standard {
             Self::MapIter if name == "next" && arity == 0 && writable => {
                 return Some(Output::Carry(Self::Option))
             }
-            Self::MapIter => Self::Iterator,
+            Self::VecIter | Self::SliceIter if name == "enumerate" && arity == 0 && owned => {
+                let item = if self == Self::VecIter {
+                    super::receivers::Borrow::Owned
+                } else {
+                    super::receivers::Borrow::Shared
+                };
+                return Some(Output::Carry(Self::Enumerated(item)));
+            }
+            Self::Peekable if name == "peek" && arity == 0 && writable => {
+                return Some(Output::Known(Self::Option))
+            }
+            Self::EnumeratedIndex => Self::Integer,
+            Self::MapIter | Self::VecIter | Self::Enumerated(_) | Self::Peekable => Self::Iterator,
             other => other,
         };
         let output = match (family, name, arity) {
@@ -158,8 +180,8 @@ impl Standard {
                 Self::ConstPtr | Self::MutPtr,
                 "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub" | "wrapping_offset",
                 1,
-            )
-            | (Self::ConstPtr | Self::MutPtr, "cast", 0) => Output::Known(self),
+            ) => Output::Preserve,
+            (Self::ConstPtr | Self::MutPtr, "cast", 0) => Output::Known(self),
             (Self::ConstPtr | Self::MutPtr, "is_null" | "read" | "read_unaligned", 0)
             | (Self::MutPtr, "write" | "write_unaligned", 1) => Output::Stop,
             (Self::Any, "downcast_ref", 0) => Output::Known(Self::Option),
@@ -197,9 +219,12 @@ impl Standard {
                 "is_dir" | "is_file" | "is_symlink" | "file_type" | "permissions",
                 0,
             ) => Output::Stop,
-            (Self::Metadata, "created" | "modified" | "accessed", 0)
-            | (Self::SystemTime, "duration_since", 1)
-            | (Self::SystemTime, "elapsed", 0) => Output::Known(Self::Result),
+            (Self::Metadata, "created" | "modified" | "accessed", 0) => {
+                Output::Nested(Self::Result, Self::SystemTime, false)
+            }
+            (Self::SystemTime, "duration_since", 1) | (Self::SystemTime, "elapsed", 0) => {
+                Output::Nested(Self::Result, Self::Duration, false)
+            }
             (Self::AtomicCount, "load", 1)
             | (Self::AtomicCount, "fetch_add" | "fetch_sub" | "swap", 2) => {
                 Output::Known(Self::Integer)
@@ -217,8 +242,8 @@ impl Standard {
             (Self::RefCell, "borrow", 0) => Output::Guard,
             (Self::RefCell, "borrow_mut", 0) => Output::Carry(Self::RefMut),
             (Self::RefCell, "replace", 1) => Output::Stop,
-            (Self::Float, "min" | "max" | "powf" | "powi" | "log", 1)
-            | (Self::Float, "clamp", 2)
+            (Self::Float, "min" | "max" | "powf" | "powi" | "log" | "rem_euclid", 1)
+            | (Self::Float, "clamp" | "mul_add", 2)
             | (
                 Self::Float,
                 "abs" | "sqrt" | "round" | "ceil" | "floor" | "exp" | "ln" | "log2" | "log10"
@@ -280,6 +305,7 @@ impl Standard {
             }
             (Self::Slice | Self::Vec, "get_mut", 1) if writable => Output::Known(Self::Option),
             (Self::Slice | Self::Vec, "iter_mut", 0) if writable => Output::Known(Self::Iterator),
+            (Self::Vec | Self::String | Self::PathBuf, "clone", 0) if owned => Output::Preserve,
             (Self::SharedPointer | Self::Vec | Self::String | Self::PathBuf, "clone", 0) => {
                 Output::Stop
             }
@@ -290,6 +316,9 @@ impl Standard {
                 Output::Known(Self::Result)
             }
 
+            (Self::Boxed, "as_ref", 0) => Output::Stop,
+            (Self::Boxed, "as_mut", 0) if writable => Output::Stop,
+            (Self::Vec, "into_iter", 0) if owned => Output::Carry(Self::VecIter),
             (Self::Slice | Self::Vec, "iter", 0) => Output::Items,
             (Self::Slice | Self::Vec, "first" | "last", 0) => Output::First,
             (
@@ -329,7 +358,8 @@ impl Standard {
             | (Self::Set, "contains", 1) => Output::Stop,
             (Self::Vec | Self::String | Self::PathBuf, "push", 1)
             | (Self::String, "push_str", 1)
-            | (Self::Map, "insert", 2)
+            | (Self::Map | Self::Vec, "insert", 2)
+            | (Self::Vec, "append", 1)
             | (Self::Set, "insert", 1)
             | (Self::Vec | Self::String | Self::Map | Self::Set | Self::PathBuf, "clear", 0)
             | (Self::Vec | Self::String, "reserve" | "truncate", 1)
@@ -339,6 +369,9 @@ impl Standard {
                 Output::Stop
             }
 
+            (Self::Iterator | Self::SliceIter, "peekable", 0) if owned => {
+                Output::Known(Self::Peekable)
+            }
             (Self::SliceIter, "cloned" | "copied" | "rev", 0) if owned => {
                 Output::Known(Self::Iterator)
             }
@@ -348,7 +381,7 @@ impl Standard {
                 | "take_while" | "skip_while" | "inspect",
                 1,
             )
-            | (Self::Iterator | Self::SliceIter, "enumerate" | "flatten" | "peekable", 0)
+            | (Self::Iterator | Self::SliceIter, "enumerate" | "flatten", 0)
                 if owned =>
             {
                 Output::Known(Self::Iterator)

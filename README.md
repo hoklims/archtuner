@@ -128,6 +128,32 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
+## Finding a Rust method implementation in 0.17
+
+```rust
+struct Row(u8);
+trait Read {
+    fn read(&self) -> u8;
+}
+impl Read for Row {
+    fn read(&self) -> u8 { self.0 }
+}
+
+fn total<I: IntoIterator<Item = Row>>(rows: I) -> u64 {
+    let mut sum = 0;
+    for row in rows {
+        sum += u64::from(row.read());
+    }
+    sum
+}
+```
+
+The `Item = Row` bound identifies the loop variable. When `Read` is in scope and its implementation is the only compatible one, ArchTuner attributes `row.read()` to the file containing `impl Read for Row`. Competing traits, an incompatible signature or a `dyn Read` receiver leave the call unresolved.
+
+The scanner also follows named fields in the loop pattern and distinguishes values consumed by `Vec::into_iter` from shared references yielded by `iter`. After `enumerate`, the first element is an index. After `map`, the output type may change, so the input type is discarded. For raw pointers to primitive numbers, support is limited to local `as_usize` and `distance` extensions implemented for all sized pointees with the same pointer mutability.
+
+Regenerate decisions with `archtuner optimize` before comparing a copy. If uncertainty remains, `reconcile --fail-on-mismatch` still exits with code 1 for `observed_match`.
+
 ## Following Rust trait returns in 0.16
 
 ```rust
@@ -238,7 +264,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.16)
+## Check a refactoring forecast against a copy (0.17)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 

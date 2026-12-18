@@ -1276,3 +1276,26 @@ fn strict_reconcile_keeps_the_dynamic_call_after_tracing_its_return() {
         assert_eq!(v["observed"]["local_method_calls"], 1);
     }
 }
+
+#[test]
+fn strict_reconcile_drops_item_evidence_after_a_map() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for (transform, status, code) in [("", "match", 0), (".map(|_| Other)", "observed_match", 1)] {
+        let body = format!(
+            "struct Row;struct Other;impl Row{{fn read(&self){{}}}}impl Other{{fn read(&self){{}}}}fn f(rows:Vec<Row>){{rows.into_iter(){transform}.for_each(|row| row.read());}}"
+        );
+        sample(
+            &r.join("base"),
+            &format!("use crate::a::A;\nuse crate::b::B;\n{body}"),
+        );
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        sample(&r.join("copy"), &format!("use crate::b::B;\n{body}"));
+        let v = compare(r, &["--fail-on-mismatch"], code);
+        assert_eq!(v["status"], status);
+        assert_eq!(v["coverage_evidence"]["stable"], code);
+        assert_eq!(v["observed"]["local_method_calls"], 1 - code);
+    }
+}

@@ -106,6 +106,32 @@ Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` 
 
 Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
 
+## Retrouver l’implémentation d’une méthode Rust en 0.17
+
+```rust
+struct Row(u8);
+trait Read {
+    fn read(&self) -> u8;
+}
+impl Read for Row {
+    fn read(&self) -> u8 { self.0 }
+}
+
+fn total<I: IntoIterator<Item = Row>>(rows: I) -> u64 {
+    let mut sum = 0;
+    for row in rows {
+        sum += u64::from(row.read());
+    }
+    sum
+}
+```
+
+La contrainte `Item = Row` donne le type de `row`. Si `Read` est visible et que son implémentation est la seule compatible, ArchTuner attribue `row.read()` au fichier qui contient `impl Read for Row`. Deux traits concurrents, une signature incompatible ou un receveur `dyn Read` laissent cet appel indéterminé.
+
+L’analyse suit aussi les champs nommés extraits dans la boucle et distingue les valeurs consommées par `Vec::into_iter` des références partagées de `iter`. Après `enumerate`, le premier élément est un indice. Après `map`, le résultat peut avoir changé de type et l’analyse cesse de réutiliser le type initial. Sur les pointeurs bruts vers des nombres primitifs, seules les extensions locales `as_usize` et `distance` dont l’implémentation couvre tout type de pointeur de la même mutabilité sont prises en compte.
+
+Régénérez les décisions avec `archtuner optimize` avant la comparaison. Si la copie conserve une incertitude, `reconcile --fail-on-mismatch` renvoie toujours le code 1 pour `observed_match`.
+
 ## Suivre le résultat d’une méthode de trait en 0.16
 
 ```rust
@@ -216,7 +242,7 @@ Pour un port généré à partir d’un type autonome importé, ArchTuner examin
 
 Le champ `coverage_evidence.relocated` distingue les incertitudes de méthode déplacées avec la même implémentation des ajouts et retraits. Jusqu’à 30 correspondances sont décrites dans `relocation_examples`. Le changement de contexte reste bloquant. Le rejeu d’une archive 0.5 conserve sa prévision d’origine.
 
-## Vérifier une prévision sur une copie en 0.16
+## Vérifier une prévision sur une copie en 0.17
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 

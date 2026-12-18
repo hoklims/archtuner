@@ -113,6 +113,7 @@ pub struct FactoryCall {
 }
 
 pub struct Method {
+    pub extension: Option<TypeName>,
     pub uniform_arity: Option<usize>,
     pub output: Option<Output>,
     pub borrow: super::receivers::Borrow,
@@ -146,7 +147,7 @@ pub struct TraitReturn {
 
 #[derive(Default)]
 pub struct Parsed {
-    pub functions: Map<Parts, (TypeName, usize, Access)>,
+    pub functions: Map<Parts, (TypeName, usize, Access, bool)>,
     pub target_os: Set<String>,
     pub string_constants: Set<Parts>,
     pub conversions: Vec<Conversion>,
@@ -154,6 +155,9 @@ pub struct Parsed {
     pub type_aliases: Map<Parts, TypeName>,
     pub alias_families: Map<Parts, TypeName>,
     pub pair_aliases: Map<Parts, (usize, TypeName)>,
+    pub impl_targets: Vec<(TypeName, bool, Option<TypeName>)>,
+    pub conditional_uses: Map<Parts, Set<String>>,
+    pub signatures: Map<(Parts, String), (super::receivers::Borrow, usize)>,
     pub object_returns: Map<(Parts, String), TraitReturn>,
     pub supertraits: Map<Parts, Vec<TypeName>>,
     pub variant_fields: Map<(Parts, String), TypeName>,
@@ -575,7 +579,27 @@ impl Collector<'_> {
                 .then(|| scope.path(path))
                 .flatten()
             });
-            let callable = (item.trait_.is_none() || clone_trait.is_some())
+            let extension = item.trait_.as_ref().and_then(|(neg, path, _)| {
+                (neg.is_none()
+                    && !factory
+                    && clone_trait.is_none()
+                    && ty.borrow == super::receivers::Borrow::Owned
+                    && !ty.layered
+                    && ((!restricted && ty.arguments.as_ref().is_some_and(Vec::is_empty))
+                        || super::receivers::uniform_pointer(item))
+                    && f.sig.generics.params.is_empty()
+                    && f.sig.generics.where_clause.is_none()
+                    && f.sig.asyncness.is_none()
+                    && f.sig.variadic.is_none()
+                    && f.sig.inputs.iter().all(|arg| {
+                        matches!(arg, syn::FnArg::Receiver(r) if r.attrs.is_empty())
+                            || matches!(arg,syn::FnArg::Typed(a) if a.attrs.is_empty())
+                    })
+                    && path.segments.iter().all(|s| s.arguments.is_none()))
+                .then(|| scope.path(path))
+                .flatten()
+            });
+            let callable = (item.trait_.is_none() || clone_trait.is_some() || extension.is_some())
                 && recv.is_none_or(|r| r.colon_token.is_none())
                 && (!factory
                     || matches!(
@@ -600,6 +624,7 @@ impl Collector<'_> {
                 restricted,
                 callable,
                 clone_trait,
+                extension,
             });
         }
         Some((ty, id))
@@ -622,10 +647,13 @@ impl Collector<'_> {
                     }
                 }
                 syn::FnArg::Typed(a) if !conditional(&a.attrs, self.features) => {
-                    if let (Some(key), Some(ty)) =
-                        (variable(&a.pat), self.receiver_scope().ty(&a.ty))
-                    {
-                        let mut value = Receiver::typed(ty);
+                    let scope = self.receiver_scope();
+                    if let (Some(key), Some(mut value)) = (
+                        variable(&a.pat),
+                        scope
+                            .iteration_parameter(&a.ty, sig)
+                            .or_else(|| scope.ty(&a.ty).map(Receiver::typed)),
+                    ) {
                         if mutable(&a.pat) {
                             value.steps.push(Step::Bind(true));
                         }
@@ -899,6 +927,27 @@ impl Collector<'_> {
         }
     }
 
+    fn possible_use(&mut self, t: &UseTree, parent: Option<&syn::Ident>) {
+        let key = match t {
+            UseTree::Group(g) => {
+                for child in &g.items {
+                    self.possible_use(child, parent)
+                }
+                return;
+            }
+            UseTree::Path(p) => return self.possible_use(&p.tree, Some(&p.ident)),
+            UseTree::Name(n) if n.ident == "self" => parent.map(name).unwrap_or_default(),
+            UseTree::Name(n) => name(&n.ident),
+            UseTree::Rename(r) => name(&r.rename),
+            UseTree::Glob(_) => "*".into(),
+        };
+        self.facts
+            .conditional_uses
+            .entry(self.scope.clone())
+            .or_default()
+            .insert(key);
+    }
+
     fn tree(&mut self, t: &UseTree, mut path: Parts, absolute: bool, access: Access) {
         let alias = match t {
             UseTree::Group(g) => {
@@ -994,6 +1043,21 @@ impl<'s> Visit<'s> for Collector<'_> {
     fn visit_item(&mut self, item: &'s Item) {
         if let Item::Impl(i) = item {
             self.register_conversion(i);
+            if let Some((_, path, _)) = &i.trait_ {
+                if let Some(trait_name) = self.receiver_scope().path(path) {
+                    let concrete = i
+                        .generics
+                        .params
+                        .is_empty()
+                        .then(|| self.receiver_scope().ty(&i.self_ty))
+                        .flatten();
+                    self.facts.impl_targets.push((
+                        trait_name,
+                        super::receivers::uniform_pointer(i),
+                        concrete,
+                    ));
+                }
+            }
         }
         // An unknown condition may expose a competing method. Collect its
         // name before pruning the item, but never activate its body here.
@@ -1043,6 +1107,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         if let Item::Use(u) = item {
             if conditional(&u.attrs, self.features) && !inactive(&u.attrs, self.features) {
+                self.possible_use(&u.tree, None);
                 if self.block == 0 {
                     self.facts.uncertain_import = true;
                 } else {
@@ -1135,7 +1200,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                         .generics
                         .params
                         .iter()
-                        .all(|p| matches!(p, syn::GenericParam::Lifetime(_)))
+                        .all(|p| !matches!(p, syn::GenericParam::Const(_)))
                     && !conditional(&v.attrs, self.features)
                     && v.sig
                         .inputs
@@ -1143,12 +1208,28 @@ impl<'s> Visit<'s> for Collector<'_> {
                         .all(|arg| matches!(arg,syn::FnArg::Typed(a) if a.attrs.is_empty()))
                 {
                     if let syn::ReturnType::Type(_, out) = &v.sig.output {
-                        if let Some(output) = self.receiver_scope().ty(out) {
+                        let parameters: Set<_> = v
+                            .sig
+                            .generics
+                            .type_params()
+                            .map(|t| name(&t.ident))
+                            .collect();
+                        let scope = Scope {
+                            generics: &parameters,
+                            ..self.receiver_scope()
+                        };
+                        if let Some(output) = scope.ty(out) {
                             let mut key = self.scope.clone();
                             key.push(name(&v.sig.ident));
-                            self.facts
-                                .functions
-                                .insert(key, (output, v.sig.inputs.len(), (&v.vis).into()));
+                            self.facts.functions.insert(
+                                key,
+                                (
+                                    output,
+                                    v.sig.inputs.len(),
+                                    (&v.vis).into(),
+                                    !parameters.is_empty(),
+                                ),
+                            );
                         }
                     }
                 }
@@ -1301,6 +1382,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                         })
                         .collect::<Option<Vec<_>>>();
                     let mut methods = Vec::new();
+                    let mut signatures = Map::new();
                     for member in &v.items {
                         let syn::TraitItem::Fn(f) = member else {
                             continue;
@@ -1321,6 +1403,12 @@ impl<'s> Visit<'s> for Collector<'_> {
                         {
                             continue;
                         }
+                        if v.generics.params.is_empty() && r.attrs.is_empty() {
+                            signatures.insert(
+                                (key.clone(), name(&sig.ident)),
+                                (super::receivers::Borrow::of(r), sig.inputs.len() - 1),
+                            );
+                        }
                         let syn::ReturnType::Type(_, out) = &sig.output else {
                             continue;
                         };
@@ -1340,6 +1428,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                         self.facts.supertraits.insert(key, parents);
                     }
                     self.facts.object_returns.extend(methods);
+                    self.facts.signatures.extend(signatures);
                 }
                 let mut decl = v.clone();
                 decl.attrs.clear();
@@ -1562,7 +1651,9 @@ impl<'s> Visit<'s> for Collector<'_> {
             .receiver_scope()
             .receiver(&expr.expr, &self.locals)
             .and_then(|value| value.then(Step::IterItem))
-            .map(|value| super::receivers::iteration_bindings(&expr.pat, value))
+            .map(|value| {
+                super::receivers::iteration_bindings(&self.receiver_scope(), &expr.pat, value)
+            })
             .unwrap_or_default();
         self.visit_expr(&expr.expr);
         self.visit_pat(&expr.pat);
@@ -1967,13 +2058,15 @@ impl<'s> Visit<'s> for Collector<'_> {
         // An unannotated, single-parameter closure inherits an item only
         // after the graph has verified the receiver and its adapter.
         let binding = receiver.as_ref().and_then(|value| {
-            if !matches!(name(&e.method).as_str(), "map" | "filter_map" | "for_each")
-                || e.args.len() != 1
-                || !e.attrs.is_empty()
-            {
+            let arity = match name(&e.method).as_str() {
+                "map" | "filter_map" | "for_each" => 1,
+                "map_or" | "map_or_else" => 2,
+                _ => return None,
+            };
+            if e.args.len() != arity || !e.attrs.is_empty() {
                 return None;
             }
-            let syn::Expr::Closure(c) = e.args.first()? else {
+            let syn::Expr::Closure(c) = e.args.last()? else {
                 return None;
             };
             if !c.attrs.is_empty()
@@ -1987,7 +2080,11 @@ impl<'s> Visit<'s> for Collector<'_> {
             let item = value
                 .clone()
                 .then(Step::ClosureItem(name(&e.method), self.block))?;
-            let bindings = super::receivers::iteration_bindings(c.inputs.first()?, item);
+            let bindings = super::receivers::iteration_bindings(
+                &self.receiver_scope(),
+                c.inputs.first()?,
+                item,
+            );
             (!bindings.is_empty()).then_some((c, bindings))
         });
         self.facts.calls.push(Call {
@@ -2004,6 +2101,10 @@ impl<'s> Visit<'s> for Collector<'_> {
             self.visit_expr(&e.receiver);
             if let Some(args) = &e.turbofish {
                 self.visit_angle_bracketed_generic_arguments(args);
+            }
+            // The default argument never receives the success payload.
+            for arg in e.args.iter().take(e.args.len() - 1) {
+                self.visit_expr(arg);
             }
             let saved = self.locals.clone();
             self.visit_pat(&closure.inputs[0]);

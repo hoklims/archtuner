@@ -3239,3 +3239,181 @@ fn filesystem_results_require_standard_paths() {
     assert_eq!(v["coverage"]["standard_method_calls"], 6);
     assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
 }
+
+#[test]
+fn scoped_impl_selects_the_body_and_its_return() {
+    let r = Repo::new("mod api;mod model;mod engine;mod other;mod client;");
+    r.put(
+        "src/model.rs",
+        "pub struct X;pub struct Row;impl Row{pub fn read(&self){}}",
+    );
+    r.put(
+        "src/api.rs",
+        "pub trait Get{fn row(&self)->crate::model::Row;}",
+    );
+    r.put("src/engine.rs","impl crate::api::Get for crate::model::X{fn row(&self)->crate::model::Row{crate::model::Row}}");
+    r.put(
+        "src/other.rs",
+        "pub trait Alt{fn row(&self);}impl Alt for crate::model::X{fn row(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"fn f(x:&crate::model::X){
+        {use crate::api::Get as _; x.row().read();}
+        {use crate::other::Alt; x.row();}
+        {use crate::other::Alt; use crate::api::Get; x.row();}
+        x.row();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    for target in ["model", "engine", "other"] {
+        assert_eq!(edge(&v, "client", target)["kinds"]["method"], 1);
+    }
+}
+
+#[test]
+fn pointer_extension_requires_the_right_receiver_and_scope() {
+    let r = Repo::new("mod ext;mod client;");
+    r.put("src/ext.rs","pub trait Metric{fn as_usize(self)->usize;}impl<T> Metric for *const T{fn as_usize(self)->usize{0}}");
+    r.put(
+        "src/client.rs",
+        r#"fn f(x:*const u8){
+        {use crate::ext::Metric; x.as_usize(); x.as_usize(0);}
+        x.as_usize();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(edge(&v, "client", "ext")["kinds"]["method"], 1);
+}
+
+#[test]
+fn owned_enumeration_distinguishes_shared_and_mutable_items() {
+    let r = Repo::new(
+        r#"struct Row;impl Row{fn edit(&mut self){}}
+    fn f(xs:Vec<Row>){
+        for (_,mut row) in xs.iter().enumerate(){ row.edit(); }
+        for (_,mut row) in xs.into_iter().enumerate(){ row.edit(); }
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn bound_iteration_resolves_named_fields_only_for_the_standard_trait() {
+    let r = Repo::new(
+        r#"struct Row{item:Item}struct Item;impl Item{fn read(&self){}}
+    fn f<I>(rows:I) where I:IntoIterator<Item=Row>{for Row{item} in rows{item.read();}}
+    mod faux{pub trait IntoIterator{type Item;}}
+    fn g<I:faux::IntoIterator<Item=Row>>(rows:I){for Row{item} in rows{item.read();}}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn standard_collection_evidence_stops_at_dynamic_dispatch() {
+    let r = Repo::new(
+        r#"trait Job{fn run(&mut self);}
+    fn make<T>(_:T)->Vec<T>{loop{}}
+    fn f(xs:&[u8], jobs:&mut Vec<Box<dyn Job>>,mut labels:Vec<String>){
+        labels.insert(0,String::new());
+        labels.join(",");
+        make(1).into_iter().map(|x|x);
+        for (i,_) in xs.iter().enumerate(){jobs[i].as_mut().run();}
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 7);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn extension_priority_and_hidden_competitors_prevent_false_links() {
+    let r = Repo::new(
+        r#"#[derive(PartialEq,Eq,PartialOrd,Ord)] struct N(u8);
+    trait Alt{fn max(&self,x:N)->bool;}impl Alt for N{fn max(&self,_:N)->bool{false}}
+    fn f(x:N,y:N){let _:N=x.max(y);}
+    struct It;impl Iterator for It{type Item=u8;fn next(&mut self)->Option<u8>{None}}
+    trait Step{fn step_by(&self,n:usize)->bool;}impl Step for It{fn step_by(&self,_:usize)->bool{false}}
+    fn g(x:It){let _:std::iter::StepBy<It>=x.step_by(2);}
+    mod a{pub trait A{fn pick(&self)->u8;}impl A for crate::N{fn pick(&self)->u8{1}}}
+    mod b{pub trait B{fn pick(self)->u16;}impl B for crate::N{fn pick(self)->u16{2}}}
+    mod pre{pub use crate::b::B as _;}
+    mod c{use crate::{a::A,pre::*}; fn h(x:crate::N)->u16{x.pick()}}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+}
+
+#[test]
+fn pointer_trait_does_not_override_an_unrelated_local_binding() {
+    let r = Repo::new(
+        r#"trait Address{fn as_usize(self)->usize;}
+        impl<T> Address for *const T{fn as_usize(self)->usize{0}}
+        struct Local;impl Local{fn as_usize(&self)->bool{true}}
+        fn f(x:*const u8,other:Local){{let x=other;let _:bool=x.as_usize();}let _:usize=x.as_usize();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 2);
+}
+
+#[test]
+fn layers_and_conditional_imports_can_change_the_provider() {
+    let r = Repo::new(
+        r#"struct Item;impl Item{fn into(&self)->u8{1}}
+    fn f<I:IntoIterator<Item=&'static &'static Item>>(v:I){
+       for x in v{let _:&'static &'static Item=x.into();}
+    }
+    #[cfg(target_pointer_width="64")] use crate::fake::Parcel as Box;
+    mod fake{pub struct Parcel<T>(pub T);impl<T> Parcel<T>{pub fn as_ref(&self)->bool{true}}}
+    fn g(x:Box<u8>){let _:bool=x.as_ref();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn map_defaults_do_not_inherit_the_success_type() {
+    let r = Repo::new(
+        r#"fn f(t:std::time::SystemTime,p:&std::path::Path) {
+        t.elapsed().map_or_else(|e|e.as_secs(), |d|d.as_secs());
+        p.file_name().map_or_else(String::new,|n|n.to_string_lossy().into_owned());
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 7);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn standard_flush_needs_a_writable_receiver_and_the_write_trait() {
+    let r = Repo::new(
+        r#"trait Log{fn flush(&mut self);}struct Local;impl Log for Local{fn flush(&mut self){}}
+    fn f(file:&mut std::fs::File,shared:&std::fs::File,log:&mut dyn Log){
+        {use std::io::Write;file.flush();std::io::stdout().flush();shared.flush();log.flush();}
+        file.flush();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+}
+
+#[test]
+fn numeric_conversions_keep_a_known_float_family() {
+    let r = Repo::new(
+        r#"fn f(x:u8,factor:f32){
+        (f32::from(x)*factor).round();
+        2.0_f32.mul_add(factor,1.0).rem_euclid(1.0);
+        unknown().rem_euclid(1.0);
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 3);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}

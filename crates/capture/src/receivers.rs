@@ -44,6 +44,7 @@ pub struct TypeName {
 pub enum Selector {
     Literal,
     Variable(Box<TypeName>),
+    Enumerated(Box<Receiver>),
     Range,
 }
 
@@ -55,6 +56,12 @@ impl Selector {
             }
             Expr::Path(p) if p.qself.is_none() => {
                 let v = locals.get(&ident(p.path.get_ident()?))?.as_ref()?;
+                if matches!(
+                    v.steps.as_slice(),
+                    [.., Step::TupleSlot(0, 2, _), Step::Bind(_)]
+                ) {
+                    return Some(Self::Enumerated(Box::new(v.clone())));
+                }
                 if v.constructor.is_some()
                     || v.ty.borrow != Borrow::Owned
                     || v.ty.segments != ["usize"]
@@ -92,6 +99,8 @@ pub enum Step {
     Variant(Box<TypeName>, String, bool),
     ClosureItem(String, usize),
     Field(String),
+    PatternField(Box<TypeName>, String),
+    IterationBound(Box<TypeName>),
     TupleSlot(usize, usize, bool),
     SelfFactory(String, usize),
     Bind(bool),
@@ -136,7 +145,10 @@ impl Receiver {
         // Bound both long expressions and repeated let x = x.next() chains.
         // Count nested operands as well. A chain of let x = x + x must
         // never grow an exponential receiver tree.
-        if let Step::FloatBinary(rhs) = &step {
+        if let Step::FloatBinary(rhs)
+        | Step::Index(Selector::Enumerated(rhs))
+        | Step::Method(_, _, _, Some(Selector::Enumerated(rhs))) = &step
+        {
             self.nested_steps += 1 + rhs.steps.len() + rhs.nested_steps;
         }
         if self.steps.len() + self.nested_steps >= 32 {
@@ -188,11 +200,47 @@ pub fn success(pat: &Pat, source: Option<Receiver>, block: usize) -> Option<(Str
     ))
 }
 
-pub fn iteration_bindings(pat: &Pat, source: Receiver) -> Vec<(String, Receiver)> {
+pub fn iteration_bindings(
+    scope: &Scope<'_>,
+    pat: &Pat,
+    source: Receiver,
+) -> Vec<(String, Receiver)> {
     if let Pat::Ident(id) = pat {
         if id.by_ref.is_none() && id.subpat.is_none() && id.attrs.is_empty() {
-            return vec![(ident(&id.ident), source)];
+            return source
+                .then(Step::Bind(mutable(pat)))
+                .map(|v| (ident(&id.ident), v))
+                .into_iter()
+                .collect();
         }
+    }
+    if let Pat::Struct(record) = pat {
+        if record.qself.is_some() || !record.attrs.is_empty() {
+            return vec![];
+        }
+        let Some(owner) = scope.path(&record.path) else {
+            return vec![];
+        };
+        return record
+            .fields
+            .iter()
+            .filter_map(|field| {
+                let syn::Member::Named(member) = &field.member else {
+                    return None;
+                };
+                if !field.attrs.is_empty()
+                    || !matches!(&*field.pat,Pat::Ident(p) if p.attrs.is_empty())
+                {
+                    return None;
+                }
+                let key = variable(&field.pat)?;
+                let value = source
+                    .clone()
+                    .then(Step::PatternField(Box::new(owner.clone()), ident(member)))?
+                    .then(Step::Bind(mutable(&field.pat)))?;
+                Some((key, value))
+            })
+            .collect();
     }
     tuple_bindings(pat, source)
 }
@@ -300,6 +348,22 @@ pub fn first_is_self(ty: &Type) -> bool {
     };
     matches!(args.args.first(),Some(syn::GenericArgument::Type(Type::Path(t)))
         if t.qself.is_none() && t.path.is_ident("Self"))
+}
+
+/// A raw pointer blanket impl must cover every sized pointee.
+pub fn uniform_pointer(item: &syn::ItemImpl) -> bool {
+    let Type::Ptr(ptr) = &*item.self_ty else {
+        return false;
+    };
+    let Some(t) = item.generics.type_params().next() else {
+        return false;
+    };
+    item.generics.params.len() == 1
+        && item.generics.where_clause.is_none()
+        && t.bounds.is_empty()
+        && t.attrs.is_empty()
+        && t.default.is_none()
+        && matches!(&*ptr.elem,Type::Path(p) if p.qself.is_none() && p.path.is_ident(&t.ident))
 }
 
 /// Only an unconstrained implementation over distinct type or lifetime parameters
@@ -524,6 +588,56 @@ impl Scope<'_> {
         Some((ident(&id.ident), value))
     }
 
+    // Retain the associated item only for a single explicit contract.
+    // The linker must still prove that it denotes the standard IntoIterator.
+    pub fn iteration_parameter(&self, ty: &Type, sig: &syn::Signature) -> Option<Receiver> {
+        let bounds = match ty {
+            Type::ImplTrait(t) => &t.bounds,
+            Type::Path(p) if p.qself.is_none() => {
+                let id = p.path.get_ident()?;
+                let param = sig.generics.type_params().find(|t| t.ident == *id)?;
+                let mut clauses = sig.generics.where_clause.iter()
+                    .flat_map(|w| &w.predicates).filter_map(|pred| match pred {
+                        syn::WherePredicate::Type(t) if t.lifetimes.is_none() &&
+                            matches!(&t.bounded_ty,Type::Path(t) if t.qself.is_none() && t.path.is_ident(id)) => Some(&t.bounds),
+                        _ => None,
+                    });
+                let bounds = if param.bounds.is_empty() {
+                    clauses.next()?
+                } else {
+                    &param.bounds
+                };
+                if clauses.next().is_some() || !param.attrs.is_empty() {
+                    return None;
+                }
+                bounds
+            }
+            _ => return None,
+        };
+        let syn::TypeParamBound::Trait(bound) = bounds.first()? else {
+            return None;
+        };
+        if bounds.len() != 1
+            || bound.lifetimes.is_some()
+            || !matches!(bound.modifier, syn::TraitBoundModifier::None)
+        {
+            return None;
+        }
+        let syn::PathArguments::AngleBracketed(args) = &bound.path.segments.last()?.arguments
+        else {
+            return None;
+        };
+        let syn::GenericArgument::AssocType(assoc) = args.args.first()? else {
+            return None;
+        };
+        if args.args.len() != 1 || assoc.ident != "Item" || assoc.generics.is_some() {
+            return None;
+        }
+        let item = self.builtin(Standard::BoundItems, Borrow::Owned, Some(&assoc.ty));
+        item.first_only.as_ref()?;
+        Receiver::typed(item).then(Step::IterationBound(Box::new(self.path(&bound.path)?)))
+    }
+
     pub fn ty(&self, ty: &Type) -> Option<TypeName> {
         match ty {
             Type::Reference(r) => {
@@ -553,7 +667,7 @@ impl Scope<'_> {
                     Standard::ConstPtr
                 },
                 Borrow::Owned,
-                None,
+                Some(&p.elem),
             )),
             Type::ImplTrait(t) if t.bounds.len() == 1 => {
                 let syn::TypeParamBound::Trait(bound) = t.bounds.first()? else {
