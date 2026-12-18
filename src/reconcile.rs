@@ -68,6 +68,16 @@ fn summary(v: &J) -> String {
     if v["status"] == "observed_match" {
         s.push_str("\n`observed_match` · Les mêmes incertitudes subsistent. Le contrôle strict reste bloquant.\n");
     }
+    for check in list(&evidence["target_os_checks"]) {
+        writeln!(
+            s,
+            "\n- Projection statique target_os · {} · {} · {} dépendances",
+            code(check["target_os"].as_str().unwrap_or("autres cibles")),
+            code(text(&check["status"])),
+            check["edges"]
+        )
+        .unwrap();
+    }
     if !list(&v["limitations"]).is_empty() {
         writeln!(
             s,
@@ -165,6 +175,78 @@ fn summary(v: &J) -> String {
     s
 }
 
+// Equality tests on target_os partition all targets into the named values
+// plus their complement. Recheck the same action, scope and snapshots in
+// every partition. Neither a partial replay nor the host OS is sufficient.
+fn profile_checks(
+    neutral: &J,
+    inputs: [(&Path, &J); 2],
+    actions: &[arch_engine::model::Action],
+    excluded: bool,
+    changes: &std::collections::BTreeSet<String>,
+) -> R<Option<Vec<J>>> {
+    let [(root, base), (candidate, raw)] = inputs;
+    let e = &neutral["coverage_evidence"];
+    let targets = &base["uncertainty"]["target_os"];
+    if neutral["status"] != "indeterminate"
+        || e["blockers"] != json!(["cfg_unknown", "incomplete_imports"])
+        || e["added"] != 0
+        || e["removed"] != 0
+        || e["relocated"] != 0
+        || e["stable"].as_u64().unwrap_or_default() == 0
+        || !(1..=8).contains(&list(targets).len())
+        || targets != &raw["uncertainty"]["target_os"]
+        || list(targets).iter().any(|v| {
+            v.as_str().is_none_or(|s| {
+                s.is_empty()
+                    || s.len() > 64
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        })
+        || [base, raw].iter().any(|snapshot| {
+            snapshot["coverage"]["import_limitations"] != json!(["cfg_unknown"])
+                || list(&snapshot["graph"]["unresolved"]["items"])
+                    .iter()
+                    .any(|item| {
+                        item["reason"] == "cfg_unknown" && changes.contains(text(&item["file"]))
+                    })
+        })
+    {
+        return Ok(None);
+    }
+    let mut checks = vec![];
+    for os in list(targets).iter().map(J::as_str).chain([None]) {
+        let before = arch_capture::capture_for_target_os(root, os.unwrap_or_default())?;
+        let after = arch_capture::capture_for_target_os(candidate, os.unwrap_or_default())?;
+        if before["files"] != base["files"] || after["files"] != raw["files"] {
+            return Err("Snapshot changed during target_os replay".into());
+        }
+        let Ok(report) = forecast::reconcile(&before, &after, actions, false, excluded, changes)
+        else {
+            return Ok(None);
+        };
+        let proof = &report["coverage_evidence"];
+        if before["coverage"]["imports_complete"] != true
+            || after["coverage"]["imports_complete"] != true
+            || !matches!(text(&report["status"]), "match" | "observed_match")
+            || proof["blockers"] != json!([])
+            || proof["added"] != 0
+            || proof["removed"] != 0
+            || proof["relocated"] != 0
+        {
+            return Ok(None);
+        }
+        checks.push(
+            json!({"target_os":os,"status":report["status"],"stable":proof["stable"],
+            "edges":report["observed"]["edges"],"modules":report["observed"]["modules"],
+            "imports_complete":true,"matches_topology":report["matches_topology"]}),
+        );
+    }
+    Ok(Some(checks))
+}
+
 pub(crate) fn run(args: Vec<String>) -> R<()> {
     let mut opts = BTreeMap::new();
     let mut iter = args.into_iter();
@@ -211,6 +293,21 @@ pub(crate) fn run(args: Vec<String>) -> R<()> {
     let mut changes = verify::changed_files(root, candidate)?;
     changes.extend(verify::delta(&base, &raw));
     let mut v = forecast::reconcile(&base, &raw, &actions, legacy, excluded, &changes)?;
+    if !legacy
+        && let Some(checks) = profile_checks(
+            &v,
+            [(root, &base), (candidate, &raw)],
+            &actions,
+            excluded,
+            &changes,
+        )?
+    {
+        let evidence = &mut v["coverage_evidence"];
+        evidence["neutral_blockers"] = evidence["blockers"].take();
+        evidence["blockers"] = json!([]);
+        evidence["target_os_checks"] = json!(checks);
+        v["status"] = json!("observed_match");
+    }
     v["decision_id"] = report["decision_id"].clone();
     v["full_plan"] = json!(full);
     let md = summary(&v);

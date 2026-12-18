@@ -385,6 +385,8 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
         for field in [
             "method_calls",
             "resolved_method_calls",
+            "standard_method_calls",
+            "local_method_calls",
             "unresolved_method_calls",
             "macro_calls",
             "analyzed_macro_calls",

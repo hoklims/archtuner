@@ -25,6 +25,8 @@ impl Borrow {
 #[derive(Clone, Debug)]
 pub struct TypeName {
     pub segments: Vec<String>,
+    // A Result<T, ()> still identifies T even when its full specialization is unknown.
+    pub first_only: Option<Box<TypeName>>,
     pub arguments: Option<Vec<TypeName>>,
     pub absolute: bool,
     pub scope: Vec<String>,
@@ -35,6 +37,9 @@ pub struct TypeName {
 #[derive(Clone, Debug)]
 pub enum Step {
     Field(String),
+    Bind(bool),
+    Deref,
+    Success(Option<String>),
     Method(String, usize),
     Borrow(Borrow),
 }
@@ -65,7 +70,7 @@ impl Receiver {
         }
     }
 
-    fn then(mut self, step: Step) -> Option<Self> {
+    pub fn then(mut self, step: Step) -> Option<Self> {
         // Bound both long expressions and repeated let x = x.next() chains.
         if self.steps.len() >= 32 {
             return None;
@@ -75,10 +80,41 @@ impl Receiver {
     }
 }
 
-pub type Locals = BTreeMap<String, Receiver>;
+// None hides a callable even if the binding has no known receiver type.
+pub type Locals = BTreeMap<String, Option<Receiver>>;
 
 pub fn ident(i: &syn::Ident) -> String {
     i.to_string().trim_start_matches("r#").into()
+}
+
+pub fn mutable(pat: &Pat) -> bool {
+    match pat {
+        Pat::Type(t) => mutable(&t.pat),
+        Pat::Ident(p) => p.mutability.is_some(),
+        _ => false,
+    }
+}
+
+pub fn success(pat: &Pat, source: Option<Receiver>) -> Option<(String, Receiver)> {
+    let Pat::TupleStruct(p) = pat else {
+        return None;
+    };
+    let variant = ident(p.path.get_ident()?);
+    if p.elems.len() != 1 || !matches!(variant.as_str(), "Some" | "Ok") {
+        return None;
+    }
+    let Pat::Ident(id) = p.elems.first()? else {
+        return None;
+    };
+    if id.by_ref.is_some() || id.subpat.is_some() {
+        return None;
+    }
+    Some((
+        ident(&id.ident),
+        source?
+            .then(Step::Success(Some(variant)))?
+            .then(Step::Bind(id.mutability.is_some()))?,
+    ))
 }
 
 pub fn variable(pat: &Pat) -> Option<String> {
@@ -218,7 +254,17 @@ impl Scope<'_> {
                 .collect(),
             _ => None,
         };
+        let first_only = match &path.segments.last()?.arguments {
+            syn::PathArguments::AngleBracketed(args) if arguments.is_none() => {
+                match args.args.first() {
+                    Some(syn::GenericArgument::Type(t)) => self.ty(t).map(Box::new),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         Some(TypeName {
+            first_only,
             arguments,
             segments,
             absolute,
@@ -248,7 +294,11 @@ impl Scope<'_> {
 
     pub fn receiver(&self, expr: &Expr, locals: &Locals) -> Option<Receiver> {
         match expr {
-            Expr::Path(p) if p.qself.is_none() => locals.get(&ident(p.path.get_ident()?)).cloned(),
+            Expr::Path(p) if p.qself.is_none() => locals.get(&ident(p.path.get_ident()?))?.clone(),
+            Expr::Try(t) => self.receiver(&t.expr, locals)?.then(Step::Success(None)),
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                self.receiver(&u.expr, locals)?.then(Step::Deref)
+            }
             Expr::Reference(r) => {
                 self.receiver(&r.expr, locals)?
                     .then(Step::Borrow(if r.mutability.is_some() {
@@ -282,7 +332,7 @@ impl Scope<'_> {
                 }
                 // A function named like a type is not enough. The global
                 // resolver still has to verify a tuple constructor or an
-                // inherent associated function returning Self.
+                // accessible function with a known return type.
                 let mut owner = Receiver::typed(self.path(&p.path)?);
                 let mut prefix = p.path.clone();
                 prefix.segments.pop();
@@ -291,6 +341,84 @@ impl Scope<'_> {
                 Some(owner)
             }
             _ => None,
+        }
+    }
+}
+
+/// Small, explicit set of inherent standard library APIs. These never
+/// introduce dependencies between project files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Standard {
+    AtomicBool,
+    Mutex,
+    Condvar,
+    Option,
+    Result,
+    Vec,
+    String,
+    Map,
+    Set,
+    OrderedMap,
+    OrderedSet,
+}
+
+impl Standard {
+    pub fn path(path: &str) -> Option<Self> {
+        Some(match path {
+            "std::sync::atomic::AtomicBool" | "core::sync::atomic::AtomicBool" => Self::AtomicBool,
+            "std::sync::Mutex" => Self::Mutex,
+            "std::sync::Condvar" => Self::Condvar,
+            "Option" | "std::option::Option" | "core::option::Option" => Self::Option,
+            "Result" | "std::result::Result" | "core::result::Result" => Self::Result,
+            "Vec" | "std::vec::Vec" => Self::Vec,
+            "String" | "std::string::String" => Self::String,
+            "std::collections::HashMap" => Self::Map,
+            "std::collections::BTreeMap" => Self::OrderedMap,
+            "std::collections::HashSet" => Self::Set,
+            "std::collections::BTreeSet" => Self::OrderedSet,
+            _ => return None,
+        })
+    }
+
+    pub fn constructs(self, name: &str, arity: usize) -> bool {
+        use Standard::*;
+        matches!(
+            (self, name, arity),
+            (Vec | String | Map | Set | OrderedMap | OrderedSet, "new", 0)
+                | (Vec | String | Map | Set, "with_capacity", 1)
+        )
+    }
+
+    pub fn accepts(self, method: &str, arity: usize, borrow: Borrow, mutable: bool) -> bool {
+        use Standard::*;
+        let family = match self {
+            OrderedMap => Map,
+            OrderedSet => Set,
+            other => other,
+        };
+        match (family, method, arity) {
+            (AtomicBool, "load", 1)
+            | (AtomicBool, "store", 2)
+            | (Mutex, "lock" | "try_lock", 0)
+            | (Condvar, "notify_one" | "notify_all", 0)
+            | (Condvar, "wait", 1)
+            | (Vec | String | Map | Set, "len" | "is_empty", 0)
+            | (Map, "get" | "contains_key", 1)
+            | (Set, "contains", 1)
+            | (Option, "is_some" | "is_none", 0)
+            | (Result, "is_ok" | "is_err", 0) => true,
+            (Option | Result, "unwrap" | "unwrap_or_default", 0)
+            | (Option | Result, "expect" | "unwrap_or" | "unwrap_or_else", 1) => {
+                borrow == Borrow::Owned
+            }
+            (Vec | String, "push", 1)
+            | (String, "push_str", 1)
+            | (Map, "insert", 2)
+            | (Set, "insert", 1)
+            | (Vec | String | Map | Set, "clear", 0) => {
+                borrow == Borrow::Mutable || (borrow == Borrow::Owned && mutable)
+            }
+            _ => false,
         }
     }
 }

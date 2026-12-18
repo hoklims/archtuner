@@ -1588,3 +1588,153 @@ fn semver_real_import_cycle() {
         );
     }
 }
+
+#[test]
+fn free_results_and_success_patterns_preserve_the_defining_scope() {
+    let r = Repo::new("mod domain; mod maker; mod provider; mod client;");
+    r.put("src/domain.rs", "pub struct Gauge;");
+    r.put(
+        "src/provider.rs",
+        "impl crate::domain::Gauge {pub fn read(&self){}}",
+    );
+    r.put("src/maker.rs", "use crate::domain::Gauge as Probe; pub fn make()->Probe{Probe} pub fn load()->Result<Probe,()>{Ok(Probe)}");
+    r.put(
+        "src/client.rs",
+        r#"
+use crate::{domain::Gauge, maker::make as pick};
+fn f(x:&Gauge, y:Option<Gauge>) -> Result<(),()> {
+    pick().read();
+    (*x).read();
+    if let Some(item)=y {item.read();}
+    crate::maker::load()?.read();
+    match crate::maker::load() {Ok(item)=>item.read(), _=>{}}
+    Ok(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 5);
+    assert_eq!(edge(&v, "client", "provider")["kinds"]["method"], 5);
+    assert_eq!(v["coverage"]["local_method_calls"], 5);
+}
+
+#[test]
+fn methods_on_mutable_bindings_and_trait_self_need_a_unique_impl() {
+    let r = Repo::new(
+        r#"
+struct Count;
+impl Count { fn new()->Self{Count} fn bump(&mut self){} fn total(&self){} }
+trait T { fn go(&mut self); }
+impl T for Count { fn go(&mut self){ self.total(); self.bump(); } }
+fn f(a:&Count) {
+    let mut counter=Count::new();
+    counter.bump();
+    let frozen=counter;
+    frozen.bump();
+    a.bump();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 3);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn standard_sync_calls_are_counted_without_inventing_local_edges() {
+    let r = Repo::new(
+        r#"
+use std::sync::{Mutex, Condvar, atomic::{AtomicBool as Flag, Ordering}};
+struct Gate { stopped:Flag, ready:Condvar, lock:Mutex<()> }
+impl Gate {
+    fn wait(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let guard=self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.stopped.load(Ordering::Acquire) {
+            drop(self.ready.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+        self.ready.notify_all();
+        let mut v:Vec<usize>=Vec::new();
+        v.push(1);
+        let _=v.len();
+    }
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 9);
+    assert_eq!(v["coverage"]["standard_method_calls"], 9);
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn shadows_and_unsupported_signatures_do_not_acquire_a_provider() {
+    let r = Repo::new("mod client; mod source; mod domain; mod provider;");
+    r.put("src/domain.rs", "pub struct Gauge;");
+    r.put(
+        "src/provider.rs",
+        "impl crate::domain::Gauge {pub fn read(&self){}}",
+    );
+    r.put("src/source.rs","use crate::domain::Gauge; pub fn make()->Gauge{Gauge} fn hidden()->Gauge{Gauge} pub async fn later()->Gauge{Gauge}");
+    r.put(
+        "src/client.rs",
+        r#"
+use crate::{domain::Gauge,source::make};
+mod std {pub struct Bad;}
+enum Option<T>{Some(&'static str), Other(T)}
+fn f(x:Option<Gauge>, fake:std::sync::Mutex<()>, real: ::std::sync::Mutex<()>) {
+    let make=||"shadow";
+    make().read();
+    crate::source::hidden().read();
+    crate::source::later().read();
+    crate::source::make(1).read();
+    if let Some(a)=x {a.read();}
+    fake.lock();
+    real.lock(0);
+    real.lock();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 7);
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+}
+
+#[test]
+fn explicit_deref_must_stop_before_a_user_impl_and_mut_does_not_override_clone() {
+    let r = Repo::new(
+        r#"
+#[derive(Clone)] struct Inner;
+impl Inner {fn read(&self)->u8{1}}
+#[derive(Clone)] struct Outer(Inner);
+impl std::ops::Deref for Outer {
+    type Target=Inner;
+    fn deref(&self)->&Inner{&self.0}
+}
+impl Outer {fn read(&self)->u8{2} fn clone(&mut self)->u8{3}}
+fn f(x:&Outer,mut y:Outer)->(u8,u8,Outer){((*x).read(),(**x).read(),y.clone())}
+"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn free_function_shadows_end_with_the_arm_and_ordered_collections_have_no_capacity_factory() {
+    let r = Repo::new(
+        r#"
+use std::collections::BTreeMap as Index;
+struct Item;
+impl Item {fn read(&self){} fn len(&self)->usize {1}}
+fn make()->Item{Item}
+trait Build {fn with_capacity(n:usize)->Item;}
+impl Build for Index<u8,u8>{fn with_capacity(_:usize)->Item{Item}}
+fn f(x:Option<fn()->Item>){
+    if let Some(make)=x {make().read();}
+    make().read();
+    Index::<u8,u8>::with_capacity(2).len();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["standard_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}

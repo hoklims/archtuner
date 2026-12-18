@@ -128,6 +128,14 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
+## Rust method resolution and platform checks in 0.11
+
+For `load()?.read()`, capture follows the declared success type of an accessible, synchronous, non-generic function. The same rule applies to simple `Some(x)` and `Ok(x)` bindings in `if let` and `match`. A mutable local can call an inherent method requiring `&mut self`. An implementation of a trait can also call inherent methods on its concrete `self`.
+
+`resolved_method_calls` combines `local_method_calls` and `standard_method_calls`. Only the former can create a local method dependency. The standard library subset checks the receiver path, method, argument count and borrow. It covers selected synchronization, collection, string, option and result operations. This is static attribution. It does not check argument types, expand arbitrary macros or resolve dynamic dispatch.
+
+When unchanged files contain the remaining unknown `cfg(target_os = …)` conditions and other uncertain sites are stable, `reconcile` can replay the action for each named OS (up to eight) and all remaining values together. The JSON report lists the successful projections in `coverage_evidence.target_os_checks`, with `null` for the remaining values. Each projection needs complete imports, matching topology and unchanged uncertainty. The neutral capture retains its limits and `neutral_blockers`. The strongest verdict from this check is `observed_match` (strict exit 1). These projections do not compile or run the project on those systems.
+
 ## Return types and moved implementations in 0.10
 
 ```rust
@@ -143,7 +151,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.10)
+## Check a refactoring forecast against a copy (0.11)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 

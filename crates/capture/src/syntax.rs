@@ -2,7 +2,9 @@
 use super::{
     fingerprint::digest,
     macro_args::{self, Policy},
-    receivers::{ident as name, variable, Locals, Receiver, Scope, TypeName},
+    receivers::{
+        ident as name, mutable, success, variable, Locals, Receiver, Scope, Step, TypeName,
+    },
 };
 use quote::ToTokens;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -135,6 +137,8 @@ pub struct Call {
 
 #[derive(Default)]
 pub struct Parsed {
+    pub functions: Map<Parts, (TypeName, usize, Access)>,
+    pub target_os: Set<String>,
     pub string_constants: Set<Parts>,
     pub conversions: Vec<Conversion>,
     pub factories: Vec<FactoryCall>,
@@ -239,13 +243,52 @@ fn string_value(m: &Meta) -> Option<String> {
     None
 }
 
-fn enabled(m: &Meta, features: &Set<String>) -> Option<bool> {
+#[derive(Clone, Copy)]
+struct Profile<'a> {
+    features: &'a Set<String>,
+    target_os: Option<&'a str>,
+}
+
+// Enumerate literals before pruning, including conditions nested inside
+// currently inactive modules. Unknown predicates remain unknown on replay.
+struct Targets<'a>(&'a mut Set<String>);
+impl Targets<'_> {
+    fn collect(&mut self, m: &Meta) {
+        if m.path().is_ident("target_os") {
+            if let Some(value) = string_value(m) {
+                self.0.insert(value);
+            }
+        } else if let Meta::List(args) = m {
+            if let Ok(nested) = args.parse_args_with(
+                syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                for arg in nested {
+                    self.collect(&arg);
+                }
+            }
+        }
+    }
+}
+impl<'s> Visit<'s> for Targets<'_> {
+    fn visit_attribute(&mut self, attr: &'s Attribute) {
+        if attr.path().is_ident("cfg") {
+            if let Ok(m) = attr.parse_args::<Meta>() {
+                self.collect(&m);
+            }
+        }
+    }
+}
+
+fn enabled(m: &Meta, features: Profile<'_>) -> Option<bool> {
     let p = m.path();
     if p.is_ident("test") {
         return Some(false);
     }
     if p.is_ident("feature") {
-        return Some(features.contains(&string_value(m)?));
+        return Some(features.features.contains(&string_value(m)?));
+    }
+    if p.is_ident("target_os") {
+        return Some(features.target_os? == string_value(m)?);
     }
     let Meta::List(args) = m else { return None };
     let nested = args
@@ -269,7 +312,7 @@ fn enabled(m: &Meta, features: &Set<String>) -> Option<bool> {
     result
 }
 
-fn inactive(attrs: &[Attribute], features: &Set<String>) -> bool {
+fn inactive(attrs: &[Attribute], features: Profile<'_>) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("test")
             || (a.path().is_ident("cfg")
@@ -280,7 +323,7 @@ fn inactive(attrs: &[Attribute], features: &Set<String>) -> bool {
     })
 }
 
-fn conditional(attrs: &[Attribute], features: &Set<String>) -> bool {
+fn conditional(attrs: &[Attribute], features: Profile<'_>) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("cfg_attr")
             || (a.path().is_ident("cfg")
@@ -294,10 +337,11 @@ fn conditional(attrs: &[Attribute], features: &Set<String>) -> bool {
 struct Collector<'a> {
     facts: Parsed,
     locals: Locals,
+    matched: Option<Receiver>,
     implementation: Option<(TypeName, usize)>,
     impl_count: usize,
     macro_depth: usize,
-    features: &'a Set<String>,
+    features: Profile<'a>,
     scope: Parts,
     block: usize,
     used: Set<(String, Usage)>,
@@ -470,11 +514,13 @@ impl Collector<'_> {
                 callable,
             });
         }
-        item.trait_.is_none().then_some((ty, id))
+        Some((ty, id))
     }
 
     fn function_body(&mut self, sig: &syn::Signature, body: &syn::Block, method: bool) {
         let saved = std::mem::take(&mut self.locals);
+        self.locals
+            .extend(self.bound.iter().cloned().map(|name| (name, None)));
         for input in &sig.inputs {
             match input {
                 syn::FnArg::Receiver(r) if method && r.colon_token.is_none() => {
@@ -482,14 +528,18 @@ impl Collector<'_> {
                         let mut receiver = Receiver::typed(ty.clone());
                         receiver.ty.borrow = super::receivers::Borrow::of(r);
                         receiver.same_impl = Some(*id);
-                        self.locals.insert("self".into(), receiver);
+                        self.locals.insert("self".into(), Some(receiver));
                     }
                 }
                 syn::FnArg::Typed(a) if !conditional(&a.attrs, self.features) => {
                     if let (Some(key), Some(ty)) =
                         (variable(&a.pat), self.receiver_scope().ty(&a.ty))
                     {
-                        self.locals.insert(key, Receiver::typed(ty));
+                        let mut value = Receiver::typed(ty);
+                        if mutable(&a.pat) {
+                            value.steps.push(Step::Bind(true));
+                        }
+                        self.locals.insert(key, Some(value));
                     }
                 }
                 _ => (),
@@ -875,7 +925,29 @@ impl<'s> Visit<'s> for Collector<'_> {
                 }
                 return;
             }
-            Item::Fn(v) => self.def(&v.sig.ident, &v.vis, "fn", &v.sig),
+            Item::Fn(v) => {
+                self.def(&v.sig.ident, &v.vis, "fn", &v.sig);
+                if self.block == 0
+                    && v.sig.asyncness.is_none()
+                    && v.sig.variadic.is_none()
+                    && v.sig.generics.params.is_empty()
+                    && !conditional(&v.attrs, self.features)
+                    && v.sig
+                        .inputs
+                        .iter()
+                        .all(|arg| matches!(arg,syn::FnArg::Typed(a) if a.attrs.is_empty()))
+                {
+                    if let syn::ReturnType::Type(_, out) = &v.sig.output {
+                        if let Some(output) = self.receiver_scope().ty(out) {
+                            let mut key = self.scope.clone();
+                            key.push(name(&v.sig.ident));
+                            self.facts
+                                .functions
+                                .insert(key, (output, v.sig.inputs.len(), (&v.vis).into()));
+                        }
+                    }
+                }
+            }
             Item::Struct(v) => {
                 self.nominal(&v.ident, &v.generics, Some(&v.fields));
                 let mut decl = v.clone();
@@ -1184,6 +1256,28 @@ impl<'s> Visit<'s> for Collector<'_> {
         self.locals = saved;
     }
 
+    fn visit_expr_let(&mut self, expr: &'s syn::ExprLet) {
+        let binding = success(
+            &expr.pat,
+            self.receiver_scope().receiver(&expr.expr, &self.locals),
+        );
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_expr(&expr.expr);
+        self.visit_pat(&expr.pat);
+        if let Some((id, value)) = binding {
+            self.locals.insert(id, Some(value));
+        }
+    }
+
+    fn visit_expr_match(&mut self, expr: &'s syn::ExprMatch) {
+        let source = self.receiver_scope().receiver(&expr.expr, &self.locals);
+        let saved = std::mem::replace(&mut self.matched, source);
+        visit::visit_expr_match(self, expr);
+        self.matched = saved;
+    }
+
     fn visit_arm(&mut self, arm: &'s syn::Arm) {
         if arm.attrs.iter().any(|a| {
             a.path().is_ident("cfg")
@@ -1201,7 +1295,17 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         let saved = self.locals.clone();
         if block == 0 {
-            visit::visit_arm(self, arm);
+            for attr in &arm.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_pat(&arm.pat);
+            if let Some((id, value)) = success(&arm.pat, self.matched.clone()) {
+                self.locals.insert(id, Some(value));
+            }
+            if let Some((_, guard)) = &arm.guard {
+                self.visit_expr(guard);
+            }
+            self.visit_expr(&arm.body);
             self.locals = saved;
             return;
         }
@@ -1217,7 +1321,8 @@ impl<'s> Visit<'s> for Collector<'_> {
             .map(|(id, _)| id.clone())
             .collect();
         let inherited = self.bound.clone();
-        self.locals.retain(|key, _| !bindings.contains(key));
+        self.locals
+            .extend(bindings.iter().cloned().map(|id| (id, None)));
         self.bound.extend(bindings.iter().cloned());
         if let Some((_, guard)) = &arm.guard {
             self.visit_expr(guard);
@@ -1231,7 +1336,7 @@ impl<'s> Visit<'s> for Collector<'_> {
     }
     fn visit_pat_ident(&mut self, p: &'s syn::PatIdent) {
         self.bound.insert(name(&p.ident));
-        self.locals.remove(&name(&p.ident));
+        self.locals.insert(name(&p.ident), None);
         visit::visit_pat_ident(self, p);
     }
     fn visit_type_param(&mut self, p: &'s syn::TypeParam) {
@@ -1271,7 +1376,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                 }
                 _ => scope.receiver(&local.init.as_ref()?.expr, &self.locals)?,
             };
-            Some((id, receiver))
+            Some((id, receiver.then(Step::Bind(mutable(&local.pat)))?))
         });
         // The new binding is not in scope in its own initializer.
         for attr in &local.attrs {
@@ -1282,7 +1387,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         self.visit_pat(&local.pat);
         if let Some((key, value)) = binding {
-            self.locals.insert(key, value);
+            self.locals.insert(key, Some(value));
         }
     }
 
@@ -1586,7 +1691,12 @@ impl<'s> Visit<'s> for Collector<'_> {
     }
 }
 
-pub fn parse(source: &str, features: &Set<String>, macro_policy: Option<Policy>) -> Parsed {
+pub fn parse(
+    source: &str,
+    features: &Set<String>,
+    macro_policy: Option<Policy>,
+    target_os: Option<&str>,
+) -> Parsed {
     let mut c = Collector {
         facts: Parsed {
             macro_policy,
@@ -1594,8 +1704,12 @@ pub fn parse(source: &str, features: &Set<String>, macro_policy: Option<Policy>)
             blocks: vec![Block::default()],
             ..Parsed::default()
         },
-        features,
+        features: Profile {
+            features,
+            target_os,
+        },
         locals: Map::new(),
+        matched: None,
         implementation: None,
         impl_count: 0,
         macro_depth: 0,
@@ -1611,6 +1725,9 @@ pub fn parse(source: &str, features: &Set<String>, macro_policy: Option<Policy>)
     };
     match syn::parse_file(source) {
         Ok(f) => {
+            if target_os.is_none() && source.contains("target_os") {
+                Targets(&mut c.facts.target_os).visit_file(&f);
+            }
             if !c.skip(&f.attrs, &f, f.span()) {
                 c.visit_file(&f)
             }

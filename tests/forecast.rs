@@ -1014,3 +1014,53 @@ fn only_the_moved_declarations_transfer_their_links() {
     assert_eq!(o["steps"][0]["projection"]["mode"], "declarations");
     assert_eq!(a["reviewed"], false);
 }
+
+#[test]
+fn target_os_requires_every_literal_and_the_remaining_branch() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    let platform = r#"
+#[cfg(target_os="linux")] pub fn run() {}
+#[cfg(any(target_os="macos",target_os="linux"))] pub fn one() {}
+#[cfg(not(any(target_os="macos",target_os="linux")))] pub fn other() {}
+fn unchanged(x:&str){ x.len(); }"#;
+    sample(&r.join("copy"), "use crate::b::B;");
+    for (extra, expected) in [
+        ("", "observed_match"),
+        (
+            "#[cfg(not(any(target_os=\"linux\",target_os=\"macos\")))] use crate::absent::T;",
+            "indeterminate",
+        ),
+        (
+            "#[cfg(target_os=\"macos\")] use crate::absent::T;",
+            "indeterminate",
+        ),
+        ("#[cfg(unix)] fn unknown(){}", "indeterminate"),
+    ] {
+        for side in ["base", "copy"] {
+            fs::write(
+                r.join(side).join("src/c.rs"),
+                format!("{platform}\n{extra}"),
+            )
+            .unwrap();
+        }
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        let v = compare(r, &["--fail-on-mismatch"], 1);
+        assert_eq!(v["status"], expected, "{extra}");
+        if extra.is_empty() {
+            let e = &v["coverage_evidence"];
+            assert_eq!(e["blockers"], json!([]));
+            assert_eq!(e["target_os_checks"].as_array().unwrap().len(), 3);
+            assert_eq!(e["target_os_checks"][2]["target_os"], J::Null);
+            assert!(
+                e["neutral_blockers"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("cfg_unknown"))
+            );
+            assert_eq!(v["observed"]["imports_complete"], false);
+        }
+    }
+}

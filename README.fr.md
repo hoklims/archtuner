@@ -106,6 +106,14 @@ Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` 
 
 Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
 
+## Méthodes Rust et variantes de plateforme en 0.11
+
+Dans `load()?.read()`, ArchTuner suit le type de succès déclaré par une fonction accessible, synchrone et non générique. Il reconnaît aussi les liaisons simples `Some(x)` et `Ok(x)` dans `if let` et `match`. Une variable mutable peut appeler une méthode qui exige `&mut self`. Dans une implémentation de trait, le type concret de `self` permet de retrouver ses méthodes propres.
+
+`resolved_method_calls` additionne `local_method_calls` et `standard_method_calls`. Seuls les appels locaux peuvent créer un lien entre fichiers du projet. Pour certaines opérations de synchronisation, de collection et de traitement de chaînes, d’options ou de résultats, ArchTuner vérifie le chemin du type standard, le nom de la méthode, le nombre d’arguments et l’emprunt. Cette attribution statique laisse de côté le typage des arguments, les macros arbitraires et les appels dynamiques.
+
+Quand les dernières conditions inconnues sont des `cfg(target_os = …)` dans des fichiers inchangés et que les autres incertitudes restent stables, `reconcile` peut rejouer la même intervention pour chaque système nommé (huit au maximum) et pour toutes les autres valeurs regroupées. Le champ `coverage_evidence.target_os_checks` liste les projections réussies, avec `null` pour ce dernier groupe. Chacune exige des imports complets, un graphe conforme et des incertitudes inchangées. La capture sans cible conserve ses limites et `neutral_blockers`. Le meilleur résultat de ce contrôle est `observed_match` (code strict 1). Ces projections ne compilent ni n’exécutent le projet sur ces systèmes.
+
 ## Retours de méthodes et déplacements en 0.10
 
 ```rust
@@ -121,7 +129,7 @@ Pour un port généré à partir d’un type autonome importé, ArchTuner examin
 
 Le champ `coverage_evidence.relocated` distingue les incertitudes de méthode déplacées avec la même implémentation des ajouts et retraits. Jusqu’à 30 correspondances sont décrites dans `relocation_examples`. Le changement de contexte reste bloquant. Le rejeu d’une archive 0.5 conserve sa prévision d’origine.
 
-## Vérifier une prévision sur une copie en 0.10
+## Vérifier une prévision sur une copie en 0.11
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 

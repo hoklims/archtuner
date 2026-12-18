@@ -2,7 +2,7 @@ use super::{
     cargo::{parent, relative, Package},
     fingerprint::digest,
     macro_args::Policy,
-    receivers::{Borrow, Step, TypeName},
+    receivers::{Borrow, Standard, Step, TypeName},
     syntax::{Access, Call, Kind, Method, Parsed, Parts, Reference, Symbol, Usage},
 };
 use serde_json::{json, Value};
@@ -939,7 +939,27 @@ pub(super) fn macro_policies(
     result
 }
 
+enum Destination<'a> {
+    Local(&'a str, Parts),
+    Standard,
+}
+
+enum ValueType<'a> {
+    Local(ReceiverType),
+    Library(Standard, Borrow, Option<(&'a str, &'a TypeName)>),
+}
+
+impl ValueType<'_> {
+    fn borrow(&mut self) -> &mut Borrow {
+        match self {
+            Self::Local(t) => &mut t.borrow,
+            Self::Library(_, b, _) => b,
+        }
+    }
+}
+
 struct ReceiverType {
+    mutable: bool,
     key: Parts,
     args: Option<Vec<Parts>>,
     borrow: Borrow,
@@ -964,8 +984,8 @@ struct Dispatch<'a> {
 }
 
 impl<'a> Dispatch<'a> {
-    fn reference_key(&self, file: &str, ty: &TypeName) -> Option<Parts> {
-        let (package, base) = &self.index.files[file];
+    fn scoped(&self, file: &str, ty: &TypeName) -> Option<Reference> {
+        let (package, _) = &self.index.files[file];
         let p = &self.packages[package];
         let reference = Reference {
             path: ty.segments.clone(),
@@ -989,6 +1009,13 @@ impl<'a> Dispatch<'a> {
             &self.globs[file],
         )
         .ok()?;
+        Some(scoped.into_owned())
+    }
+
+    fn reference_key(&self, file: &str, ty: &TypeName) -> Option<Parts> {
+        let (package, base) = &self.index.files[file];
+        let p = &self.packages[package];
+        let scoped = self.scoped(file, ty)?;
         let (_, mut key) = self
             .index
             .resolve(base, &scoped, p, self.packages, self.aliases)
@@ -1130,6 +1157,7 @@ impl<'a> Dispatch<'a> {
     fn typed(&self, file: &'a str, ty: &'a TypeName) -> Option<ReceiverType> {
         let (key, args) = self.type_key(file, ty)?;
         Some(ReceiverType {
+            mutable: false,
             key,
             args,
             borrow: ty.borrow,
@@ -1160,11 +1188,39 @@ impl<'a> Dispatch<'a> {
             return None;
         }
         let method = entry.method;
+        // On an owned value the shared autoref precedes the mutable one.
+        // Leave potential prelude trait calls unresolved in that case.
+        if ty.borrow == Borrow::Owned
+            && method.borrow == Borrow::Mutable
+            && matches!(
+                name,
+                "clone"
+                    | "to_owned"
+                    | "to_string"
+                    | "as_ref"
+                    | "eq"
+                    | "ne"
+                    | "cmp"
+                    | "partial_cmp"
+                    | "lt"
+                    | "le"
+                    | "gt"
+                    | "ge"
+                    | "into_iter"
+                    | "into"
+                    | "try_into"
+            )
+        {
+            return None;
+        }
         let same_impl = entry.file == file && ty.same_impl == Some(method.implementation);
         if !method.callable
             || method.factory != factory
             || method.args != arity
-            || (!factory && method.borrow != Borrow::Shared && method.borrow != ty.borrow)
+            || (!factory
+                && method.borrow != Borrow::Shared
+                && method.borrow != ty.borrow
+                && !(method.borrow == Borrow::Mutable && ty.borrow == Borrow::Owned && ty.mutable))
             || (!same_impl
                 && !method.uniform
                 && (method.restricted || ty.args.is_none() || ty.args != entry.arguments))
@@ -1175,21 +1231,116 @@ impl<'a> Dispatch<'a> {
         visible(method.access, &namespace, source).then_some(entry)
     }
 
-    fn returned(&self, mut ty: ReceiverType, entry: &Provider<'a>) -> Option<ReceiverType> {
-        match entry.method.output.as_ref()? {
-            super::syntax::Output::This(borrow) => {
-                ty.borrow = *borrow;
-                Some(ty)
+    fn standard(&self, file: &str, ty: &TypeName) -> Option<Standard> {
+        let (package, base) = &self.index.files[file];
+        let p = &self.packages[package];
+        let scope = joined(base, &ty.scope);
+        let mut r = self.scoped(file, ty)?;
+        let first = r.path.first()?;
+        if !r.absolute {
+            let mut matching = self.facts[file].refs.iter().filter(|x| {
+                x.kind == "import"
+                    && x.block == 0
+                    && x.scope == ty.scope
+                    && x.alias.as_ref() == Some(first)
+            });
+            if let Some(binding) = matching.next() {
+                if matching.next().is_some() {
+                    return None;
+                }
+                r.absolute = binding.absolute;
+                r.path.splice(..1, binding.path.iter().cloned());
             }
-            super::syntax::Output::Named(out) => self.typed(entry.file, out),
+        }
+        let root = r.path.first()?;
+        let key = joined(&scope, std::slice::from_ref(root));
+        if p.shadowed_crates.contains(root)
+            || p.local.contains_key(root)
+            || (root == "std" && self.index.no_std.contains(&base[0]))
+            || (!r.absolute
+                && (self.index.opaque_globs.contains(&scope)
+                    || self.index.glob_sources.contains_key(&scope)
+                    || self.index.explicit.contains(&key)
+                    || self.index.symbols.contains_key(&key)
+                    || self.index.owners.contains_key(&key)
+                    || self.index.externals.contains_key(&key)
+                    || self.aliases.contains_key(&key)))
+        {
+            return None;
+        }
+        if r.path.len() == 1 && (r.absolute || !self.index.prelude(&scope, root, &p.edition)) {
+            return None;
+        }
+        Standard::path(&r.path.join("::"))
+    }
+
+    fn value(&self, mut file: &'a str, mut ty: &'a TypeName) -> Option<ValueType<'a>> {
+        if let Some(t) = self.typed(file, ty) {
+            return Some(ValueType::Local(t));
+        }
+        let mut seen = Set::new();
+        let mut borrow = ty.borrow;
+        loop {
+            if let Some(api) = self.standard(file, ty) {
+                let first = ty
+                    .arguments
+                    .as_ref()
+                    .and_then(|a| a.first())
+                    .or(ty.first_only.as_deref());
+                return Some(ValueType::Library(api, borrow, first.map(|t| (file, t))));
+            }
+            if !ty.arguments.as_ref().is_some_and(Vec::is_empty) {
+                return None;
+            }
+            let key = self.reference_key(file, ty)?;
+            let (owner, local) = self.local(&key)?;
+            ty = self.facts[owner].type_aliases.get(local)?;
+            if !seen.insert(key) {
+                return None;
+            }
+            file = owner;
+            if borrow == Borrow::Owned {
+                borrow = ty.borrow;
+            }
         }
     }
 
-    fn resolve(&self, file: &'a str, call: &'a Call) -> Option<(&'a str, Parts)> {
+    fn returned(&self, mut ty: ReceiverType, entry: &Provider<'a>) -> Option<ValueType<'a>> {
+        match entry.method.output.as_ref()? {
+            super::syntax::Output::This(borrow) => {
+                ty.borrow = *borrow;
+                ty.mutable = false;
+                Some(ValueType::Local(ty))
+            }
+            super::syntax::Output::Named(out) => self.value(entry.file, out),
+        }
+    }
+
+    fn function(
+        &self,
+        file: &str,
+        ty: &TypeName,
+        arity: usize,
+        source: &Parts,
+    ) -> Option<ValueType<'a>> {
+        let key = self.reference_key(file, ty)?;
+        if !matches!(self.index.symbols.get(&key)?.kind, Kind::Value) {
+            return None;
+        }
+        let (owner, local) = self.local(&key)?;
+        let (out, n, access) = self.facts[owner].functions.get(local)?;
+        if *n != arity || !visible(*access, &key[..key.len() - 1], source) {
+            return None;
+        }
+        self.value(owner, out)
+    }
+
+    fn resolve(&self, file: &'a str, call: &'a Call) -> Option<Destination<'a>> {
         let receiver = call.receiver.as_ref()?;
         let source = joined(&self.index.files[file].1, &call.scope);
-        let mut ty = match self.typed(file, &receiver.ty) {
-            Some(mut ty) => {
+        let clash = |name: &str| self.traits.contains(&(source[0].as_str(), name));
+        let mut ty = match self.value(file, &receiver.ty) {
+            Some(ValueType::Local(mut ty)) => {
                 if receiver.constructor.is_some()
                     && !matches!(self.index.symbols.get(&ty.key)?.kind, Kind::Constructor)
                 {
@@ -1216,51 +1367,137 @@ impl<'a> Dispatch<'a> {
                     }
                     ty.args = Some(concrete.clone());
                 }
-                ty
+                ValueType::Local(ty)
             }
+            Some(lib) if receiver.constructor.is_none() => lib,
+            Some(_) => return None,
             None => {
                 let (arity, prefix) = receiver.constructor.as_ref()?;
-                let initial = self.typed(file, prefix.as_ref()?)?;
-                let ctor = self.lookup(
-                    &initial,
-                    receiver.ty.segments.last()?,
-                    *arity,
-                    true,
-                    file,
-                    &source,
-                )?;
-                self.returned(initial, ctor)?
+                if let Some(result) = self.function(file, &receiver.ty, *arity, &source) {
+                    result
+                } else {
+                    let name = receiver.ty.segments.last()?;
+                    match self.value(file, prefix.as_ref()?)? {
+                        ValueType::Local(initial) => {
+                            let ctor = self.lookup(&initial, name, *arity, true, file, &source)?;
+                            self.returned(initial, ctor)?
+                        }
+                        value @ ValueType::Library(api, _, _) if api.constructs(name, *arity) => {
+                            value
+                        }
+                        _ => return None,
+                    }
+                }
             }
         };
         // Nested calls have their own Call records and are counted once.
         // Walking their signatures here only propagates the receiver type.
+        let mut mutable = false;
+        // A borrowed projection restricts mutation without turning an owned
+        // field into a reference. Only consume an actual reference once.
+        let mut reference = *ty.borrow() != Borrow::Owned;
         for step in &receiver.steps {
             match step {
+                Step::Bind(binding) => mutable = *binding,
+                Step::Deref => {
+                    // Only built-in reference dereference, never user-defined Deref.
+                    if !reference {
+                        return None;
+                    }
+                    reference = false;
+                }
                 Step::Borrow(borrow) => {
-                    if ty.borrow != Borrow::Shared {
-                        ty.borrow = *borrow;
+                    reference = true;
+                    let b = ty.borrow();
+                    if *b != Borrow::Shared {
+                        *b = *borrow;
                     }
                 }
                 Step::Field(field) => {
-                    let (owner, local) = self.local(&ty.key)?;
+                    let ValueType::Local(parent) = ty else {
+                        return None;
+                    };
+                    let (owner, local) = self.local(&parent.key)?;
                     let (child, access) = self.facts[owner].nominals.get(local)?.get(field)?;
-                    if !visible(*access, &ty.key[..ty.key.len() - 1], &source) {
+                    if !visible(*access, &parent.key[..parent.key.len() - 1], &source) {
                         return None;
                     }
-                    let mut next = self.typed(owner, child)?;
-                    if ty.borrow == Borrow::Shared || next.borrow == Borrow::Owned {
-                        next.borrow = ty.borrow;
+                    ty = self.value(owner, child)?;
+                    reference = *ty.borrow() != Borrow::Owned;
+                    if parent.borrow == Borrow::Shared || *ty.borrow() == Borrow::Owned {
+                        *ty.borrow() = parent.borrow;
                     }
-                    ty = next;
+                }
+                Step::Success(pattern) => {
+                    let ValueType::Library(api, borrow, Some((owner, payload))) = ty else {
+                        return None;
+                    };
+                    let expected = match api {
+                        Standard::Option => "Some",
+                        Standard::Result => "Ok",
+                        _ => return None,
+                    };
+                    if pattern.as_ref().is_some_and(|id| id != expected)
+                        || (pattern.is_none() && borrow != Borrow::Owned)
+                    {
+                        return None;
+                    }
+                    ty = self.value(owner, payload)?;
+                    if borrow != Borrow::Owned {
+                        *ty.borrow() = borrow;
+                    }
+                    reference = *ty.borrow() != Borrow::Owned;
+                    mutable = false;
                 }
                 Step::Method(name, arity) => {
-                    let previous = self.lookup(&ty, name, *arity, false, file, &source)?;
-                    ty = self.returned(ty, previous)?;
+                    ty = match ty {
+                        ValueType::Local(mut t) => {
+                            t.mutable = mutable;
+                            let previous = self.lookup(&t, name, *arity, false, file, &source)?;
+                            self.returned(t, previous)?
+                        }
+                        ValueType::Library(api, b, payload)
+                            if !clash(name) && api.accepts(name, *arity, b, mutable) =>
+                        {
+                            match api {
+                                Standard::Mutex | Standard::Condvar
+                                    if matches!(name.as_str(), "wait" | "lock" | "try_lock") =>
+                                {
+                                    ValueType::Library(Standard::Result, Borrow::Owned, None)
+                                }
+                                Standard::Result | Standard::Option
+                                    if matches!(
+                                        name.as_str(),
+                                        "unwrap"
+                                            | "expect"
+                                            | "unwrap_or"
+                                            | "unwrap_or_else"
+                                            | "unwrap_or_default"
+                                    ) =>
+                                {
+                                    let (owner, out) = payload?;
+                                    self.value(owner, out)?
+                                }
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    };
+                    reference = *ty.borrow() != Borrow::Owned;
+                    mutable = false;
                 }
             }
         }
-        let method = self.lookup(&ty, &call.name, call.args, false, file, &source)?;
-        Some((method.file, ty.key))
+        match ty {
+            ValueType::Local(mut t) => {
+                t.mutable = mutable;
+                let method = self.lookup(&t, &call.name, call.args, false, file, &source)?;
+                Some(Destination::Local(method.file, t.key))
+            }
+            ValueType::Library(api, b, _) => (!clash(&call.name)
+                && api.accepts(&call.name, call.args, b, mutable))
+            .then_some(Destination::Standard),
+        }
     }
 }
 
@@ -1506,6 +1743,7 @@ pub(super) fn project(
     let mut method_calls = 0;
     let mut impl_sites = Map::<String, Map<String, Set<String>>>::new();
     let mut resolved_method_calls = 0;
+    let mut standard_method_calls = 0;
     let mut macro_calls = 0;
     let mut analyzed_macro_calls = 0;
     let mut method_keys = Map::<(&str, usize), Vec<String>>::new();
@@ -1539,7 +1777,7 @@ pub(super) fn project(
         };
         for call in &parsed.calls {
             method_calls += 1;
-            let Some((provider, key)) = dispatch.resolve(file, call) else {
+            let Some(dest) = dispatch.resolve(file, call) else {
                 if let Some(name) = &call.enclosing_type {
                     impl_sites
                         .entry(mapping[file].clone())
@@ -1556,7 +1794,10 @@ pub(super) fn project(
                 continue;
             };
             resolved_method_calls += 1;
-            record(provider, &key, "method", call.line);
+            match dest {
+                Destination::Local(provider, key) => record(provider, &key, "method", call.line),
+                Destination::Standard => standard_method_calls += 1,
+            }
         }
         for f in &parsed.factories {
             let Some(ty) = dispatch.typed(file, &f.owner) else {
@@ -1658,6 +1899,7 @@ pub(super) fn project(
     } else {
         json!({"items":unresolved})
     };
+    let targets: Set<_> = facts.values().flat_map(|f| &f.target_os).collect();
     let revision = digest(serde_json::to_vec(&files).map_err(|_| "Empreintes invalides")?);
     Ok(json!({
         "graph":{
@@ -1668,7 +1910,7 @@ pub(super) fn project(
             "fileModules":mapping,"modules":modules,"edges":arcs,"unresolved":unknown
         },
         "files":files,"public_api":signatures,"relocation":relocation,
-        "uncertainty":{"keys":site_keys,"macro_definitions":definitions,"macro_imports":macro_imports,"contexts":index.files},
+        "uncertainty":{"target_os":targets,"keys":site_keys,"macro_definitions":definitions,"macro_imports":macro_imports,"contexts":index.files},
         "coverage":{"profile":"syn-rust-local-default-v1","complete":complete,
             "syntax_complete":syntax_complete,"semantic_complete":false,
             "imports_complete":syntax_complete && import_limits.is_empty() && unknown_imports==0,
@@ -1677,6 +1919,8 @@ pub(super) fn project(
             "confirmed_imports":resolved,"confirmed_import_edges":import_edges,
             "unresolved_imports":unknown_imports,"external_imports":external,
             "method_calls":method_calls,"resolved_method_calls":resolved_method_calls,
+            "local_method_calls":resolved_method_calls-standard_method_calls,
+            "standard_method_calls":standard_method_calls,
             "unresolved_method_calls":method_calls-resolved_method_calls,
             "macro_calls":macro_calls,"analyzed_macro_calls":analyzed_macro_calls,
             "opaque_macro_calls":macro_calls-analyzed_macro_calls,

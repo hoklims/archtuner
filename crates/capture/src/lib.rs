@@ -91,10 +91,19 @@ pub fn capture(root: &Path) -> Result<Value, String> {
     CaptureCache::default().capture(root)
 }
 
+/// Independent syntax projection. Never reuse neutral cache entries here.
+pub fn capture_for_target_os(root: &Path, target_os: &str) -> Result<Value, String> {
+    CaptureCache::default().capture_profile(root, Some(target_os))
+}
+
 impl CaptureCache {
     /// Le cache garde les faits locaux indexés par empreinte et options.
     /// La résolution globale est reconstruite pour chaque instantané.
     pub fn capture(&mut self, root: &Path) -> Result<Value, String> {
+        self.capture_profile(root, None)
+    }
+
+    fn capture_profile(&mut self, root: &Path, target_os: Option<&str>) -> Result<Value, String> {
         if !root
             .join("Cargo.toml")
             .try_exists()
@@ -130,7 +139,7 @@ impl CaptureCache {
                 reused.insert(file.clone());
             } else {
                 let parsed = match std::str::from_utf8(bytes) {
-                    Ok(src) => syntax::parse(src, &f, None),
+                    Ok(src) => syntax::parse(src, &f, None, target_os),
                     Err(_) => Parsed {
                         gaps: vec![(1, "parse_error")],
                         ..Parsed::default()
@@ -156,7 +165,7 @@ impl CaptureCache {
             if parsed.macro_policy.as_ref() != Some(&policy) {
                 let src =
                     std::str::from_utf8(&inv.rust[&file]).map_err(|_| "Invalid Rust input")?;
-                *parsed = syntax::parse(src, features, Some(policy));
+                *parsed = syntax::parse(src, features, Some(policy), target_os);
                 if reused.contains(&file) {
                     self.reused_files -= 1;
                     self.parsed_files += 1;
