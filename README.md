@@ -105,7 +105,7 @@ The alias above stays inside `read`. A direct path like `crate::catalog::Product
 
 For Rust, `scan --json` and `check --json` report `block_imports`, `unresolved_block_imports`, `qualified_paths` and `unresolved_paths`. Block imports are a subset of imports. Qualified paths are counted separately. `path_issues` lists up to five locations. The reconciliation report includes the candidate counters under `observed`. Strict checking still requires complete imports. With `reconcile --fail-on-mismatch`, only a complete match succeeds.
 
-## Rust methods and macros in 0.9
+## Rust methods and macros
 
 ```rust
 use crate::domain::Gauge;
@@ -128,7 +128,22 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
-## Check a refactoring forecast against a copy (0.9)
+## Return types and moved implementations in 0.10
+
+```rust
+let meter = Meter::new();
+let value = meter.read().value();
+```
+
+The type, its constructor and its methods can live in separate files. The `factory` context identifies the provider of a recognized associated function. The `method` context identifies the provider of an attributed method call. Capture follows explicit local and `Self` return types, including references, and successive fields. Propagation stops at an uncertain step or after 32 steps.
+
+For `let x: Container<_> = TEXT.parse()?;`, a string literal or a local literal constant and a unique active implementation of `std::str::FromStr` or `core::str::FromStr` can establish the type arguments. The standard call on the string may remain unresolved. Unconstrained implementations over distinct generic parameters can apply uniformly. A method name alone never selects a specialization.
+
+For a generated port based on a single imported, self-contained type, the forecast can model moving its implementation with the type. Identified calls follow the port. Imports that still use the original facade keep their dependency. Call-only links are separate from imports. A port leaving the endpoints in the same cycle is excluded with `port_cycle_remains` and remains available through `reconcile --action ID` for review.
+
+The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
+
+## Check a refactoring forecast against a copy (0.10)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 
@@ -147,7 +162,7 @@ The command reports the original, predicted and observed graphs in `delta/reconc
 - Select a one-based `--option N` or the first operation’s `--action ID`. A projected but rejected extraction is inspectable by ID. With neither selector, the chosen intervention is used. If keeping wins, specify a selector.
 - The default compares just the first step. Pass `--full-plan` to apply the entire ordered sequence to the model. The candidate itself is only read.
 - A fresh report is bound to the engine build, source inventory and recorded decision. This detects accidental mixing of files. It does not authenticate the author. A saved 0.5 report requires `--legacy-v05` and matching original sources. Legacy reports cannot produce a conclusive match.
-- Regenerate forecasts from 0.6 through 0.8 with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
+- Regenerate forecasts from 0.6 through 0.9 with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
 
 | Status | Meaning | Exit with `--fail-on-mismatch` |
 |---|---|---:|

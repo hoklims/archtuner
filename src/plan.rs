@@ -7,12 +7,98 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
+/// Project the explicit hypothesis that a single imported type and its
+/// inherent implementation move together. Other clients can continue
+/// importing through the original facade without editing their files.
+fn port_clients(raw: &J, a: &mut Action, port: &str) -> Option<J> {
+    let [client, provider] = a.targets.as_slice() else {
+        return None;
+    };
+    let facts = &raw["relocation"];
+    let mut imports = facts[client]["imports"]
+        .as_array()?
+        .iter()
+        .filter(|b| b["to"] == *provider);
+    let binding = imports.next()?;
+    if imports.next().is_some() || binding["owned_type"] != true || !binding["local"].is_string() {
+        return None;
+    }
+    let name = binding["symbol"].as_str()?;
+    let data = &facts[provider];
+    let item = &data["items"][name];
+    // This hypothesis covers self-contained data. A local field type
+    // would require a separate transfer of its outgoing dependencies.
+    if item["opaque"] != false || data["wildcard"] == true || !item["paths"].as_object()?.is_empty()
+    {
+        return None;
+    }
+    for used in item["uses"].as_array()?.iter().filter_map(J::as_str) {
+        if data["items"][used].is_object()
+            || data["imports"]
+                .as_array()?
+                .iter()
+                .any(|b| b["local"] == used)
+            || data["unknown"].as_array()?.iter().any(|id| id == used)
+        {
+            return None;
+        }
+    }
+    let clients = facts[provider]["method_clients"][name].as_object()?;
+    let edges = raw["graph"]["edges"].as_array()?;
+    let pair = |from: &str| {
+        edges
+            .iter()
+            .find(|e| e["from"] == from && e["to"] == *provider)
+    };
+    let primary = pair(client)?;
+    if primary["weight"].as_u64()?
+        != clients
+            .get(client)
+            .and_then(J::as_u64)
+            .unwrap_or(0)
+            .checked_add(1)?
+    {
+        return None;
+    }
+    let mut counts = Map::new();
+    let mut remove = Vec::new();
+    for (from, n) in clients {
+        if from == client || from == provider {
+            continue;
+        }
+        let weight = pair(from)?["weight"].as_u64()?;
+        let count = n.as_u64()?;
+        if count == 0 || count > weight {
+            return None;
+        }
+        counts.insert(from.clone(), count);
+        if count == weight {
+            remove.push((from.clone(), provider.clone()));
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    a.method_edges = counts
+        .keys()
+        .map(|from| (from.clone(), port.to_owned()))
+        .collect();
+    a.add_edges.extend_from_slice(&a.method_edges);
+    a.remove_edges.extend(remove);
+    a.evidence
+        .push("move_type_and_inherent_implementation".into());
+    Some(
+        json!({"mode":"port","symbol":name,"method_clients":counts.keys().collect::<Vec<_>>(),"method_counts":counts}),
+    )
+}
+
 fn available(
     raw: &J,
     base: &Graph,
     c: &Config,
     mode: &str,
     only_ticket: bool,
+    ports: &mut Map<String, J>,
 ) -> R<(Vec<Action>, usize)> {
     let mut out = c.cat.actions.clone();
     let mut omitted = 0;
@@ -119,7 +205,7 @@ fn available(
             }
             let port = format!("port_{suffix}");
             let file = format!("src/{port}.rs");
-            out.push(Action {
+            let mut action = Action {
                 id: format!("invert_{port}"),
                 kind: "introduce_port".into(),
                 subject: b.clone(),
@@ -128,10 +214,18 @@ fn available(
                 files: vec![base.first_file(a), base.first_file(b), file.clone()],
                 create: Map::from([(port.clone(), file)]),
                 remove_edges: vec![(a.clone(), b.clone())],
-                add_edges: vec![(a.clone(), port.clone()), (b.clone(), port)],
+                add_edges: vec![(a.clone(), port.clone()), (b.clone(), port.clone())],
                 evidence: vec!["cycle_confirmed".into(), "contract_requires_review".into()],
                 ..Action::default()
-            });
+            };
+            if let Some(details) = port_clients(raw, &mut action, &port) {
+                if action.add_edges.len() + action.remove_edges.len() > 99 {
+                    omitted += 1;
+                    continue;
+                }
+                ports.insert(action.id.clone(), details);
+            }
+            out.push(action);
             if out.len() > 512 {
                 return Err("LIMIT_EXCEEDED: narrow the catalogue or disable discovery".into());
             }
@@ -140,7 +234,7 @@ fn available(
         if c.p.operators.iter().any(|op| op == "split_module") {
             let mut candidates = shared::candidates(raw, base, c.cat.discovery_cost_min);
             let room = 512usize.saturating_sub(out.len());
-            omitted = candidates.len().saturating_sub(room);
+            omitted += candidates.len().saturating_sub(room);
             candidates.truncate(room);
             out.splice(c.cat.actions.len()..c.cat.actions.len(), candidates);
         }
@@ -457,8 +551,9 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
                 .iter()
                 .all(|row| row.frequency.get(s).is_some_and(|freq| *freq > 0))
         });
-    let (mut ops, omitted) = available(raw, &base, c, mode, ticket)?;
-    let projections = shared::refine(
+    let mut ports = Map::new();
+    let (mut ops, omitted) = available(raw, &base, c, mode, ticket, &mut ports)?;
+    let mut projections = shared::refine(
         raw,
         &base,
         &mut ops,
@@ -466,6 +561,28 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             .as_u64()
             .unwrap_or(0) as usize,
     );
+    ops.retain(|a| {
+        if a.method_edges.is_empty() {
+            return true;
+        }
+        let Some(details) = ports.remove(&a.id) else {
+            return true;
+        };
+        let Some(predicted) = base.apply(a) else {
+            return false;
+        };
+        let (from, to) = (&a.targets[0], &a.targets[1]);
+        if path(&predicted.edges, from, to) && path(&predicted.edges, to, from) {
+            let n = predicted.stats().iter().filter(|s| s.cycle).count();
+            projections.excluded.push(
+                json!({"id":a.id,"subject":a.subject,"reason":"port_cycle_remains",
+                "actions":[a],"projection":details,"cycle_modules":n}),
+            );
+            return false;
+        }
+        projections.details.insert(a.id.clone(), details);
+        true
+    });
     let domain_id = hash(
         "domain",
         &json!([c.f.domain_id, mode, c.p.depth, c.p.radius, &ops]),

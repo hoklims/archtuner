@@ -116,6 +116,10 @@ pub struct Action {
     pub savings: Map<String, i64>,
     pub remove_edges: Vec<(String, String)>,
     pub add_edges: Vec<(String, String)>,
+    /// Generated projections can add or retain a dependency for calls
+    /// without requiring an import from the original caller.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub method_edges: Vec<(String, String)>,
     pub create: Map<String, String>,
     pub retire: Vec<String>,
     pub requires: Vec<String>,
@@ -381,6 +385,7 @@ impl Config {
         let mut action_ids = Set::new();
         for a in &cat.actions {
             if (a.kind == "merge_modules" && (a.targets.len() != 1 || a.retire.is_empty()))
+                || !a.method_edges.is_empty()
                 || !ident(&a.id)
                 || a.id.starts_with("generated.")
                 || (!a.group.is_empty() && !ident(&a.group))
@@ -584,6 +589,30 @@ impl Graph {
         scope
     }
     pub fn apply(&self, a: &Action) -> Option<Self> {
+        if a.method_edges.iter().any(|e| {
+            if a.reviewed || a.remove_edges.contains(e) {
+                return true;
+            }
+            match a.kind.as_str() {
+                "introduce_port" => {
+                    !a.add_edges.contains(e)
+                        || !a.create.contains_key(&e.1)
+                        || a.targets.contains(&e.0)
+                }
+                "split_module" => {
+                    !a.id.starts_with("generated.split.")
+                        || e.1 != a.subject
+                        || !self.imports.contains(e)
+                        || !a
+                            .add_edges
+                            .iter()
+                            .any(|(caller, target)| *caller == e.0 && a.create.contains_key(target))
+                }
+                _ => true,
+            }
+        }) {
+            return None;
+        }
         let mut n = self.clone();
         for (k, v) in &a.create {
             if !n.nodes.insert(k.clone()) || n.owners.insert(v.clone(), k.clone()).is_some() {
@@ -601,6 +630,9 @@ impl Graph {
                 return None;
             }
             n.imports.insert(e.clone());
+        }
+        for edge in &a.method_edges {
+            n.imports.remove(edge);
         }
         for k in &a.retire {
             if n.edges.iter().any(|(i, j)| i == k || j == k) || !n.nodes.remove(k) {
@@ -640,7 +672,17 @@ impl Graph {
                 )
             })
             .collect();
-        g["edges"]=J::Array(self.edges.iter().map(|(a,b)|old.get(&(a.as_str(),b.as_str())).map(|e|(*e).clone()).unwrap_or_else(||json!({"from":a,"to":b,"weight":1,"kinds":{"projected":1},"evidence":[{"file":self.first_file(a),"line":1,"to":self.first_file(b),"contexts":["simulation"]}]}))).collect());
+        g["edges"]=J::Array(self.edges.iter().map(|pair|{
+            let (a,b)=pair;
+            let imported=self.imports.contains(pair);
+            if let Some(edge) = old.get(&(a.as_str(),b.as_str()))
+                && (edge["kinds"]["import"].as_u64().unwrap_or(0)>0)==imported {
+                return (*edge).clone();
+            }
+            let kind=if imported {"import"} else {"projected"};
+            json!({"from":a,"to":b,"weight":1,"kinds":{(kind):1},
+                "evidence":[{"file":self.first_file(a),"line":1,"to":self.first_file(b),"contexts":["simulation"]}]})
+        }).collect());
         g["repository"]["projection"] = json!("simulation");
         g
     }

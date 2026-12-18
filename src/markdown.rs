@@ -50,6 +50,9 @@ fn reasons(items: &J) -> String {
 
 fn projection(out: &mut String, p: &J) {
     match p["mode"].as_str() {
+        Some("port")=>{
+            writeln!(out,"  - Hypothèse · déplacer {} et son implémentation dans le nouveau module. Clients dont les appels suivraient ce déplacement · {}.",code(p["symbol"].as_str().unwrap_or("?")),reasons(&p["method_clients"])).unwrap();
+        }
         Some("graph_only") => out.push_str("  - Hypothèse structurelle. Vérifier les dépendances des symboles avant le déplacement.\n"),
         Some("reviewed_catalog") => out.push_str("  - Liens déclarés dans le catalogue revu.\n"),
         Some("declarations" | "parameterized")=>{
@@ -177,6 +180,9 @@ pub(crate) fn recommendations(report: &J) -> String {
         for item in excluded.iter().take(12) {
             let reason = match item["reason"].as_str() {
                 Some("would_expand_cycle") => "Le nombre de modules en cycle augmenterait.",
+                Some("port_cycle_remains") => {
+                    "Le port laisserait les deux modules dans un même cycle."
+                }
                 Some("method_dependencies_remain") => {
                     "Les appels de méthode conservent des liens avec le module initial et le nombre de modules en cycle ne baisse pas."
                 }

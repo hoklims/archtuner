@@ -35,7 +35,7 @@ fn summary(v: &J) -> String {
     )
     .unwrap();
     if v["excluded"] == true {
-        s.push_str("Cette extraction a été écartée de la recherche.\n\n");
+        s.push_str("Cette intervention a été écartée de la recherche.\n\n");
     }
     s.push_str("| Mesure | Avant | Prévu | Observé |\n|---|---:|---:|---:|\n");
     for (name, k) in [
@@ -71,12 +71,22 @@ fn summary(v: &J) -> String {
     if !list(&v["limitations"]).is_empty() {
         writeln!(
             s,
-            "\nSites d’incertitude comparables · {} stables, {} ajoutés, {} retirés.",
-            evidence["stable"], evidence["added"], evidence["removed"]
+            "\nSites d’incertitude · stables {} · déplacés {} · ajouts {} · retraits {}.",
+            evidence["stable"], evidence["relocated"], evidence["added"], evidence["removed"]
         )
         .unwrap();
         for b in list(&evidence["blockers"]) {
             writeln!(s, "\n- Limite bloquante · {}", code(text(b))).unwrap();
+        }
+        for item in list(&evidence["relocation_examples"]).iter().take(10) {
+            writeln!(
+                s,
+                "- Déplacement de {} · {} → {}",
+                code(text(&item["symbol"])),
+                code(&format!("{}:{}", text(&item["from"]), item["from_line"])),
+                code(&format!("{}:{}", text(&item["file"]), item["line"]))
+            )
+            .unwrap();
         }
         for item in list(&evidence["examples"]).iter().take(10) {
             writeln!(

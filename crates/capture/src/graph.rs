@@ -2,7 +2,7 @@ use super::{
     cargo::{parent, relative, Package},
     fingerprint::digest,
     macro_args::Policy,
-    receivers::TypeName,
+    receivers::{Borrow, Step, TypeName},
     syntax::{Access, Call, Kind, Method, Parsed, Parts, Reference, Symbol, Usage},
 };
 use serde_json::{json, Value};
@@ -939,6 +939,13 @@ pub(super) fn macro_policies(
     result
 }
 
+struct ReceiverType {
+    key: Parts,
+    args: Option<Vec<Parts>>,
+    borrow: Borrow,
+    same_impl: Option<usize>,
+}
+
 struct Provider<'a> {
     file: &'a str,
     method: &'a Method,
@@ -951,7 +958,8 @@ struct Dispatch<'a> {
     aliases: &'a Aliases,
     packages: &'a Map<String, Package>,
     globs: &'a Map<&'a str, BlockGlobs<'a>>,
-    providers: Map<(Parts, String), Option<Provider<'a>>>,
+    providers: Map<(Parts, String), Vec<Provider<'a>>>,
+    conversions: Map<Parts, Option<Vec<Parts>>>,
     traits: Set<(&'a str, &'a str)>,
 }
 
@@ -1033,11 +1041,72 @@ impl<'a> Dispatch<'a> {
         Some((owner, &key[base.len()..]))
     }
 
+    fn standard_conversion(&self, file: &str, conversion: &super::syntax::Conversion) -> bool {
+        let (package, base) = &self.index.files[file];
+        let p = &self.packages[package];
+        let scope = &conversion.owner.scope;
+        let (path, absolute) = if let [alias] = conversion.path.as_slice() {
+            if conversion.absolute {
+                return false;
+            }
+            let mut matching = self.facts[file].refs.iter().filter(|r| {
+                r.kind == "import"
+                    && r.block == 0
+                    && &r.scope == scope
+                    && r.alias.as_ref() == Some(alias)
+            });
+            let Some(r) = matching.next() else {
+                return false;
+            };
+            if matching.next().is_some() {
+                return false;
+            }
+            (&r.path, r.absolute)
+        } else {
+            (&conversion.path, conversion.absolute)
+        };
+        let [root, namespace, trait_name] = path.as_slice() else {
+            return false;
+        };
+        let full = joined(base, scope);
+        let mut prefix = full.clone();
+        prefix.push(root.clone());
+        matches!(root.as_str(), "core" | "std")
+            && namespace == "str"
+            && trait_name == "FromStr"
+            && !p.local.contains_key(root)
+            && !p.shadowed_crates.contains(root)
+            && !self.index.externals.contains_key(&prefix)
+            && (absolute
+                || (!self.index.owners.contains_key(&prefix)
+                    && !self.aliases.contains_key(&prefix)
+                    && !self.index.opaque_globs.contains(&full)))
+    }
+
     fn collect(&mut self) {
         for (file, (_, base)) in &self.index.files {
             let parsed = self.facts[file];
             for name in &parsed.traits {
                 self.traits.insert((&base[0], name));
+            }
+            for conversion in &parsed.conversions {
+                let Some((key, args)) = self.type_key(file, &conversion.owner) else {
+                    continue;
+                };
+                if key.first() != base.first() {
+                    continue;
+                }
+                let concrete = args.filter(|args| {
+                    !args.is_empty()
+                        && conversion.eligible
+                        && self.standard_conversion(file, conversion)
+                });
+                // Even an ambiguous or conditional competitor prevents the
+                // inference. A method name cannot select a specialization.
+                self.conversions
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(concrete);
             }
             for method in &parsed.methods {
                 let Some((key, arguments)) = self.type_key(file, &method.owner) else {
@@ -1046,81 +1115,152 @@ impl<'a> Dispatch<'a> {
                 if key.first() != base.first() {
                     continue;
                 }
-                let provider = method.callable.then_some(Provider {
-                    file,
-                    method,
-                    arguments,
-                });
                 self.providers
                     .entry((key, method.name.clone()))
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(provider);
+                    .or_default()
+                    .push(Provider {
+                        file,
+                        method,
+                        arguments,
+                    });
             }
         }
     }
 
-    fn resolve(&self, file: &'a str, call: &'a Call) -> Option<&'a str> {
-        let receiver = call.receiver.as_ref()?;
-        let source = joined(&self.index.files[file].1, &call.scope);
-        let (mut key, mut arguments) = match self.type_key(file, &receiver.ty) {
-            Some((key, args)) => {
-                if receiver.constructor.is_some()
-                    && !matches!(self.index.symbols.get(&key)?.kind, Kind::Constructor)
-                {
-                    return None;
-                }
-                (key, args)
-            }
-            None => {
-                let (arity, prefix) = receiver.constructor.as_ref()?;
-                let (key, args) = self.type_key(file, prefix.as_ref()?)?;
-                let name = receiver.ty.segments.last()?;
-                let ctor = self.providers.get(&(key.clone(), name.clone()))?.as_ref()?;
-                let namespace = joined(&self.index.files[ctor.file].1, &ctor.method.owner.scope);
-                if !ctor.method.factory
-                    || ctor.method.restricted
-                    || ctor.method.args != *arity
-                    || ctor.file != self.local(&key)?.0
-                    || args.is_none()
-                    || args != ctor.arguments
-                    || !visible(ctor.method.access, &namespace, &source)
-                {
-                    return None;
-                }
-                (key, args)
-            }
-        };
-        let mut borrow = receiver.ty.borrow;
-        if let Some(field) = &receiver.field {
-            let (owner, local) = self.local(&key)?;
-            let (child, access) = self.facts[owner].nominals.get(local)?.get(field)?;
-            if !visible(*access, &key[..key.len() - 1], &source) {
-                return None;
-            }
-            if borrow != super::receivers::Borrow::Shared
-                && child.borrow != super::receivers::Borrow::Owned
-            {
-                borrow = child.borrow;
-            }
-            (key, arguments) = self.type_key(owner, child)?;
-        }
-        if self.traits.contains(&(key[0].as_str(), call.name.as_str())) {
+    fn typed(&self, file: &'a str, ty: &'a TypeName) -> Option<ReceiverType> {
+        let (key, args) = self.type_key(file, ty)?;
+        Some(ReceiverType {
+            key,
+            args,
+            borrow: ty.borrow,
+            same_impl: None,
+        })
+    }
+
+    fn lookup(
+        &self,
+        ty: &ReceiverType,
+        name: &str,
+        arity: usize,
+        factory: bool,
+        file: &str,
+        source: &Parts,
+    ) -> Option<&Provider<'a>> {
+        if !factory && self.traits.contains(&(ty.key[0].as_str(), name)) {
             return None;
         }
-        let entry = self.providers.get(&(key, call.name.clone()))?.as_ref()?;
-        let provider = entry.file;
+        let candidates = self.providers.get(&(ty.key.clone(), name.into()))?;
+        let mut viable = candidates.iter().filter(|p| {
+            // Different proven specializations do not compete. Unknown
+            // parameters must never be treated as a wildcard match.
+            p.arguments.is_none() || ty.args.is_none() || p.arguments == ty.args
+        });
+        let entry = viable.next()?;
+        if viable.next().is_some() {
+            return None;
+        }
         let method = entry.method;
-        let same_impl = provider == file && receiver.same_impl == Some(method.implementation);
-        if method.factory
-            || method.args != call.args
-            || (method.borrow != super::receivers::Borrow::Shared && method.borrow != borrow)
-            || !same_impl
-                && (method.restricted || arguments.is_none() || arguments != entry.arguments)
+        let same_impl = entry.file == file && ty.same_impl == Some(method.implementation);
+        if !method.callable
+            || method.factory != factory
+            || method.args != arity
+            || (!factory && method.borrow != Borrow::Shared && method.borrow != ty.borrow)
+            || (!same_impl
+                && !method.uniform
+                && (method.restricted || ty.args.is_none() || ty.args != entry.arguments))
         {
             return None;
         }
-        let scope = joined(&self.index.files[provider].1, &method.owner.scope);
-        visible(method.access, &scope, &source).then_some(provider)
+        let namespace = joined(&self.index.files[entry.file].1, &method.owner.scope);
+        visible(method.access, &namespace, source).then_some(entry)
+    }
+
+    fn returned(&self, mut ty: ReceiverType, entry: &Provider<'a>) -> Option<ReceiverType> {
+        match entry.method.output.as_ref()? {
+            super::syntax::Output::This(borrow) => {
+                ty.borrow = *borrow;
+                Some(ty)
+            }
+            super::syntax::Output::Named(out) => self.typed(entry.file, out),
+        }
+    }
+
+    fn resolve(&self, file: &'a str, call: &'a Call) -> Option<(&'a str, Parts)> {
+        let receiver = call.receiver.as_ref()?;
+        let source = joined(&self.index.files[file].1, &call.scope);
+        let mut ty = match self.typed(file, &receiver.ty) {
+            Some(mut ty) => {
+                if receiver.constructor.is_some()
+                    && !matches!(self.index.symbols.get(&ty.key)?.kind, Kind::Constructor)
+                {
+                    return None;
+                }
+                ty.same_impl = receiver.same_impl;
+                if let Some(input) = &receiver.parsed_text {
+                    if let Some(key) = &input.constant {
+                        if !self.facts[file].string_constants.contains(key) {
+                            return None;
+                        }
+                        let mut block = receiver.ty.block;
+                        while block != 0 {
+                            let local = &self.facts[file].blocks[block];
+                            if local.names.contains_key(key.last()?) || !local.globs.is_empty() {
+                                return None;
+                            }
+                            block = local.parent;
+                        }
+                    }
+                    let concrete = self.conversions.get(&ty.key)?.as_ref()?;
+                    if concrete.len() != input.slots {
+                        return None;
+                    }
+                    ty.args = Some(concrete.clone());
+                }
+                ty
+            }
+            None => {
+                let (arity, prefix) = receiver.constructor.as_ref()?;
+                let initial = self.typed(file, prefix.as_ref()?)?;
+                let ctor = self.lookup(
+                    &initial,
+                    receiver.ty.segments.last()?,
+                    *arity,
+                    true,
+                    file,
+                    &source,
+                )?;
+                self.returned(initial, ctor)?
+            }
+        };
+        // Nested calls have their own Call records and are counted once.
+        // Walking their signatures here only propagates the receiver type.
+        for step in &receiver.steps {
+            match step {
+                Step::Borrow(borrow) => {
+                    if ty.borrow != Borrow::Shared {
+                        ty.borrow = *borrow;
+                    }
+                }
+                Step::Field(field) => {
+                    let (owner, local) = self.local(&ty.key)?;
+                    let (child, access) = self.facts[owner].nominals.get(local)?.get(field)?;
+                    if !visible(*access, &ty.key[..ty.key.len() - 1], &source) {
+                        return None;
+                    }
+                    let mut next = self.typed(owner, child)?;
+                    if ty.borrow == Borrow::Shared || next.borrow == Borrow::Owned {
+                        next.borrow = ty.borrow;
+                    }
+                    ty = next;
+                }
+                Step::Method(name, arity) => {
+                    let previous = self.lookup(&ty, name, *arity, false, file, &source)?;
+                    ty = self.returned(ty, previous)?;
+                }
+            }
+        }
+        let method = self.lookup(&ty, &call.name, call.args, false, file, &source)?;
+        Some((method.file, ty.key))
     }
 }
 
@@ -1221,6 +1361,7 @@ pub(super) fn project(
         packages,
         globs: &block_globs,
         providers: Map::new(),
+        conversions: Map::new(),
         traits: Set::new(),
     };
     dispatch.collect();
@@ -1296,8 +1437,14 @@ pub(super) fn project(
                                 .alias
                                 .as_ref()
                                 .filter(|_| r.scope.is_empty() && r.block == 0);
+                            let root = &index.files[target].1;
+                            let owned_type = symbol.starts_with(root)
+                                && symbol.len() == root.len() + 1
+                                && facts[target].nominals.contains_key(&symbol[root.len()..])
+                                && r.path.last() == symbol.last();
                             bindings.entry(k.0.clone()).or_default().push(json!({
                                 "to":k.1,"symbol":r.path.last(),"local":local,"line":r.line,
+                                "owned_type":owned_type,
                                 "retain":r.access!=Access::Private || local.is_none_or(|key|facts[file].other_uses.contains(key))
                             }));
                         } else if let Some(owner) = &r.declaration {
@@ -1352,7 +1499,12 @@ pub(super) fn project(
             }
         }
     }
+    // Count every occurrence independently of the five public examples.
+    // Only top-level types declared and implemented by the provider are
+    // eligible for port extraction. The consumer may use a re-export.
+    let mut clients = Map::<String, Map<String, Map<String, usize>>>::new();
     let mut method_calls = 0;
+    let mut impl_sites = Map::<String, Map<String, Set<String>>>::new();
     let mut resolved_method_calls = 0;
     let mut macro_calls = 0;
     let mut analyzed_macro_calls = 0;
@@ -1361,9 +1513,41 @@ pub(super) fn project(
         let parsed = facts[file];
         macro_calls += parsed.macro_count;
         analyzed_macro_calls += parsed.analyzed_macros;
+        let mut record = |provider: &str, key: &Parts, kind: &'static str, line: usize| {
+            if file == provider {
+                return;
+            }
+            let from = &mapping[file];
+            let to = &mapping[provider];
+            if let Some((owner, [symbol])) = dispatch.local(key) {
+                if owner == provider {
+                    *clients
+                        .entry(to.clone())
+                        .or_default()
+                        .entry(symbol.clone())
+                        .or_default()
+                        .entry(from.clone())
+                        .or_default() += 1;
+                }
+            }
+            let edge = edges.entry((from.clone(), to.clone())).or_default();
+            *edge.kinds.entry(kind).or_default() += 1;
+            if edge.evidence.len() < 5 {
+                edge.evidence
+                    .push(json!({"file":file,"line":line,"to":provider,"contexts":[kind]}));
+            }
+        };
         for call in &parsed.calls {
             method_calls += 1;
-            let Some(provider) = dispatch.resolve(file, call) else {
+            let Some((provider, key)) = dispatch.resolve(file, call) else {
+                if let Some(name) = &call.enclosing_type {
+                    impl_sites
+                        .entry(mapping[file].clone())
+                        .or_default()
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(call.hash.clone());
+                }
                 block_gaps.insert((file.clone(), call.line, "method_dispatch"));
                 method_keys
                     .entry((file, call.line))
@@ -1372,17 +1556,15 @@ pub(super) fn project(
                 continue;
             };
             resolved_method_calls += 1;
-            if file == provider {
+            record(provider, &key, "method", call.line);
+        }
+        for f in &parsed.factories {
+            let Some(ty) = dispatch.typed(file, &f.owner) else {
                 continue;
-            }
-            let edge = edges
-                .entry((mapping[file].clone(), mapping[provider].clone()))
-                .or_default();
-            *edge.kinds.entry("method").or_default() += 1;
-            if edge.evidence.len() < 5 {
-                edge.evidence.push(
-                    json!({"file":file,"line":call.line,"to":provider,"contexts":["method"]}),
-                );
+            };
+            let scope = joined(&index.files[file].1, &f.owner.scope);
+            if let Some(ctor) = dispatch.lookup(&ty, &f.name, f.args, true, file, &scope) {
+                record(ctor.file, &ty.key, "factory", f.line);
             }
         }
     }
@@ -1406,6 +1588,8 @@ pub(super) fn project(
         relocation.insert(
             id,
             json!({"items":declarations,"imports":bindings.remove(id).unwrap_or_default(),
+                "method_clients":clients.remove(id).unwrap_or_default(),
+                "impl_sites":impl_sites.remove(id).unwrap_or_default(),
                 "unknown":unknown_bindings.remove(id).unwrap_or_default(),
                 "wildcard":facts[file].refs.iter().any(|r| r.is_glob() && r.block==0 && r.scope.is_empty())}),
         );

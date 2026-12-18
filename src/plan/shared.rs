@@ -33,9 +33,13 @@ fn project(raw: &J, a: &mut Action) -> Option<J> {
     // Keep the original pair for each client that also calls those methods.
     let method_clients: BTreeSet<_> = list(&raw["graph"]["edges"])
         .iter()
-        .filter(|e| e["to"] == *provider && e["kinds"]["method"].as_u64().unwrap_or(0) > 0)
+        .filter(|e| e["to"] == *provider && implementation_uses(e) > 0)
         .filter_map(|e| e["from"].as_str())
         .filter(|id| clients.iter().any(|client| client == id))
+        .collect();
+    a.method_edges = method_clients
+        .iter()
+        .map(|id| (id.to_string(), provider.clone()))
         .collect();
     a.remove_edges
         .retain(|(client, _)| !method_clients.contains(client.as_str()));
@@ -225,6 +229,13 @@ pub(super) fn refine(
     output
 }
 
+fn implementation_uses(edge: &J) -> u64 {
+    edge["kinds"]["method"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(edge["kinds"]["factory"].as_u64().unwrap_or(0))
+}
+
 pub(super) fn candidates(raw: &J, graph: &Graph, cost: i64) -> Vec<Action> {
     let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut files_by_module = BTreeMap::new();
@@ -242,7 +253,7 @@ pub(super) fn candidates(raw: &J, graph: &Graph, cost: i64) -> Vec<Action> {
         // dependency can be retained explicitly during projection.
         let imports = edge["kinds"]["import"].as_u64().unwrap_or(0);
         let methods = if raw["relocation"].is_object() {
-            edge["kinds"]["method"].as_u64().unwrap_or(0)
+            implementation_uses(edge)
         } else {
             0
         };

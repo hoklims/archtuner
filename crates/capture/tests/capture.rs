@@ -77,6 +77,162 @@ fn degree_check(v: &Value) {
 }
 
 #[test]
+fn generic_impl_must_be_uniform_before_it_can_resolve_a_concrete_receiver() {
+    let r = Repo::new(
+        "struct Boxed<T>(T); impl<T> Boxed<T> {fn read(&self){}}
+        fn f(x:&Boxed<u8>){x.read();}",
+    );
+    assert_eq!(r.read()["coverage"]["resolved_method_calls"], 1);
+    for selector in [
+        "impl<T:Send> Boxed<T>",
+        "impl<T> Boxed<T> where T:Send",
+        "impl<T> Boxed<Vec<T>>",
+        "impl Boxed<String>",
+    ] {
+        r.put("src/lib.rs",&format!("struct Boxed<T>(T); {selector} {{fn read(&self){{}}}} fn f(x:&Boxed<u8>){{x.read();}}"));
+        assert_eq!(
+            r.read()["coverage"]["unresolved_method_calls"],
+            1,
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn factory_and_method_can_live_in_distinct_files_after_extraction() {
+    let r = Repo::new("mod model; mod factory; mod methods; mod client;");
+    r.put("src/model.rs", "pub struct Token;");
+    r.put(
+        "src/factory.rs",
+        "use crate::model::Token; impl Token {pub fn make()->Self{Token}}",
+    );
+    r.put(
+        "src/methods.rs",
+        "impl crate::model::Token {pub fn read(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        "use crate::model::Token as T;\nfn f(){let value=T::make();\nvalue.read();}",
+    );
+    let mut cache = CaptureCache::default();
+    let v = cache.capture(&r.0).unwrap();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "factory")["kinds"]["factory"], 1);
+    assert_eq!(edge(&v, "client", "factory")["evidence"][0]["line"], 2);
+    assert_eq!(edge(&v, "client", "methods")["evidence"][0]["line"], 3);
+    for bad in [
+        "fn make()->Self{Token}",
+        "pub fn make(_:u8)->Self{Token}",
+        "pub fn make()->u8{0}",
+        "pub async fn make()->Self{Token}",
+    ] {
+        r.put(
+            "src/factory.rs",
+            &format!("use crate::model::Token; impl Token {{{bad}}}"),
+        );
+        let changed = cache.capture(&r.0).unwrap();
+        assert_eq!(changed, r.read());
+        assert_eq!(changed["coverage"]["unresolved_method_calls"], 1, "{bad}");
+        assert!(!changed["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "client" && e["to"] == "methods"));
+    }
+}
+
+#[test]
+fn explicit_method_returns_propagate_across_chains_and_local_bindings() {
+    let r = Repo::new("mod domain; mod source; mod consumer; mod client;");
+    r.put(
+        "src/domain.rs",
+        "pub struct Rack(pub Gauge); pub struct Gauge;",
+    );
+    r.put(
+        "src/source.rs",
+        "use crate::domain::{Gauge as Meter,Rack}; impl Rack {
+        pub fn first(&self)->&Meter{&self.0} pub fn again(&self)->&Self{self} }",
+    );
+    r.put(
+        "src/consumer.rs",
+        "impl crate::domain::Gauge {pub fn read(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        "fn f(r:&crate::domain::Rack){\nlet x=r.again().first();\nx.read();\nr.first().read();}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 5);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 0);
+    assert_eq!(edge(&v, "client", "source")["kinds"]["method"], 3);
+    assert_eq!(edge(&v, "client", "consumer")["kinds"]["method"], 2);
+    for ret in [
+        "pub fn first(&self)->impl Future{todo!()}",
+        "pub async fn first(&self)->Meter{todo!()}",
+        "pub fn first<T>(&self)->T{todo!()}",
+    ] {
+        r.put(
+            "src/source.rs",
+            &format!("use crate::domain::{{Gauge as Meter,Rack}}; impl Rack {{{ret}}}"),
+        );
+        r.put(
+            "src/client.rs",
+            "fn f(r:&crate::domain::Rack){ r.first().read(); }",
+        );
+        let v = r.read();
+        assert_eq!(v["coverage"]["unresolved_method_calls"], 1, "{ret}");
+        assert!(!v["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "client" && e["to"] == "consumer"));
+    }
+}
+
+#[test]
+fn unique_from_str_specialization_requires_an_inferred_type_and_string_source() {
+    let r = Repo::new("mod types; mod codec; mod provider; mod client;");
+    r.put(
+        "src/types.rs",
+        "pub struct Boxed<T>(pub T); pub struct A; pub struct B;",
+    );
+    let codec = "use std::str::FromStr; use crate::types::{Boxed,A}; type Concrete=Boxed<A>;
+        impl FromStr for Concrete{type Err=();fn from_str(_:&str)->Result<Self,()>{Ok(Boxed(A))}}";
+    r.put("src/codec.rs", codec);
+    r.put(
+        "src/provider.rs",
+        "use crate::types::{Boxed,A}; type Item=Boxed<A>; impl Item{pub fn score(&self){}}",
+    );
+    let src = "use crate::types::Boxed; const DATA:&str=\"yes\";
+        fn f()->Result<(),()> {let item:Boxed<_>=DATA.parse()?;\nitem.score();Ok(())}";
+    r.put("src/client.rs", src);
+    let mut cache = CaptureCache::default();
+    let v = cache.capture(&r.0).unwrap();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "provider")["evidence"][0]["line"], 3);
+    for bad in [
+        src.replace("DATA.parse()?", "unknown()?"),
+        src.replace("DATA.parse()?", "other.parse()?"),
+        src.replace("Boxed<_>", "Boxed<Unknown>"),
+        src.replace("Boxed<_>", "Boxed<crate::types::B>"),
+        src.replace("let item:", "let DATA=Fake; let item:"),
+    ] {
+        r.put("src/client.rs", &bad);
+        assert_eq!(r.read()["coverage"]["resolved_method_calls"], 0, "{bad}");
+    }
+    r.put("src/client.rs", src);
+    for bad in [codec.replace("use std::str::FromStr;","trait FromStr {}"),
+        format!("{codec} impl FromStr for Boxed<crate::types::B>{{type Err=();fn from_str(_:&str)->Result<Self,()>{{todo!()}}}}"),
+        codec.replace("impl FromStr", "#[cfg(unix)] impl FromStr")] {
+        r.put("src/codec.rs",&bad);
+        let v=cache.capture(&r.0).unwrap();
+        assert_eq!(v,r.read());
+        assert_eq!(v["coverage"]["resolved_method_calls"],0,"{bad}");
+    }
+}
+
+#[test]
 fn factory_calls_require_a_proven_self_return_and_arity() {
     let r = Repo::new("mod model; mod client;");
     r.put("src/model.rs","pub struct X; impl X { pub fn from_id(_:u8)->Self{X} pub fn read(&self){} pub fn new()->String{String::new()} }");

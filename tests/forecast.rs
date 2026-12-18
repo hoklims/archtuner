@@ -73,6 +73,183 @@ fn compare(root: &Path, flags: &[&str], code: i32) -> J {
 }
 
 #[test]
+fn port_projection_moves_only_calls_for_the_imported_type_and_keeps_facades() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let base = root.join("base");
+    let token = "pub struct Token; impl Token {pub fn read(&self){}}";
+    let provider =
+        "pub struct Other; impl Other{pub fn read(&self){}} fn run(){crate::scanner::run();}";
+    let common = [
+        (
+            "lib.rs",
+            "mod provider; mod scanner; mod via; mod service; mod backend; mod peer;",
+        ),
+        (
+            "backend.rs",
+            "pub fn check(x:&crate::provider::Token){x.read();x.read();x.read();x.read();x.read();x.read();}",
+        ),
+        (
+            "peer.rs",
+            "use crate::provider::Other; fn f(x:&Other){x.read();}",
+        ),
+        ("via.rs", "pub use crate::provider::Token;"),
+        (
+            "service.rs",
+            "use crate::via::Token; fn f(x:&Token){x.read();}",
+        ),
+    ];
+    let before = format!("{token} {provider}");
+    let mut files = common.to_vec();
+    files.push((
+        "scanner.rs",
+        "use crate::provider::Token; pub fn run(){} fn check(x:&Token){crate::backend::check(x);}",
+    ));
+    files.push(("provider.rs", &before));
+    project(&base, &files);
+    let report = optimize(&base);
+    let row = report["recommendations"]["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["reason"] == "port_cycle_remains"
+                && e["actions"][0]["targets"] == json!(["scanner", "provider"])
+        });
+    assert!(row.is_some());
+    let row = row.unwrap();
+    let action = &row["actions"][0];
+    let id = action["id"].as_str().unwrap();
+    let port = action["create"].as_object().unwrap().keys().next().unwrap();
+    let path = action["create"][port].as_str().unwrap();
+    assert_eq!(row["projection"]["symbol"], "Token");
+    assert_eq!(
+        row["projection"]["method_clients"],
+        json!(["backend", "service"])
+    );
+    assert_eq!(row["projection"]["method_counts"]["backend"], 6);
+    assert!(
+        action["remove_edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["service", "provider"]))
+    );
+    assert!(
+        !action["remove_edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["backend", "provider"]))
+    );
+    let raw = arch_capture::capture(&base).unwrap();
+    let (selected, excluded) =
+        arch_engine::forecast::selection(&report, &raw, None, Some(id), false).unwrap();
+    assert!(excluded);
+    let g = arch_engine::model::Graph::from_snapshot(&raw)
+        .unwrap()
+        .apply(&selected[0])
+        .unwrap();
+    for who in ["backend", "service"] {
+        let pair = (who.to_owned(), port.clone());
+        assert!(g.edges.contains(&pair));
+        assert!(!g.imports.contains(&pair));
+    }
+    assert!(g.imports.contains(&("provider".into(), port.clone())));
+    assert!(!g.edges.contains(&("peer".into(), port.clone())));
+    assert!(
+        !report["proof"]["catalogue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == id)
+    );
+    let scanner = format!(
+        "#[path=\"{port}.rs\"] pub mod pause; use self::pause::Token; pub fn run(){{}} fn check(x:&Token){{crate::backend::check(x);}}"
+    );
+    let after = format!("pub use crate::scanner::pause::Token; {provider}");
+    let mut files = common.to_vec();
+    files.extend([
+        ("scanner.rs", scanner.as_str()),
+        ("provider.rs", after.as_str()),
+        (path.strip_prefix("src/").unwrap(), token),
+    ]);
+    project(&root.join("copy"), &files);
+    arch_engine::save(&root.join("decision.json"), &report).unwrap();
+    let preview = compare(root, &["--action", id], 0);
+    assert_eq!(preview["missing_edges"], json!([]), "{preview}");
+    assert_eq!(preview["unexpected_edges"], json!([]), "{preview}");
+    let delta = compare(root, &["--action", id, "--fail-on-mismatch"], 0);
+    assert_eq!(delta, preview);
+    assert_eq!(delta["status"], "match");
+    assert_eq!(delta["matches_topology"], true);
+    assert_eq!(delta["excluded"], true);
+    // The implementation can move without resolving calls inside it.
+    let opaque = format!("{token} impl Token {{pub fn len(&self,s:&str)->usize{{s.len()}}}}");
+    fs::write(base.join("src/provider.rs"), format!("{opaque} {provider}")).unwrap();
+    fs::write(root.join("copy").join(path), &opaque).unwrap();
+    arch_engine::save(&root.join("decision.json"), &optimize(&base)).unwrap();
+    let moved = compare(root, &["--action", id, "--fail-on-mismatch"], 1);
+    assert_eq!(moved["matches_topology"], true);
+    assert_eq!(moved["status"], "indeterminate");
+    assert_eq!(moved["coverage_evidence"]["relocated"], 1);
+    assert_eq!(moved["coverage_evidence"]["removed"], 0);
+    assert_eq!(moved["coverage_evidence"]["added"], 0);
+    fs::write(
+        root.join("copy").join(path),
+        opaque.replace("s.len()", "s.is_empty() as usize"),
+    )
+    .unwrap();
+    let altered = compare(root, &["--action", id, "--fail-on-mismatch"], 1);
+    assert_eq!(altered["coverage_evidence"]["relocated"], 0);
+    assert_eq!(altered["coverage_evidence"]["removed"], 1);
+    assert_eq!(altered["coverage_evidence"]["added"], 1);
+    // The enriched port requires a self-contained declaration. A local
+    // field dependency needs a separate transfer model.
+    fs::write(base.join("src/provider.rs"),format!("pub struct Token(pub crate::peer::Key); impl Token {{pub fn read(&self){{}}}} {provider}")).unwrap();
+    fs::write(
+        base.join("src/peer.rs"),
+        "pub struct Key; use crate::provider::Other; fn f(x:&Other){x.read();}",
+    )
+    .unwrap();
+    let limited = optimize(&base);
+    assert!(
+        !limited["recommendations"]["excluded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == id && e["reason"] == "port_cycle_remains")
+    );
+    for option in limited["recommendations"]["options"].as_array().unwrap() {
+        if option["actions"][0]["id"] == id {
+            assert!(option["actions"][0].get("method_edges").is_none());
+        }
+    }
+}
+
+#[test]
+fn import_classification_cannot_be_forged_in_manual_or_legacy_actions() {
+    let (_, mut cfg, raw, mut report) = fixture();
+    assert!(cfg.validate().is_ok());
+    let fake = json!([["error", "a"]]);
+    let mut op = serde_json::to_value(&cfg.cat.actions[0]).unwrap();
+    op["method_edges"] = fake.clone();
+    let parsed: arch_engine::model::Action = serde_json::from_value(op).unwrap();
+    cfg.cat.actions[0] = parsed.clone();
+    assert!(cfg.validate().is_err());
+    report.as_object_mut().unwrap().remove("forecast");
+    report["recommendations"]["options"][0]["actions"][0]["method_edges"] = fake;
+    assert!(arch_engine::forecast::selection(&report, &raw, Some(1), None, true).is_err());
+    let graph = arch_engine::model::Graph::from_snapshot(&raw).unwrap();
+    let mut bad = parsed;
+    bad.kind = "introduce_port".into();
+    bad.create.insert("new".into(), "src/new.rs".into());
+    bad.method_edges = vec![("b".into(), "new".into())];
+    assert!(graph.apply(&bad).is_none());
+    bad.add_edges = vec![("a".into(), "b".into())];
+    bad.method_edges = bad.add_edges.clone();
+    assert!(graph.apply(&bad).is_none());
+}
+
+#[test]
 fn splitting_data_keeps_consumers_bound_to_the_method_provider() {
     let tmp = tempfile::tempdir().unwrap();
     project(
@@ -99,6 +276,26 @@ fn splitting_data_keeps_consumers_bound_to_the_method_provider() {
     assert_eq!(excluded["projection"]["method_clients"], json!(["a", "b"]));
     assert_eq!(excluded["cycle_modules"], 3);
     assert_eq!(excluded["actions"][0]["remove_edges"], json!([]));
+    let operation: arch_engine::model::Action =
+        serde_json::from_value(excluded["actions"][0].clone()).unwrap();
+    let raw = arch_capture::capture(tmp.path()).unwrap();
+    let projected = arch_engine::model::Graph::from_snapshot(&raw)
+        .unwrap()
+        .apply(&operation)
+        .unwrap();
+    let mut exported = raw.clone();
+    exported["graph"] = projected.export(&raw["graph"]);
+    assert_eq!(
+        arch_engine::model::Graph::from_snapshot(&exported)
+            .unwrap()
+            .imports,
+        projected.imports
+    );
+    for who in ["a", "b"] {
+        let pair = (who.to_owned(), "source".to_string());
+        assert!(projected.edges.contains(&pair));
+        assert!(!projected.imports.contains(&pair));
+    }
     assert_eq!(
         excluded["actions"][0]["add_edges"]
             .as_array()

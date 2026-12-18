@@ -83,7 +83,7 @@ Ici, `api` désigne `catalogue` uniquement dans `lire`. Le moteur sait égalemen
 
 Dans `scan --json` et `check --json`, consulte `block_imports`, `unresolved_block_imports`, `qualified_paths` et `unresolved_paths`. Les imports de bloc sont compris dans le total des imports. Les chemins qualifiés sont comptés séparément. `path_issues` donne jusqu’à cinq emplacements. Le rapport `reconcile` présente les quatre compteurs de la copie sous `observed`. Le contrôle `check --strict` conserve sa règle sur les imports. Le contrôle `reconcile --fail-on-mismatch` exige toujours une capture complète.
 
-## Méthodes et macros Rust en 0.9
+## Méthodes et macros Rust
 
 ```rust
 use crate::domain::Gauge;
@@ -106,7 +106,22 @@ Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` 
 
 Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
 
-## Vérifier une prévision sur une copie en 0.9
+## Retours de méthodes et déplacements en 0.10
+
+```rust
+let mesure = Capteur::nouveau();
+let valeur = mesure.lire().valeur();
+```
+
+Le type, son constructeur et ses méthodes peuvent être déclarés dans des fichiers différents. Les liens de contexte `factory` indiquent le fournisseur d’une fonction associée reconnue. Ceux de contexte `method` indiquent la cible de chaque appel de méthode attribué. Le moteur suit les retours explicites vers un type local ou `Self`, y compris par référence, et les champs successifs. Il s’arrête après 32 étapes de propagation ou dès que la cible devient incertaine.
+
+Pour `let x: Conteneur<_> = TEXTE.parse()?;`, le moteur peut déduire le paramètre de type si la source est une chaîne littérale ou une constante littérale locale et si une seule implémentation active de `std::str::FromStr` ou `core::str::FromStr` établit cette spécialisation. L’appel standard sur la chaîne peut rester indéterminé. Les implémentations génériques sans contraintes s’appliquent à tous leurs paramètres distincts. Un nom de méthode seul ne sélectionne jamais un type.
+
+Pour un port généré à partir d’un type autonome importé, ArchTuner examine l’hypothèse d’un déplacement du type avec ses implémentations. Les appels reconnus suivent le nouveau module. Les liens qui servent encore à importer le type via l’ancienne façade restent présents. Les appels seuls ne sont pas traités comme des imports. Si les deux modules restent dans un même cycle, le port apparaît dans les interventions écartées avec le motif `port_cycle_remains`. Tu peux l’examiner avec `reconcile --action ID` sans l’autoriser.
+
+Le champ `coverage_evidence.relocated` distingue les incertitudes de méthode déplacées avec la même implémentation des ajouts et retraits. Jusqu’à 30 correspondances sont décrites dans `relocation_examples`. Le changement de contexte reste bloquant. Le rejeu d’une archive 0.5 conserve sa prévision d’origine.
+
+## Vérifier une prévision sur une copie en 0.10
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 
@@ -134,7 +149,7 @@ Ouvre `ecarts/reconciliation.md` pour voir les nombres de modules, de dépendanc
 | `indeterminate` | Le graphe concorde, mais une incertitude a changé ou un obstacle subsiste, par exemple un import inconnu ou une inclusion de code. | 1 |
 | `mismatch` | Le graphe diffère ou un fichier a changé hors du périmètre prévu. Ce constat est prioritaire. | 1 |
 
-Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode non attribués, certaines références qualifiées et les macros opaques restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Régénère les prévisions 0.6 à 0.8 avec ce moteur.
+Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode non attribués, certaines références qualifiées et les macros opaques restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Régénère les prévisions 0.6 à 0.9 avec ce moteur.
 
 La comparaison porte sur les modules, les paires orientées et l’association des fichiers aux modules. Les poids, la nature précise de chaque lien et l’équivalence fonctionnelle ne sont pas établis. La commande ne lance aucun code du projet et ne donne aucun droit d’exécution. Le parcours de vérification habituel conserve ses contrôles et joint les écarts au reçu dans `proof.graph_delta`.
 

@@ -90,7 +90,28 @@ pub struct Block {
     pub uses: Set<(String, Usage)>,
 }
 
+pub enum Output {
+    This(super::receivers::Borrow),
+    Named(TypeName),
+}
+
+pub struct Conversion {
+    pub owner: TypeName,
+    pub path: Parts,
+    pub absolute: bool,
+    pub eligible: bool,
+}
+
+pub struct FactoryCall {
+    pub owner: TypeName,
+    pub name: String,
+    pub args: usize,
+    pub line: Line,
+}
+
 pub struct Method {
+    pub uniform: bool,
+    pub output: Option<Output>,
     pub borrow: super::receivers::Borrow,
     pub factory: bool,
     pub owner: TypeName,
@@ -103,6 +124,7 @@ pub struct Method {
 }
 
 pub struct Call {
+    pub enclosing_type: Option<String>,
     pub receiver: Option<Receiver>,
     pub scope: Parts,
     pub line: Line,
@@ -113,6 +135,9 @@ pub struct Call {
 
 #[derive(Default)]
 pub struct Parsed {
+    pub string_constants: Set<Parts>,
+    pub conversions: Vec<Conversion>,
+    pub factories: Vec<FactoryCall>,
     pub type_aliases: Map<Parts, TypeName>,
     pub nominals: Map<Parts, Map<String, (TypeName, Access)>>,
     pub methods: Vec<Method>,
@@ -329,6 +354,36 @@ impl Collector<'_> {
         self.facts.nominals.insert(key, types);
     }
 
+    fn register_conversion(&mut self, item: &syn::ItemImpl) {
+        let Some((_, path, _)) = &item.trait_ else {
+            return;
+        };
+        if self.block != 0 || inactive(&item.attrs, self.features) {
+            return;
+        }
+        let function = item.items.iter().find_map(|i| match i {
+            syn::ImplItem::Fn(f) if f.sig.ident == "from_str" => Some(f),
+            _ => None,
+        });
+        if function.is_none() && !path.segments.last().is_some_and(|s| s.ident == "FromStr") {
+            return;
+        }
+        let Some(owner) = self.receiver_scope().ty(&item.self_ty) else {
+            return;
+        };
+        let eligible=item.generics.params.is_empty() && item.generics.where_clause.is_none()
+            && !conditional(&item.attrs,self.features)
+            && function.is_some_and(|f|!conditional(&f.attrs,self.features)
+                && f.sig.asyncness.is_none() && f.sig.inputs.len()==1
+                && matches!(f.sig.inputs.first(),Some(syn::FnArg::Typed(a)) if super::receivers::string_reference(&a.ty)));
+        self.facts.conversions.push(Conversion {
+            owner,
+            eligible,
+            absolute: path.leading_colon.is_some(),
+            path: path.segments.iter().map(|s| name(&s.ident)).collect(),
+        });
+    }
+
     fn register_impl(&mut self, item: &syn::ItemImpl) -> Option<(TypeName, usize)> {
         if self.block != 0 {
             return None;
@@ -346,9 +401,10 @@ impl Collector<'_> {
             generics: &parameters,
         };
         let ty = scope.ty(&item.self_ty)?;
+        let uniform = super::receivers::uniform(item);
         let restricted = !item.generics.params.is_empty()
             || item.generics.where_clause.is_some()
-            || !matches!(item.self_ty.as_ref(),syn::Type::Path(p) if p.path.segments.iter().all(|s|s.arguments.is_empty()));
+            || ty.arguments.is_none();
         for entry in &item.items {
             let syn::ImplItem::Fn(f) = entry else {
                 continue;
@@ -358,14 +414,49 @@ impl Collector<'_> {
             }
             let recv = f.sig.receiver();
             let factory = recv.is_none();
-            let returns_self = matches!(&f.sig.output,syn::ReturnType::Type(_,ty)
-                if matches!(ty.as_ref(),syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("Self")));
+            let output = match &f.sig.output {
+                syn::ReturnType::Type(_, out) if f.sig.asyncness.is_none() => {
+                    use super::receivers::Borrow;
+                    let (inner, borrow) = match out.as_ref() {
+                        syn::Type::Reference(r) => (
+                            r.elem.as_ref(),
+                            if r.mutability.is_some() {
+                                Borrow::Mutable
+                            } else {
+                                Borrow::Shared
+                            },
+                        ),
+                        t => (t, Borrow::Owned),
+                    };
+                    if matches!(inner,syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("Self"))
+                    {
+                        Some(Output::This(borrow))
+                    } else {
+                        let mut params = parameters.clone();
+                        params.extend(f.sig.generics.type_params().map(|p| name(&p.ident)));
+                        Scope {
+                            generics: &params,
+                            ..scope
+                        }
+                        .ty(out)
+                        .map(Output::Named)
+                    }
+                }
+                _ => None,
+            };
             let callable = item.trait_.is_none()
                 && recv.is_none_or(|r| r.colon_token.is_none())
-                && (!factory || (returns_self && f.sig.asyncness.is_none()))
+                && (!factory
+                    || matches!(
+                        output,
+                        Some(Output::This(super::receivers::Borrow::Owned))
+                            | Some(Output::Named(_))
+                    ))
                 && !conditional(&f.attrs, self.features)
                 && !conditional(&item.attrs, self.features);
             self.facts.methods.push(Method {
+                uniform,
+                output,
                 factory,
                 borrow: recv
                     .map(super::receivers::Borrow::of)
@@ -728,6 +819,9 @@ impl Collector<'_> {
 
 impl<'s> Visit<'s> for Collector<'_> {
     fn visit_item(&mut self, item: &'s Item) {
+        if let Item::Impl(i) = item {
+            self.register_conversion(i);
+        }
         if self.skip(item_attrs(item), item, item.span()) {
             return;
         }
@@ -862,7 +956,18 @@ impl<'s> Visit<'s> for Collector<'_> {
                 }
                 self.def(&v.ident, &v.vis, "trait", decl);
             }
-            Item::Const(v) => self.def(&v.ident, &v.vis, "const", &v.ty),
+            Item::Const(v) => {
+                if self.block == 0
+                    && super::receivers::string_reference(&v.ty)
+                    && !conditional(&v.attrs, self.features)
+                    && matches!(v.expr.as_ref(),syn::Expr::Lit(l) if matches!(l.lit,syn::Lit::Str(_)))
+                {
+                    let mut key = self.scope.clone();
+                    key.push(name(&v.ident));
+                    self.facts.string_constants.insert(key);
+                }
+                self.def(&v.ident, &v.vis, "const", &v.ty)
+            }
             Item::Static(v) => self.def(&v.ident, &v.vis, "static", v),
             Item::ExternCrate(v) => {
                 self.facts.macro_use |= v.attrs.iter().any(|a| a.path().is_ident("macro_use"));
@@ -1151,7 +1256,19 @@ impl<'s> Visit<'s> for Collector<'_> {
             }
             let scope = self.receiver_scope();
             let receiver = match &local.pat {
-                syn::Pat::Type(t) => Receiver::typed(scope.ty(&t.ty)?),
+                syn::Pat::Type(t) => {
+                    let mut value = Receiver::typed(scope.ty(&t.ty)?);
+                    value.parsed_text = local.init.as_ref().and_then(|init| {
+                        super::receivers::text_input(
+                            &t.ty,
+                            &init.expr,
+                            &self.scope,
+                            &self.bound,
+                            &self.locals,
+                        )
+                    });
+                    value
+                }
                 _ => scope.receiver(&local.init.as_ref()?.expr, &self.locals)?,
             };
             Some((id, receiver))
@@ -1330,6 +1447,31 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         self.site(line, "opaque_macro", self.fingerprint(m));
     }
+    fn visit_expr_call(&mut self, e: &'s syn::ExprCall) {
+        if inactive(&e.attrs, self.features) {
+            self.facts.inactive += 1;
+            return;
+        }
+        if let syn::Expr::Path(p) = e.func.as_ref() {
+            if p.qself.is_none()
+                && p.path.segments.len() > 1
+                && !conditional(&e.attrs, self.features)
+            {
+                let mut path = p.path.clone();
+                let function = path.segments.pop().unwrap().into_value();
+                path.segments.pop_punct();
+                if let Some(owner) = self.receiver_scope().path(&path) {
+                    self.facts.factories.push(FactoryCall {
+                        owner,
+                        name: name(&function.ident),
+                        args: e.args.len(),
+                        line: function.ident.span().start().line,
+                    });
+                }
+            }
+        }
+        visit::visit_expr_call(self, e);
+    }
     fn visit_expr_method_call(&mut self, e: &'s syn::ExprMethodCall) {
         if inactive(&e.attrs, self.features) {
             self.facts.inactive += 1;
@@ -1337,6 +1479,12 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         let receiver = self.receiver_scope().receiver(&e.receiver, &self.locals);
         self.facts.calls.push(Call {
+            enclosing_type: self.implementation.as_ref().and_then(|(ty, _)| {
+                match ty.segments.as_slice() {
+                    [id] if ty.scope.is_empty() => Some(id.clone()),
+                    _ => None,
+                }
+            }),
             hash: self.fingerprint(&e.method),
             line: e.method.span().start().line,
             scope: self.scope.clone(),

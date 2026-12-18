@@ -75,7 +75,11 @@ pub fn selection(
     };
     let actions: Vec<Action> =
         serde_json::from_value(selected["actions"].clone()).map_err(|_| "INVALID_PLAN")?;
-    if actions.is_empty() || actions.iter().any(|a| a.id.is_empty()) {
+    if actions.is_empty()
+        || actions
+            .iter()
+            .any(|a| a.id.is_empty() || legacy && !a.method_edges.is_empty())
+    {
         return Err("INVALID_PLAN".into());
     }
     Ok((actions, excluded))
@@ -164,7 +168,7 @@ pub fn difference(expected: &Graph, actual: &Graph, raw: &J) -> J {
 // Retain multiplicity: deleting one of two equal calls must be visible.
 type Sites = BTreeMap<(String, String, String), Vec<u64>>;
 
-fn sites(raw: &J, other: &J, blockers: &mut BTreeSet<String>) -> Sites {
+fn sites(raw: &J, other: &J, blockers: &mut BTreeSet<String>, created: &BTreeSet<&str>) -> Sites {
     let c = &raw["coverage"];
     let unresolved = &raw["graph"]["unresolved"];
     let evidence = &raw["uncertainty"];
@@ -211,12 +215,17 @@ fn sites(raw: &J, other: &J, blockers: &mut BTreeSet<String>) -> Sites {
             }
         }
         let context = &evidence["contexts"][file];
-        if context.is_null()
-            || context != &other["uncertainty"]["contexts"][file]
-            || rows(keys).is_empty()
-        {
+        if context.is_null() || rows(keys).is_empty() {
             blockers.insert("missing_or_changed_context".into());
             continue;
+        }
+        if context != &other["uncertainty"]["contexts"][file] {
+            blockers.insert("missing_or_changed_context".into());
+            // Count new sites in an explicitly projected port, but never
+            // use their changed context to authorize an observed match.
+            if reason != "method_dispatch" || !created.contains(file) {
+                continue;
+            }
         }
         for key in rows(keys) {
             if let Some(id) = key
@@ -235,7 +244,77 @@ fn sites(raw: &J, other: &J, blockers: &mut BTreeSet<String>) -> Sites {
     result
 }
 
-fn confidence(base: &J, raw: &J, legacy: bool) -> J {
+/// Pair only excess occurrences with identical syntax in the moved impl.
+/// A copied method, a changed expression or an unrelated file is not a move.
+fn moved_sites(
+    base: &J,
+    raw: &J,
+    actions: &[Action],
+    before: &mut Sites,
+    after: &mut Sites,
+) -> (usize, Vec<J>) {
+    let mut count = 0;
+    let mut examples = Vec::new();
+    for action in actions {
+        let [client, owner] = action.targets.as_slice() else {
+            continue;
+        };
+        let Some((port, file)) = action.create.first_key_value() else {
+            continue;
+        };
+        if action.kind != "introduce_port"
+            || action.method_edges.is_empty()
+            || !base["files"][file].is_null()
+            || raw["graph"]["fileModules"][file] != *port
+        {
+            continue;
+        }
+        let Some(original) = base["graph"]["fileModules"]
+            .as_object()
+            .and_then(|m| m.iter().find(|(_, id)| **id == *owner).map(|(f, _)| f))
+        else {
+            continue;
+        };
+        let imports = rows(&base["relocation"][client]["imports"]);
+        let Some(name) = imports
+            .iter()
+            .find(|i| i["to"] == *owner && i["owned_type"] == true)
+            .and_then(|i| i["symbol"].as_str())
+        else {
+            continue;
+        };
+        let new_sites = rows(&raw["relocation"][port]["impl_sites"][name]);
+        for fingerprint in rows(&base["relocation"][owner]["impl_sites"][name]) {
+            if !new_sites.contains(fingerprint) {
+                continue;
+            }
+            let Some(id) = fingerprint.as_str() else {
+                continue;
+            };
+            let old = (
+                original.clone(),
+                "method_dispatch".to_owned(),
+                id.to_owned(),
+            );
+            let new = (file.clone(), "method_dispatch".to_owned(), id.to_owned());
+            let kept = after.get(&old).map_or(0, Vec::len);
+            let (Some(a), Some(b)) = (before.get_mut(&old), after.get_mut(&new)) else {
+                continue;
+            };
+            while a.len() > kept && !b.is_empty() {
+                let source_line = a.pop().unwrap();
+                let line = b.pop().unwrap();
+                count += 1;
+                if examples.len() < 30 {
+                    examples.push(json!({"from":original,"from_line":source_line,"file":file,"line":line,"symbol":name}));
+                }
+            }
+        }
+    }
+    (count, examples)
+}
+
+fn confidence(base: &J, raw: &J, legacy: bool, actions: &[Action]) -> J {
     let mut blockers = BTreeSet::new();
     if legacy {
         blockers.insert("unbound_v05".into());
@@ -251,8 +330,15 @@ fn confidence(base: &J, raw: &J, legacy: bool) -> J {
     if base["uncertainty"]["macro_imports"] != raw["uncertainty"]["macro_imports"] {
         blockers.insert("macro_imports_changed".into());
     }
-    let before = sites(base, raw, &mut blockers);
-    let after = sites(raw, base, &mut blockers);
+    let ports = if legacy { &[][..] } else { actions };
+    let created = ports
+        .iter()
+        .filter(|a| a.kind == "introduce_port" && !a.method_edges.is_empty())
+        .flat_map(|a| a.create.values().map(String::as_str))
+        .collect();
+    let mut before = sites(base, raw, &mut blockers, &BTreeSet::new());
+    let mut after = sites(raw, base, &mut blockers, &created);
+    let (relocated, moves) = moved_sites(base, raw, ports, &mut before, &mut after);
     let mut examples = vec![];
     let mut difference = |a: &Sites, b: &Sites, change: &str| {
         let mut count = 0;
@@ -273,7 +359,8 @@ fn confidence(base: &J, raw: &J, legacy: bool) -> J {
     if added > 0 || removed > 0 {
         blockers.insert("sites_changed".into());
     }
-    json!({"stable":stable,"added":added,"removed":removed,"examples":examples,"blockers":blockers})
+    json!({"stable":stable,"added":added,"removed":removed,"examples":examples,"blockers":blockers,
+        "relocated":relocated,"relocation_examples":moves})
 }
 
 pub fn reconcile(
@@ -320,7 +407,7 @@ pub fn reconcile(
     }) {
         limits.push("unresolved_paths")
     }
-    let evidence = confidence(base, raw, legacy);
+    let evidence = confidence(base, raw, legacy, actions);
     if limits.is_empty() && evidence["blockers"] != json!([]) {
         limits.push("inconsistent_evidence");
     }
