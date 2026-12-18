@@ -1249,3 +1249,30 @@ fn map_lookup_preserves_strict_uncertainty_for_changed_payloads() {
         assert_eq!(v["observed"]["local_method_calls"], 1 - exit);
     }
 }
+
+#[test]
+fn strict_reconcile_keeps_the_dynamic_call_after_tracing_its_return() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for (source, status, code) in [
+        ("x:Row", "match", 0),
+        ("v:&dyn Source", "observed_match", 1),
+    ] {
+        let call = if code == 0 { "x" } else { "v.row()" };
+        let body = format!(
+            "struct Row;impl Row{{fn read(&self){{}}}}trait Source{{fn row(&self)->Row;}}fn run({source}){{{call}.read();}}"
+        );
+        sample(
+            &r.join("base"),
+            &format!("use crate::a::A;\nuse crate::b::B;\n{body}"),
+        );
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        sample(&r.join("copy"), &format!("use crate::b::B;\n{body}"));
+        let v = compare(r, &["--fail-on-mismatch"], code);
+        assert_eq!(v["status"], status);
+        assert_eq!(v["coverage_evidence"]["stable"], code);
+        assert_eq!(v["observed"]["local_method_calls"], 1);
+    }
+}

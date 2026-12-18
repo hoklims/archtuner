@@ -54,6 +54,25 @@ pub fn standard(id: &str) -> bool {
     )
 }
 
+// A local wrapper may pass a caller's identifier to a second macro.
+// This is a conservative veto only. No expansion is attempted.
+pub fn delegates(tokens: proc_macro2::TokenStream) -> BTreeSet<String> {
+    use proc_macro2::TokenTree;
+    let mut names = BTreeSet::new();
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(t) = tokens.next() {
+        match t {
+            TokenTree::Group(g) => names.extend(delegates(g.stream())),
+            TokenTree::Ident(id) if matches!(tokens.peek(),Some(TokenTree::Punct(p)) if p.as_char()=='!') =>
+            {
+                names.insert(id.to_string().trim_start_matches("r#").to_owned());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 // An explicit caller-supplied pattern in a local statement macro
 // can replace a binding. Hygienic let names cannot do that.
 pub fn binds_pattern(tokens: proc_macro2::TokenStream) -> bool {

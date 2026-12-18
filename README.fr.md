@@ -106,6 +106,28 @@ Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` 
 
 Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
 
+## Suivre le résultat d’une méthode de trait en 0.16
+
+```rust
+trait Load {
+    fn row(&self) -> Option<Row>;
+}
+
+trait Store: Load {}
+
+fn sample(store: &dyn Store) -> Option<u8> {
+    Some(store.row()?.read())
+}
+```
+
+L’implémentation de `row()` est choisie à l’exécution. Sa signature indique toutefois que `read()` s’applique à une valeur de type `Row`. ArchTuner suit une chaîne simple de traits parents locaux et conserve l’incertitude sur le premier appel. Une déclaration concurrente, un type de retour associé ou une signature non reconnue peuvent interrompre cette déduction.
+
+- L’analyse retrouve l’origine des valeurs extraites de variantes à un champ, des itérations partagées sur un dictionnaire et de certaines déclarations `let ... else`. Un emprunt partagé ne donne pas accès en écriture.
+- Les calculs flottants exigent des opérandes primitifs compatibles. L’analyse suit aussi certaines plages entières, les retours du système de fichiers et les pointeurs bruts explicitement typés. Elle distingue `*const` de `*mut` et s’arrête après une lecture. Elle ne garantit pas la sûreté des accès mémoire.
+- Une macro locale peut masquer une variable même si elle est appelée par un alias ou une autre macro. L’analyse tient compte de cette possibilité sans exécuter les macros.
+
+Régénérez les décisions avec `archtuner optimize` avant d’utiliser `reconcile`. Seul `match` passe le contrôle strict. Un graphe visible conforme à la prévision peut encore comporter des appels indéterminés.
+
 ## Suivre une valeur Rust en 0.15
 
 ```rust
@@ -194,7 +216,7 @@ Pour un port généré à partir d’un type autonome importé, ArchTuner examin
 
 Le champ `coverage_evidence.relocated` distingue les incertitudes de méthode déplacées avec la même implémentation des ajouts et retraits. Jusqu’à 30 correspondances sont décrites dans `relocation_examples`. Le changement de contexte reste bloquant. Le rejeu d’une archive 0.5 conserve sa prévision d’origine.
 
-## Vérifier une prévision sur une copie en 0.15
+## Vérifier une prévision sur une copie en 0.16
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 

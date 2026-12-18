@@ -138,6 +138,12 @@ pub struct Call {
     pub hash: String,
 }
 
+pub struct TraitReturn {
+    pub args: usize,
+    pub receiver: super::receivers::Borrow,
+    pub output: TypeName,
+}
+
 #[derive(Default)]
 pub struct Parsed {
     pub functions: Map<Parts, (TypeName, usize, Access)>,
@@ -148,7 +154,9 @@ pub struct Parsed {
     pub type_aliases: Map<Parts, TypeName>,
     pub alias_families: Map<Parts, TypeName>,
     pub pair_aliases: Map<Parts, (usize, TypeName)>,
-    pub object_returns: Map<(Parts, String), (super::receivers::Borrow, TypeName)>,
+    pub object_returns: Map<(Parts, String), TraitReturn>,
+    pub supertraits: Map<Parts, Vec<TypeName>>,
+    pub variant_fields: Map<(Parts, String), TypeName>,
     pub named_values: Map<Parts, (TypeName, Access)>,
     pub impl_bounds: Map<usize, TypeName>,
     pub nominals: Map<Parts, Map<String, (TypeName, Access)>>,
@@ -164,6 +172,7 @@ pub struct Parsed {
     pub macro_candidates: bool,
     pub macro_rules: Set<String>,
     pub binders: Set<String>,
+    pub macro_delegates: Vec<(String, String)>,
     pub forwarders: Vec<(String, Option<String>)>,
     pub forwarded_macros: usize,
     pub uncertain_import: bool,
@@ -1022,6 +1031,9 @@ impl<'s> Visit<'s> for Collector<'_> {
                         .then(|| macro_args::forwarder(def))
                         .flatten()
                         .map(|method| name(&method));
+                    for delegate in macro_args::delegates(def.mac.tokens.clone()) {
+                        self.facts.macro_delegates.push((delegate, name(id)));
+                    }
                     if macro_args::binds_pattern(def.mac.tokens.clone()) {
                         self.facts.binders.insert(name(id));
                     }
@@ -1181,6 +1193,32 @@ impl<'s> Visit<'s> for Collector<'_> {
                             )
                         })
                         .collect();
+                    if v.generics.params.is_empty() && !conditional(&v.attrs, self.features) {
+                        for variant in &v.variants {
+                            if inactive(&variant.attrs, self.features)
+                                || conditional(&variant.attrs, self.features)
+                            {
+                                continue;
+                            }
+                            let syn::Fields::Unnamed(fields) = &variant.fields else {
+                                continue;
+                            };
+                            if fields.unnamed.len() != 1 {
+                                continue;
+                            }
+                            let field = &fields.unnamed[0];
+                            if inactive(&field.attrs, self.features)
+                                || conditional(&field.attrs, self.features)
+                            {
+                                continue;
+                            }
+                            if let Some(ty) = self.receiver_scope().ty(&field.ty) {
+                                self.facts
+                                    .variant_fields
+                                    .insert((key.clone(), name(&variant.ident)), ty);
+                            }
+                        }
+                    }
                     self.facts.variants.insert(key, active);
                 }
                 self.def(&v.ident, &v.vis, "enum", decl)
@@ -1232,41 +1270,76 @@ impl<'s> Visit<'s> for Collector<'_> {
             }
             Item::Trait(v) => {
                 if self.block == 0
-                    && v.generics.params.is_empty()
                     && v.generics.where_clause.is_none()
+                    && v.generics
+                        .params
+                        .iter()
+                        .all(|p| matches!(p, syn::GenericParam::Type(_)))
                     && !conditional(&v.attrs, self.features)
                 {
                     let mut key = self.scope.clone();
                     key.push(name(&v.ident));
+                    let mut parameters = self.type_names.clone();
+                    parameters.extend(v.generics.type_params().map(|t| name(&t.ident)));
+                    let scope = Scope {
+                        generics: &parameters,
+                        ..self.receiver_scope()
+                    };
+                    let parents = v
+                        .supertraits
+                        .iter()
+                        .map(|p| {
+                            let syn::TypeParamBound::Trait(parent) = p else {
+                                return None;
+                            };
+                            if parent.lifetimes.is_some()
+                                || !parent.path.segments.iter().all(|s| s.arguments.is_none())
+                            {
+                                return None;
+                            }
+                            scope.path(&parent.path)
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    let mut methods = Vec::new();
                     for member in &v.items {
                         let syn::TraitItem::Fn(f) = member else {
                             continue;
                         };
                         let sig = &f.sig;
                         let Some(r) = sig.receiver() else { continue };
-                        if sig.inputs.len() != 1
-                            || r.reference.is_none()
-                            || r.colon_token.is_some()
+                        if r.colon_token.is_some()
                             || sig.asyncness.is_some()
+                            || sig.variadic.is_some()
                             || !sig.generics.params.is_empty()
                             || sig.generics.where_clause.is_some()
                             || conditional(&f.attrs, self.features)
                             || inactive(&f.attrs, self.features)
+                            || sig
+                                .inputs
+                                .iter()
+                                .any(|a| matches!(a,syn::FnArg::Typed(t) if !t.attrs.is_empty()))
                         {
                             continue;
                         }
                         let syn::ReturnType::Type(_, out) = &sig.output else {
                             continue;
                         };
-                        if let Some(out) = self.receiver_scope().ty(out).filter(|t| {
-                            t.dynamic && !t.layered && t.borrow != super::receivers::Borrow::Owned
-                        }) {
-                            self.facts.object_returns.insert(
+                        if let Some(output) = scope.ty(out).filter(|t| !t.layered && !t.impl_bound)
+                        {
+                            methods.push((
                                 (key.clone(), name(&sig.ident)),
-                                (super::receivers::Borrow::of(r), out),
-                            );
+                                TraitReturn {
+                                    receiver: super::receivers::Borrow::of(r),
+                                    args: sig.inputs.len() - 1,
+                                    output,
+                                },
+                            ));
                         }
                     }
+                    if let Some(parents) = parents {
+                        self.facts.supertraits.insert(key, parents);
+                    }
+                    self.facts.object_returns.extend(methods);
                 }
                 let mut decl = v.clone();
                 decl.attrs.clear();
@@ -1485,20 +1558,15 @@ impl<'s> Visit<'s> for Collector<'_> {
         for attr in &expr.attrs {
             self.visit_attribute(attr);
         }
-        let binding = match expr.pat.as_ref() {
-            syn::Pat::Ident(p)
-                if p.by_ref.is_none() && p.subpat.is_none() && p.attrs.is_empty() =>
-            {
-                self.receiver_scope()
-                    .receiver(&expr.expr, &self.locals)
-                    .and_then(|value| value.then(Step::IterItem))
-                    .map(|value| (name(&p.ident), value))
-            }
-            _ => None,
-        };
+        let bindings = self
+            .receiver_scope()
+            .receiver(&expr.expr, &self.locals)
+            .and_then(|value| value.then(Step::IterItem))
+            .map(|value| super::receivers::iteration_bindings(&expr.pat, value))
+            .unwrap_or_default();
         self.visit_expr(&expr.expr);
         self.visit_pat(&expr.pat);
-        if let Some((id, value)) = binding {
+        for (id, value) in bindings {
             self.locals.insert(id, Some(value));
         }
         self.visit_block(&expr.body);
@@ -1523,11 +1591,10 @@ impl<'s> Visit<'s> for Collector<'_> {
     }
 
     fn visit_expr_let(&mut self, expr: &'s syn::ExprLet) {
-        let binding = success(
-            &expr.pat,
-            self.receiver_scope().receiver(&expr.expr, &self.locals),
-            self.block,
-        );
+        let scope = self.receiver_scope();
+        let receiver = scope.receiver(&expr.expr, &self.locals);
+        let binding = success(&expr.pat, receiver.clone(), self.block)
+            .or_else(|| scope.variant_binding(&expr.pat, receiver));
         for attr in &expr.attrs {
             self.visit_attribute(attr);
         }
@@ -1566,7 +1633,12 @@ impl<'s> Visit<'s> for Collector<'_> {
                 self.visit_attribute(attr);
             }
             self.visit_pat(&arm.pat);
-            if let Some((id, value)) = success(&arm.pat, self.matched.clone(), self.block) {
+            if let Some((id, value)) =
+                success(&arm.pat, self.matched.clone(), self.block).or_else(|| {
+                    self.receiver_scope()
+                        .variant_binding(&arm.pat, self.matched.clone())
+                })
+            {
                 self.locals.insert(id, Some(value));
             }
             if let Some((_, guard)) = &arm.guard {
@@ -1654,6 +1726,16 @@ impl<'s> Visit<'s> for Collector<'_> {
             .and_then(|init| self.receiver_scope().receiver(&init.expr, &self.locals))
             .map(|r| super::receivers::tuple_bindings(&local.pat, r))
             .unwrap_or_default();
+        let guarded = local
+            .init
+            .as_ref()
+            .filter(|init| init.diverge.is_some() && !conditional(&local.attrs, self.features))
+            .and_then(|init| {
+                let scope = self.receiver_scope();
+                let source = scope.receiver(&init.expr, &self.locals);
+                success(&local.pat, source.clone(), self.block)
+                    .or_else(|| scope.variant_binding(&local.pat, source))
+            });
         // The new binding is not in scope in its own initializer.
         for attr in &local.attrs {
             self.visit_attribute(attr);
@@ -1662,7 +1744,7 @@ impl<'s> Visit<'s> for Collector<'_> {
             self.visit_local_init(init);
         }
         self.visit_pat(&local.pat);
-        for (key, value) in binding.into_iter().chain(tuple) {
+        for (key, value) in binding.into_iter().chain(tuple).chain(guarded) {
             self.locals.insert(key, Some(value));
         }
     }
@@ -1902,19 +1984,11 @@ impl<'s> Visit<'s> for Collector<'_> {
             {
                 return None;
             }
-            let syn::Pat::Ident(id) = c.inputs.first()? else {
-                return None;
-            };
-            if id.by_ref.is_some() || id.subpat.is_some() || !id.attrs.is_empty() {
-                return None;
-            }
-            Some((
-                c,
-                name(&id.ident),
-                value
-                    .clone()
-                    .then(Step::ClosureItem(name(&e.method), self.block))?,
-            ))
+            let item = value
+                .clone()
+                .then(Step::ClosureItem(name(&e.method), self.block))?;
+            let bindings = super::receivers::iteration_bindings(c.inputs.first()?, item);
+            (!bindings.is_empty()).then_some((c, bindings))
         });
         self.facts.calls.push(Call {
             block: self.block,
@@ -1926,14 +2000,16 @@ impl<'s> Visit<'s> for Collector<'_> {
             name: name(&e.method),
             args: e.args.len(),
         });
-        if let Some((closure, id, item)) = binding {
+        if let Some((closure, bindings)) = binding {
             self.visit_expr(&e.receiver);
             if let Some(args) = &e.turbofish {
                 self.visit_angle_bracketed_generic_arguments(args);
             }
             let saved = self.locals.clone();
             self.visit_pat(&closure.inputs[0]);
-            self.locals.insert(id, Some(item));
+            for (id, value) in bindings {
+                self.locals.insert(id, Some(value));
+            }
             self.visit_expr(&closure.body);
             self.locals = saved;
         } else {

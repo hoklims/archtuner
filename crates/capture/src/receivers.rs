@@ -27,6 +27,7 @@ impl Borrow {
 pub struct TypeName {
     pub intrinsic: Option<Standard>,
     pub dynamic: bool,
+    pub impl_bound: bool,
     pub second_only: Option<Box<TypeName>>,
     pub layered: bool,
     pub segments: Vec<String>,
@@ -85,6 +86,10 @@ impl Selector {
 pub enum Step {
     Index(Selector),
     NumericCast,
+    FloatNeg,
+    FloatBinary(Box<Receiver>),
+    IntegerRange,
+    Variant(Box<TypeName>, String, bool),
     ClosureItem(String, usize),
     Field(String),
     TupleSlot(usize, usize, bool),
@@ -107,6 +112,7 @@ pub struct ParsedText {
 pub struct Receiver {
     pub ty: TypeName,
     pub steps: Vec<Step>,
+    nested_steps: usize,
     pub parsed_text: Option<ParsedText>,
     pub named_value: bool,
     pub constructor: Option<(usize, Option<TypeName>)>,
@@ -118,6 +124,7 @@ impl Receiver {
         Self {
             ty,
             steps: vec![],
+            nested_steps: 0,
             parsed_text: None,
             named_value: false,
             constructor: None,
@@ -127,7 +134,12 @@ impl Receiver {
 
     pub fn then(mut self, step: Step) -> Option<Self> {
         // Bound both long expressions and repeated let x = x.next() chains.
-        if self.steps.len() >= 32 {
+        // Count nested operands as well. A chain of let x = x + x must
+        // never grow an exponential receiver tree.
+        if let Step::FloatBinary(rhs) = &step {
+            self.nested_steps += 1 + rhs.steps.len() + rhs.nested_steps;
+        }
+        if self.steps.len() + self.nested_steps >= 32 {
             return None;
         }
         self.steps.push(step);
@@ -174,6 +186,15 @@ pub fn success(pat: &Pat, source: Option<Receiver>, block: usize) -> Option<(Str
             ))))?
             .then(Step::Bind(id.mutability.is_some()))?,
     ))
+}
+
+pub fn iteration_bindings(pat: &Pat, source: Receiver) -> Vec<(String, Receiver)> {
+    if let Pat::Ident(id) = pat {
+        if id.by_ref.is_none() && id.subpat.is_none() && id.attrs.is_empty() {
+            return vec![(ident(&id.ident), source)];
+        }
+    }
+    tuple_bindings(pat, source)
 }
 
 pub fn tuple_bindings(pat: &Pat, source: Receiver) -> Vec<(String, Receiver)> {
@@ -400,6 +421,7 @@ impl Scope<'_> {
         let second_only = partial(1);
         Some(TypeName {
             dynamic: false,
+            impl_bound: false,
             second_only,
             layered: false,
             intrinsic: None,
@@ -418,6 +440,7 @@ impl Scope<'_> {
         TypeName {
             layered: false,
             dynamic: false,
+            impl_bound: false,
             second_only: None,
             intrinsic: Some(kind),
             first_only: element.and_then(|t| self.ty(t)).map(Box::new),
@@ -464,6 +487,43 @@ impl Scope<'_> {
         Some((slot, self.ty(&pair.elems[1 - slot])?))
     }
 
+    pub fn variant_binding(
+        &self,
+        pat: &Pat,
+        source: Option<Receiver>,
+    ) -> Option<(String, Receiver)> {
+        let Pat::TupleStruct(p) = pat else {
+            return None;
+        };
+        if p.qself.is_some()
+            || !p.attrs.is_empty()
+            || p.elems.len() != 1
+            || p.path.segments.len() < 2
+            || !p.path.segments.iter().all(|s| s.arguments.is_none())
+        {
+            return None;
+        }
+        let Pat::Ident(id) = p.elems.first()? else {
+            return None;
+        };
+        if id.by_ref.is_some() || id.subpat.is_some() || !id.attrs.is_empty() {
+            return None;
+        }
+        let mut path = p.path.clone();
+        let variant = ident(&path.segments.pop()?.into_value().ident);
+        path.segments.pop_punct();
+        let owner = if path.is_ident("Self") {
+            self.implementation?.0.clone()
+        } else {
+            self.path(&path)?
+        };
+        let writable = id.mutability.is_some();
+        let value = source?
+            .then(Step::Variant(Box::new(owner), variant, writable))?
+            .then(Step::Bind(writable))?;
+        Some((ident(&id.ident), value))
+    }
+
     pub fn ty(&self, ty: &Type) -> Option<TypeName> {
         match ty {
             Type::Reference(r) => {
@@ -485,6 +545,29 @@ impl Scope<'_> {
                         .collect::<Option<_>>()?,
                 );
                 Some(out)
+            }
+            Type::Ptr(p) => Some(self.builtin(
+                if p.mutability.is_some() {
+                    Standard::MutPtr
+                } else {
+                    Standard::ConstPtr
+                },
+                Borrow::Owned,
+                None,
+            )),
+            Type::ImplTrait(t) if t.bounds.len() == 1 => {
+                let syn::TypeParamBound::Trait(bound) = t.bounds.first()? else {
+                    return None;
+                };
+                if bound.lifetimes.is_some()
+                    || !matches!(bound.modifier, syn::TraitBoundModifier::None)
+                {
+                    return None;
+                }
+                let mut ty = self.path(&bound.path)?;
+                ty.dynamic = true;
+                ty.impl_bound = true;
+                Some(ty)
             }
             Type::TraitObject(obj) if obj.dyn_token.is_some() && obj.bounds.len() == 1 => {
                 let syn::TypeParamBound::Trait(bound) = obj.bounds.first()? else {
@@ -533,6 +616,33 @@ impl Scope<'_> {
             Expr::Index(i) if i.attrs.is_empty() => self
                 .receiver(&i.expr, locals)?
                 .then(Step::Index(Selector::index(&i.index, locals)?)),
+            Expr::Binary(bin)
+                if bin.attrs.is_empty()
+                    && matches!(
+                        bin.op,
+                        syn::BinOp::Add(_)
+                            | syn::BinOp::Sub(_)
+                            | syn::BinOp::Mul(_)
+                            | syn::BinOp::Div(_)
+                            | syn::BinOp::Rem(_)
+                    ) =>
+            {
+                self.receiver(&bin.left, locals)?
+                    .then(Step::FloatBinary(Box::new(
+                        self.receiver(&bin.right, locals)?,
+                    )))
+            }
+            Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Neg(_)) => {
+                self.receiver(&u.expr, locals)?.then(Step::FloatNeg)
+            }
+            Expr::Range(r)
+                if r.attrs.is_empty()
+                    && matches!(r.limits, syn::RangeLimits::HalfOpen(_))
+                    && matches!(r.start.as_deref(),Some(Expr::Lit(syn::ExprLit{lit:syn::Lit::Int(n),..})) if n.suffix().is_empty()) =>
+            {
+                self.receiver(r.end.as_deref()?, locals)?
+                    .then(Step::IntegerRange)
+            }
             Expr::Cast(c) if c.attrs.is_empty() => {
                 Receiver::typed(self.ty(&c.ty)?).then(Step::NumericCast)
             }
@@ -540,9 +650,15 @@ impl Scope<'_> {
                 let (kind, borrow) = match &l.lit {
                     syn::Lit::Str(_) => (Standard::Text, Borrow::Shared),
                     syn::Lit::ByteStr(_) => (Standard::Slice, Borrow::Shared),
-                    syn::Lit::Float(n) if matches!(n.suffix(), "f32" | "f64") => {
-                        (Standard::Float, Borrow::Owned)
-                    }
+                    syn::Lit::Float(n) => (
+                        match n.suffix() {
+                            "f32" => Standard::Float32,
+                            "f64" => Standard::Float,
+                            "" => Standard::FloatLiteral,
+                            _ => return None,
+                        },
+                        Borrow::Owned,
+                    ),
                     syn::Lit::Int(n) if Standard::path(n.suffix()) == Some(Standard::Integer) => {
                         (Standard::Integer, Borrow::Owned)
                     }

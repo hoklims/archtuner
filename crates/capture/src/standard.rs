@@ -17,6 +17,10 @@ pub enum Standard {
     AtomicCount,
     SharedResult,
     Float,
+    Float32,
+    FloatLiteral,
+    ConstPtr,
+    MutPtr,
     Instant,
     Duration,
     RefCell,
@@ -24,6 +28,9 @@ pub enum Standard {
     RefMut,
     Slice,
     SliceIter,
+    MapIter,
+    OsStr,
+    CowText,
     Iterator,
     SharedOption,
     SharedPointer,
@@ -61,13 +68,15 @@ impl Standard {
             "std::sync::atomic::AtomicUsize" | "core::sync::atomic::AtomicUsize" => {
                 Self::AtomicCount
             }
-            "f32" | "f64" => Self::Float,
+            "f32" => Self::Float32,
+            "f64" => Self::Float,
             "std::time::Instant" => Self::Instant,
             "std::time::Duration" | "core::time::Duration" => Self::Duration,
             "std::cell::RefCell" | "core::cell::RefCell" => Self::RefCell,
             "std::cell::Ref" | "core::cell::Ref" => Self::RefGuard,
             "std::cell::RefMut" | "core::cell::RefMut" => Self::RefMut,
             "std::path::Path" => Self::Path,
+            "std::ffi::OsStr" => Self::OsStr,
             "std::path::PathBuf" => Self::PathBuf,
             "std::rc::Rc" | "std::sync::Arc" => Self::SharedPointer,
             "std::slice::Iter" | "core::slice::Iter" => Self::SliceIter,
@@ -135,9 +144,24 @@ impl Standard {
         let family = match self {
             Self::OrderedMap => Self::Map,
             Self::OrderedSet => Self::Set,
+            Self::Float32 => Self::Float,
+            Self::MapIter if name == "next" && arity == 0 && writable => {
+                return Some(Output::Carry(Self::Option))
+            }
+            Self::MapIter => Self::Iterator,
             other => other,
         };
         let output = match (family, name, arity) {
+            // Raw pointer methods have no bearing on the type of the
+            // pointee. Reading ends the chain; a cast retains mutability.
+            (
+                Self::ConstPtr | Self::MutPtr,
+                "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub" | "wrapping_offset",
+                1,
+            )
+            | (Self::ConstPtr | Self::MutPtr, "cast", 0) => Output::Known(self),
+            (Self::ConstPtr | Self::MutPtr, "is_null" | "read" | "read_unaligned", 0)
+            | (Self::MutPtr, "write" | "write_unaligned", 1) => Output::Stop,
             (Self::Any, "downcast_ref", 0) => Output::Known(Self::Option),
             (Self::Any, "downcast_mut", 0) if writable => Output::Known(Self::Option),
             (Self::Any, "is", 0) => Output::Stop,
@@ -188,7 +212,8 @@ impl Standard {
             (Self::Duration, "as_secs" | "as_millis" | "as_micros" | "as_nanos", 0) => {
                 Output::Known(Self::Integer)
             }
-            (Self::Duration, "as_secs_f32" | "as_secs_f64", 0) => Output::Known(Self::Float),
+            (Self::Duration, "as_secs_f32", 0) => Output::Known(Self::Float32),
+            (Self::Duration, "as_secs_f64", 0) => Output::Known(Self::Float),
             (Self::RefCell, "borrow", 0) => Output::Guard,
             (Self::RefCell, "borrow_mut", 0) => Output::Carry(Self::RefMut),
             (Self::RefCell, "replace", 1) => Output::Stop,
@@ -199,7 +224,7 @@ impl Standard {
                 "abs" | "sqrt" | "round" | "ceil" | "floor" | "exp" | "ln" | "log2" | "log10"
                 | "trunc" | "fract",
                 0,
-            ) => Output::Known(Self::Float),
+            ) => Output::Known(self),
             (
                 Self::Float,
                 "is_finite" | "is_infinite" | "is_nan" | "is_sign_negative" | "is_sign_positive",
@@ -276,6 +301,8 @@ impl Standard {
             | (Self::Slice | Self::Vec, "split_at", 1) => Output::Stop,
             (Self::Vec, "as_slice", 0) => Output::Shared(Self::Slice),
             (Self::Slice | Self::Vec, "to_vec", 0) => Output::Known(Self::Vec),
+            (Self::Map, "iter", 0) => Output::Carry(Self::MapIter),
+            (Self::Map, "values", 0) => Output::Carry(Self::SliceIter),
             (Self::Map, "get", 1) => Output::First,
             (Self::Map, "entry", 1) if writable => Output::Carry(Self::Entry),
             (Self::Entry, "and_modify", 1) if owned => Output::Preserve,
@@ -288,12 +315,8 @@ impl Standard {
             (Self::Vec | Self::Map | Self::Set, "retain", 1) if writable => Output::Stop,
             (Self::Slice | Self::Vec, "get", 1) => Output::Known(Self::Option),
             (Self::Slice | Self::Vec, "chunks" | "chunks_exact" | "windows", 1)
-            | (Self::Map, "keys" | "values", 0)
-            | (
-                Self::Map | Self::Set | Self::Option | Self::Result | Self::SharedOption,
-                "iter",
-                0,
-            )
+            | (Self::Map, "keys", 0)
+            | (Self::Set | Self::Option | Self::Result | Self::SharedOption, "iter", 0)
             | (Self::Vec | Self::Map | Self::Set | Self::Option | Self::Result, "into_iter", 0) => {
                 Output::Known(Self::Iterator)
             }
@@ -378,24 +401,35 @@ impl Standard {
                 Output::Known(Self::Result)
             }
 
+            (Self::Path | Self::PathBuf, "parent", 0) => {
+                Output::Nested(Self::Option, Self::Path, true)
+            }
+            (Self::Path | Self::PathBuf, "metadata" | "symlink_metadata", 0) => {
+                Output::Nested(Self::Result, Self::Metadata, false)
+            }
+            (Self::Path | Self::PathBuf | Self::OsStr, "to_string_lossy", 0) => {
+                Output::Known(Self::CowText)
+            }
+            (Self::CowText, "into_owned", 0) if owned => Output::Known(Self::String),
+            (Self::Path | Self::PathBuf, "as_os_str", 0) => Output::Shared(Self::OsStr),
+            (Self::OsStr | Self::Path | Self::PathBuf, "to_str", 0) => {
+                Output::Nested(Self::Option, Self::Text, true)
+            }
             (Self::PathBuf, "as_path", 0) => Output::Shared(Self::Path),
             (Self::Path | Self::PathBuf, "display", 0) => Output::Known(Self::Display),
             (Self::Path | Self::PathBuf, "to_path_buf", 0)
             | (Self::Path | Self::PathBuf, "join" | "with_extension" | "with_file_name", 1) => {
                 Output::Known(Self::PathBuf)
             }
-            (
-                Self::Path | Self::PathBuf,
-                "file_name" | "file_stem" | "extension" | "parent" | "to_str",
-                0,
-            ) => Output::Known(Self::Option),
+            (Self::Path | Self::PathBuf, "file_name" | "file_stem" | "extension", 0) => {
+                Output::Nested(Self::Option, Self::OsStr, true)
+            }
             (Self::Path | Self::PathBuf, "components" | "iter" | "ancestors", 0) => {
                 Output::Known(Self::Iterator)
             }
             (
                 Self::Path | Self::PathBuf,
-                "is_dir" | "is_file" | "exists" | "is_absolute" | "is_relative" | "as_os_str"
-                | "to_string_lossy",
+                "is_dir" | "is_file" | "exists" | "is_absolute" | "is_relative",
                 0,
             )
             | (Self::Path | Self::PathBuf, "starts_with" | "ends_with" | "strip_prefix", 1) => {
@@ -429,6 +463,7 @@ impl Standard {
 pub enum Output {
     Stop,
     Known(Standard),
+    Nested(Standard, Standard, bool),
     Shared(Standard),
     Mutable(Standard),
     MutablePayload,

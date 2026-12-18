@@ -3014,3 +3014,228 @@ fn mutable_cell_projection_requires_a_writable_guard() {
     assert_eq!(v["coverage"]["local_method_calls"], 1);
     assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
 }
+
+#[test]
+fn inherited_signature_keeps_dynamic_dispatch_unknown_and_projects_rows() {
+    let r = Repo::new("mod api;mod model;mod reader;mod client;");
+    r.put("src/model.rs", "pub struct Row;");
+    r.put("src/api.rs","use crate::model::Row;pub trait Load{fn rows(&self,n:usize)->Result<Vec<Row>,()>;}pub trait Store:Load{}");
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Row{pub fn read(&self){} pub fn edit(&mut self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::api::Store;
+struct Row;
+fn f(x:&dyn Store)->Result<(),()>{
+ let rows=x.rows(1)?;
+ for item in &rows{item.read();item.edit();}
+ x.rows().unwrap();
+ Ok(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["standard_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 1);
+}
+
+#[test]
+fn trait_output_requires_a_unique_synchronous_signature() {
+    let r = Repo::new(
+        r#"struct Row;impl Row{fn read(&self){}}
+ trait A{fn load(&self)->Row;} trait B{fn load(&self)->Row;}
+ trait Both:A+B{} trait Later{async fn load(&self)->Row;}
+ fn f(x:&dyn Both, y:&dyn Later){x.load().read();y.load().read();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+}
+
+#[test]
+fn enum_payload_borrow_and_owner_follow_the_matching_variant() {
+    let r = Repo::new("mod model;mod reader;mod client;");
+    r.put(
+        "src/model.rs",
+        "pub struct Meter;pub enum Node{Value(Meter),Empty}",
+    );
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Meter{pub fn read(&self){} pub fn edit(&mut self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Node as State;
+struct Meter;enum Other{Value(Meter)}
+fn inspect(cell:&std::cell::RefCell<State>){
+ let g=cell.borrow();
+ match &*g{State::Value(x)=>{x.read();x.edit();},_=>{}}
+ if let Other::Value(x)=&*g{x.read();}
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 1);
+}
+
+#[test]
+fn primitive_arithmetic_needs_compatible_numeric_operands() {
+    let r = Repo::new(
+        r#"struct Curve{gain:f64}struct Bias;
+fn f(x:f64,c:&Curve,b:Bias,y:f32){
+ let v=(-(x-1.0)*c.gain).exp();
+ (v/x).abs();
+ (x+b).abs();
+ (b-x).sqrt();
+ (1.0+2.0).sqrt();
+ (x+y).abs();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+}
+
+#[test]
+fn raw_pointer_methods_distinguish_mutability_arity_and_terminal_reads() {
+    let r = Repo::new(
+        r#"unsafe fn inspect(mut p:*const u8,q:*mut u8){
+ q.add(1).cast::<u16>().write_unaligned(2);
+ p.wrapping_sub(1).write(1);
+ p.read().is_null();
+ p.offset();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 5);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+}
+
+#[test]
+fn standard_path_and_none_bindings_do_not_leak_into_shadows() {
+    let r = Repo::new(
+        r#"fn f(p:&std::path::Path){
+ let mut v=None;
+ v=Some(1u8);
+ v.expect("value");
+ p.parent().unwrap().to_path_buf();
+ p.symlink_metadata().unwrap().is_file();
+ {use crate::fake::None; None.expect("other");}
+}
+mod fake{pub struct None;}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 7);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn shared_map_iterators_bind_the_key_and_value_without_granting_write_access() {
+    let r = Repo::new("mod key;mod value;mod client;");
+    r.put(
+        "src/key.rs",
+        "pub struct Key;impl Key{pub fn name(&self){}}",
+    );
+    r.put(
+        "src/value.rs",
+        "pub struct Value;impl Value{pub fn read(&self){} pub fn edit(&mut self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::{key::Key,value::Value};
+ fn sample(rows:&std::collections::HashMap<Key,Value>){
+ for (k,v) in rows.iter(){k.name();v.read();v.edit();}
+ rows.iter().for_each(|(k,v)| {k.name();v.read();});
+ let (_,v)=rows.iter().next().unwrap();
+ v.read();
+ }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 5);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "key")["kinds"]["method"], 2);
+    assert_eq!(edge(&v, "client", "value")["kinds"]["method"], 3);
+}
+
+#[test]
+fn supertrait_collisions_and_implicit_conversions_withhold_the_output() {
+    let r = Repo::new(
+        r#"struct A;impl A{fn read(&self)->u8{1}}
+ struct B;impl B{fn read(&self)->u32{2}}
+ mod api{pub trait Parent{fn row(&mut self)->crate::B;}
+ pub trait Source:Parent{fn row(&self)->crate::A;}}
+ trait Feed{fn into_iter(&self)->A;}
+ impl Iterator for B{type Item=();fn next(&mut self)->Option<()>{None}}
+ impl IntoIterator for &mut (dyn Feed + '_){type Item=();type IntoIter=B;fn into_iter(self)->B{B}}
+ fn f(x:&mut dyn api::Source,y:&mut dyn Feed){x.row().read();y.into_iter().read();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+}
+
+#[test]
+fn binding_macros_remain_opaque_through_renaming_and_forwarding() {
+    let r = Repo::new(
+        r#"macro_rules! bind {($id:ident)=>{let $id=Bias;}}
+ struct Bias;
+ fn alias(x:f64,y:f64){use bind as replace;replace!(x);(x+y).abs();}
+ fn relay(x:f64,y:f64){macro_rules! pass{($n:ident)=>{bind!($n);}} pass!(y);(x+y).abs();}
+ fn clean(x:f64,y:f64){(x+y).abs();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn range_collect_and_let_else_follow_proven_inputs() {
+    let r = Repo::new(
+        r#"struct Row;impl Row{fn read(&self){}}
+ fn f(n:usize,v:Option<Row>){
+ let _:Vec<_>=(0..n).map(|i|i).collect();
+ let Some(row)=v else{return;};row.read();
+ (0..unknown()).map(|x|x);
+ }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn layered_variant_and_unknown_implementations_do_not_guess_a_provider() {
+    let r = Repo::new(
+        r#"struct Item;impl Item{fn into(&self)->u8{1}}
+ enum Node{V(&'static &'static Item)}
+ fn inspect(n:Node)->&'static &'static Item{match n{Node::V(x)=>x.into()}}
+ struct Wrapper<T>(T);impl<T> Wrapper<T>{fn consume(self){}}
+ trait Build<T>{fn build(self)->Wrapper<T>;}
+ fn examine(x:impl Build<u8>){x.build().consume();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+}
+
+#[test]
+fn filesystem_results_require_standard_paths() {
+    let r = Repo::new(
+        r#"use std::fs::metadata;
+ fn f(p:&std::path::Path){
+ metadata(p).unwrap().is_file();
+ p.extension().unwrap().to_string_lossy().into_owned();
+ {use crate::fake::metadata;metadata(p).unwrap();}
+ }
+ mod fake{pub fn metadata(_: &std::path::Path) {}}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 6);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
