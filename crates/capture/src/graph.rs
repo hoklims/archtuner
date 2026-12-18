@@ -1478,7 +1478,7 @@ impl<'a> Dispatch<'a> {
                         Standard::Result => "Ok",
                         _ => return None,
                     };
-                    if pattern.as_ref().is_some_and(|(id, block)| {
+                    if pattern.as_ref().is_some_and(|(id, block, _)| {
                         id != expected || !self.prelude_variant(file, &source, *block, id)
                     }) || (pattern.is_none() && borrow != Borrow::Owned)
                     {
@@ -1486,6 +1486,14 @@ impl<'a> Dispatch<'a> {
                     }
                     ty = self.value(owner, payload)?;
                     if borrow != Borrow::Owned {
+                        // Only model the default binding mode over an owned
+                        // payload. An explicit mut can reset binding mode in
+                        // older editions, and layered borrows cannot be
+                        // represented by a single Borrow.
+                        let (_, _, explicit_mut) = pattern.as_ref()?;
+                        if *explicit_mut || *ty.borrow() != Borrow::Owned {
+                            return None;
+                        }
                         *ty.borrow() = borrow;
                     }
                     reference = *ty.borrow() != Borrow::Owned;

@@ -1867,3 +1867,34 @@ fn f(x:&mut Option<Item>) {
     assert_eq!(calls[0]["line"], 3);
     assert_eq!(calls[1]["line"], 5);
 }
+
+#[test]
+fn explicit_mut_patterns_and_nested_borrows_cannot_claim_a_mutable_clone() {
+    let r = Repo::new("mod model; mod provider; mod client;");
+    r.put("src/model.rs", "#[derive(Copy,Clone)] pub struct Item;");
+    r.put(
+        "src/provider.rs",
+        "impl crate::model::Item {pub fn clone(&mut self)->u8{1}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Item;
+type View = &'static Item;
+fn f(x:&mut Option<Item>,y:&mut Option<&Item>,z:&mut Option<View>,r:&mut Result<Item,()>) {
+    if let Some(mut v)=x { let _:Item=v.clone(); }
+    match x { Some(mut v)=>{let _:Item=v.clone();}, None=>{} }
+    if let Some(v)=y { let _=v.clone(); }
+    match y { Some(v)=>{let _=v.clone();}, None=>{} }
+    if let Some(v)=z { let _=v.clone(); }
+    if let Ok(mut v)=r { let _:Item=v.clone(); }
+    if let Some(v)=x { let _:u8=v.clone(); }
+    if let Ok(v)=r { let _:u8=v.clone(); }
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 6);
+    assert_eq!(v["coverage"]["local_method_calls"], 2);
+    let calls = &edge(&v, "client", "provider")["evidence"];
+    assert_eq!(calls[0]["line"], 10);
+    assert_eq!(calls[1]["line"], 11);
+}

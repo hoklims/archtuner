@@ -130,7 +130,7 @@ The counters in `scan --json`, `check --json`, `coverage.json` and the `observed
 
 ## Rust method resolution and platform checks in 0.11
 
-For `load()?.read()`, capture follows the declared success type of an accessible, synchronous, non-generic function. The same rule applies to simple `Some(x)` and `Ok(x)` bindings in `if let` and `match`. A mutable local can call an inherent method requiring `&mut self`. An implementation of a trait can also call inherent methods on its concrete `self`.
+For `load()?.read()`, capture follows the declared success type of an accessible, synchronous, non-generic function. The same rule applies to simple `Some(x)` and `Ok(x)` bindings in `if let` and `match`. For a borrowed container, explicit `mut` bindings and borrowed payloads remain unresolved. A mutable local can call an inherent method requiring `&mut self`. An implementation of a trait can also call inherent methods on its concrete `self`.
 
 `resolved_method_calls` combines `local_method_calls` and `standard_method_calls`. Only the former can create a local method dependency. The standard library subset checks the receiver path, method, argument count and borrow. It covers selected synchronization, collection, string, option and result operations. This is static attribution. It does not check argument types, expand arbitrary macros or resolve dynamic dispatch.
 

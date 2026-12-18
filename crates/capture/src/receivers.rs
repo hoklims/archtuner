@@ -39,7 +39,7 @@ pub enum Step {
     Field(String),
     Bind(bool),
     Deref,
-    Success(Option<(String, usize)>),
+    Success(Option<(String, usize, bool)>),
     Method(String, usize),
     Borrow(Borrow),
 }
@@ -112,7 +112,11 @@ pub fn success(pat: &Pat, source: Option<Receiver>, block: usize) -> Option<(Str
     Some((
         ident(&id.ident),
         source?
-            .then(Step::Success(Some((variant, block))))?
+            .then(Step::Success(Some((
+                variant,
+                block,
+                id.mutability.is_some(),
+            ))))?
             .then(Step::Bind(id.mutability.is_some()))?,
     ))
 }

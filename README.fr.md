@@ -108,7 +108,7 @@ Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.ob
 
 ## Méthodes Rust et variantes de plateforme en 0.11
 
-Dans `load()?.read()`, ArchTuner suit le type de succès déclaré par une fonction accessible, synchrone et non générique. Il reconnaît aussi les liaisons simples `Some(x)` et `Ok(x)` dans `if let` et `match`. Une variable mutable peut appeler une méthode qui exige `&mut self`. Dans une implémentation de trait, le type concret de `self` permet de retrouver ses méthodes propres.
+Dans `load()?.read()`, ArchTuner suit le type de succès déclaré par une fonction accessible, synchrone et non générique. Il reconnaît aussi les liaisons simples `Some(x)` et `Ok(x)` dans `if let` et `match`. Sur un conteneur emprunté, un motif avec `mut` explicite ou un contenu lui-même emprunté reste indéterminé. Une variable mutable peut appeler une méthode qui exige `&mut self`. Dans une implémentation de trait, le type concret de `self` permet de retrouver ses méthodes propres.
 
 `resolved_method_calls` additionne `local_method_calls` et `standard_method_calls`. Seuls les appels locaux peuvent créer un lien entre fichiers du projet. Pour certaines opérations de synchronisation, de collection et de traitement de chaînes, d’options ou de résultats, ArchTuner vérifie le chemin du type standard, le nom de la méthode, le nombre d’arguments et l’emprunt. Cette attribution statique laisse de côté le typage des arguments, les macros arbitraires et les appels dynamiques.
 
