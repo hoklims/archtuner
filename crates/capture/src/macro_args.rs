@@ -78,7 +78,7 @@ pub fn binds_pattern(tokens: proc_macro2::TokenStream) -> bool {
 
 // Match the entire definition, including the use of each metavariable.
 // A second arm, extra operation or repeated/reordered argument is opaque.
-pub fn forwarder(item: &syn::ItemMacro) -> Option<String> {
+pub fn forwarder(item: &syn::ItemMacro) -> Option<syn::Ident> {
     if !item
         .attrs
         .iter()
@@ -142,7 +142,7 @@ pub fn forwarder(item: &syn::ItemMacro) -> Option<String> {
         if !body.is_empty() || !outer.is_empty() || actual.to_string() != expected.to_string() {
             return Err(input.error("not a single forwarding call"));
         }
-        Ok(super::receivers::ident(&method))
+        Ok(method)
     })
     .parse2(item.mac.tokens.clone())
     .ok()

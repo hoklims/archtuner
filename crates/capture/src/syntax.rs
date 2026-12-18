@@ -1016,7 +1016,8 @@ impl<'s> Visit<'s> for Collector<'_> {
                 if let Some(id) = &def.ident {
                     let method = (self.block == 0 && self.scope.is_empty())
                         .then(|| macro_args::forwarder(def))
-                        .flatten();
+                        .flatten()
+                        .map(|method| name(&method));
                     if macro_args::binds_pattern(def.mac.tokens.clone()) {
                         self.facts.binders.insert(name(id));
                     }
