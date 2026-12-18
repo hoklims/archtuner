@@ -381,41 +381,51 @@ impl Standard {
     }
 
     pub fn constructs(self, name: &str, arity: usize) -> bool {
-        use Standard::*;
         matches!(
             (self, name, arity),
-            (Vec | String | Map | Set | OrderedMap | OrderedSet, "new", 0)
-                | (Vec | String | Map | Set, "with_capacity", 1)
+            (
+                Self::Vec
+                    | Self::String
+                    | Self::Map
+                    | Self::Set
+                    | Self::OrderedMap
+                    | Self::OrderedSet,
+                "new",
+                0
+            ) | (
+                Self::Vec | Self::String | Self::Map | Self::Set,
+                "with_capacity",
+                1
+            )
         )
     }
 
     pub fn accepts(self, method: &str, arity: usize, borrow: Borrow, mutable: bool) -> bool {
-        use Standard::*;
         let family = match self {
-            OrderedMap => Map,
-            OrderedSet => Set,
+            Self::OrderedMap => Self::Map,
+            Self::OrderedSet => Self::Set,
             other => other,
         };
         match (family, method, arity) {
-            (AtomicBool, "load", 1)
-            | (AtomicBool, "store", 2)
-            | (Mutex, "lock" | "try_lock", 0)
-            | (Condvar, "notify_one" | "notify_all", 0)
-            | (Condvar, "wait", 1)
-            | (Vec | String | Map | Set, "len" | "is_empty", 0)
-            | (Map, "get" | "contains_key", 1)
-            | (Set, "contains", 1)
-            | (Option, "is_some" | "is_none", 0)
-            | (Result, "is_ok" | "is_err", 0) => true,
-            (Option | Result, "unwrap" | "unwrap_or_default", 0)
-            | (Option | Result, "expect" | "unwrap_or" | "unwrap_or_else", 1) => {
+            (Self::AtomicBool, "load", 1)
+            | (Self::AtomicBool, "store", 2)
+            | (Self::Mutex, "lock" | "try_lock", 0)
+            | (Self::Condvar, "notify_one" | "notify_all", 0)
+            | (Self::Condvar, "wait", 1)
+            | (Self::Vec | Self::String | Self::Map | Self::Set, "len" | "is_empty", 0)
+            | (Self::Map, "get" | "contains_key", 1)
+            | (Self::Set, "contains", 1)
+            | (Self::Option, "is_some" | "is_none", 0)
+            | (Self::Result, "is_ok" | "is_err", 0) => true,
+            (Self::Option | Self::Result, "unwrap" | "unwrap_or_default", 0)
+            | (Self::Option | Self::Result, "expect" | "unwrap_or" | "unwrap_or_else", 1) => {
                 borrow == Borrow::Owned
             }
-            (Vec | String, "push", 1)
-            | (String, "push_str", 1)
-            | (Map, "insert", 2)
-            | (Set, "insert", 1)
-            | (Vec | String | Map | Set, "clear", 0) => {
+            (Self::Vec | Self::String, "push", 1)
+            | (Self::String, "push_str", 1)
+            | (Self::Map, "insert", 2)
+            | (Self::Set, "insert", 1)
+            | (Self::Vec | Self::String | Self::Map | Self::Set, "clear", 0) => {
                 borrow == Borrow::Mutable || (borrow == Borrow::Owned && mutable)
             }
             _ => false,
