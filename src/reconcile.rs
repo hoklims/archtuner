@@ -53,6 +53,15 @@ fn summary(v: &J) -> String {
     let evidence = &v["coverage_evidence"];
     if v["observed"]["qualified_paths"].is_number() {
         let c = &v["observed"];
+        writeln!(
+            s,
+            "\nAppels de méthode résolus · {} sur {} · macros analysées · {} sur {}.",
+            c["resolved_method_calls"],
+            c["method_calls"],
+            c["analyzed_macro_calls"],
+            c["macro_calls"]
+        )
+        .unwrap();
         writeln!(s,"\nDans la copie, imports de bloc non résolus · {} sur {} · chemins qualifiés non résolus · {} sur {}.",
             c["unresolved_block_imports"],c["block_imports"],c["unresolved_paths"],c["qualified_paths"]).unwrap();
     }

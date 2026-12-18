@@ -11,6 +11,7 @@ pub struct Package {
     pub features: Set<String>,
     pub local: Map<String, String>,
     pub external: Set<String>,
+    pub shadowed_crates: Set<String>,
     pub dev: Set<String>,
     pub build: Set<String>,
     pub gaps: Set<&'static str>,
@@ -176,6 +177,9 @@ pub fn packages(
             .extend(["std", "core", "alloc", "proc_macro"].map(String::from));
         if let Some(deps) = table(m, "dependencies") {
             for (name, spec) in deps {
+                if matches!(name.as_str(), "core" | "std") {
+                    p.shadowed_crates.insert(name.clone());
+                }
                 let (base, spec) = if spec.get("workspace").and_then(Value::as_bool) == Some(true) {
                     let Some((base, v)) = manifests
                         .iter()
@@ -223,6 +227,9 @@ pub fn packages(
             p.build.extend(keys(t, "build-dependencies"));
             if let Some(deps) = table(t, "dependencies") {
                 for (n, spec) in deps {
+                    if matches!(n.as_str(), "core" | "std") {
+                        p.shadowed_crates.insert(n.clone());
+                    }
                     if spec.get("path").is_some() || spec.get("workspace").is_some() {
                         p.gaps.insert("conditional_dependency");
                     } else {

@@ -57,7 +57,7 @@ fn projection(out: &mut String, p: &J) {
             if let Some(name)=p["parameter"].as_str() {
                 writeln!(out,"  - Hypothèse à vérifier · remplacer {} par un paramètre générique et conserver un alias concret dans le module initial.",code(name)).unwrap();
             }
-            for (k,name) in [("carried","Dépendances du nouveau module"),("removed_from_provider","Dépendances retirées du module initial")]{
+            for (k,name) in [("carried","Dépendances du nouveau module"),("removed_from_provider","Dépendances retirées du module initial"),("method_clients","Clients qui appellent encore des méthodes du module initial")]{
                 if p[k].as_array().is_some_and(|v|!v.is_empty()) {
                     writeln!(out,"  - {name} · {}",reasons(&p[k])).unwrap();
                 }
@@ -177,6 +177,9 @@ pub(crate) fn recommendations(report: &J) -> String {
         for item in excluded.iter().take(12) {
             let reason = match item["reason"].as_str() {
                 Some("would_expand_cycle") => "Le nombre de modules en cycle augmenterait.",
+                Some("method_dependencies_remain") => {
+                    "Les appels de méthode conservent des liens avec le module initial et le nombre de modules en cycle ne baisse pas."
+                }
                 Some("shared_module_still_cyclic") => "Le module extrait resterait dans un cycle.",
                 Some("unresolved_declarations") => {
                     "Les déclarations à déplacer ou leurs dépendances restent incertaines."

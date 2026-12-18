@@ -64,11 +64,11 @@ Chaque commit fournit ses propres réglages par défaut. Les options `--policy`,
 
 Le volet « Localiser les cycles par révision » donne les lignes à examiner de chaque côté. Le JSON contient un chemin fermé par groupe dans `cycles.evidence.base` et `cycles.evidence.head`, y compris pour un cycle déjà présent ou disparu. Les lignes du côté de départ conservent le nom du fichier avant renommage.
 
-## Imports Rust et chemins qualifiés en 0.8
+## Imports Rust et chemins qualifiés
 
 La capture lit l’édition de chaque paquet, y compris celle héritée du workspace. En Rust 2015, un `use` sans préfixe part de la racine de la cible. Dans les éditions suivantes, un module enfant peut porter le même nom qu’une dépendance externe. Le préfixe `::` permet de viser la dépendance.
 
-ArchTuner suit les alias déclarés avec `extern crate` et rattache un import explicite de macro `#[macro_export]` au fichier qui la définit dans la cible concernée. Les appels restent opaques. Un `use Mode::*` dans un bloc peut aussi être confirmé par une variante sans champ dans un bras de `match` si l’énumération locale est connue et qu’aucune autre liaison ne masque la variante.
+ArchTuner suit les alias déclarés avec `extern crate` et rattache un import explicite de macro `#[macro_export]` au fichier qui la définit dans la cible concernée. Les macros définies par le projet restent opaques. Un `use Mode::*` dans un bloc peut aussi être confirmé par une variante sans champ dans un bras de `match` si l’énumération locale est connue et qu’aucune autre liaison ne masque la variante.
 
 Un `use` dans une fonction reste limité à son bloc et à ses descendants. Il peut apparaître après sa première utilisation. Le moteur suit les alias, les imports groupés et les réexportations. Pour confirmer un import avec `*`, il cherche un usage actif et non masqué. Plusieurs imports de variantes dans un même bloc sont admis lorsque leurs énumérations sont connues et que leurs noms de variantes sont disjoints.
 
@@ -79,11 +79,34 @@ fn lire() {
 }
 ```
 
-Ici, `api` désigne `catalogue` uniquement dans `lire`. Le moteur sait également rattacher `crate::catalogue::Produit::nouveau()` au fichier qui déclare le type ou le réexporte. Si un import de `Produit` établit déjà ce lien, `Produit::nouveau()` ne le compte pas deux fois. La capture reconnaît aussi les paramètres de type, `Self` dans une implémentation ou un trait, les types primitifs et les noms usuels du prélude. Elle identifie le propriétaire de la dépendance sans vérifier l’existence du membre associé. Les appels par méthode tels que `valeur.calculer()` restent incertains.
+Ici, `api` désigne `catalogue` uniquement dans `lire`. Le moteur sait également rattacher `crate::catalogue::Produit::nouveau()` au fichier qui déclare le type ou le réexporte. Si un import de `Produit` établit déjà ce lien, `Produit::nouveau()` ne le compte pas deux fois. La capture reconnaît aussi les paramètres de type, `Self` dans une implémentation ou un trait, les types primitifs et les noms usuels du prélude. Elle identifie le propriétaire de la dépendance sans vérifier l’existence du membre associé.
 
 Dans `scan --json` et `check --json`, consulte `block_imports`, `unresolved_block_imports`, `qualified_paths` et `unresolved_paths`. Les imports de bloc sont compris dans le total des imports. Les chemins qualifiés sont comptés séparément. `path_issues` donne jusqu’à cinq emplacements. Le rapport `reconcile` présente les quatre compteurs de la copie sous `observed`. Le contrôle `check --strict` conserve sa règle sur les imports. Le contrôle `reconcile --fail-on-mismatch` exige toujours une capture complète.
 
-## Vérifier une prévision sur une copie en 0.8
+## Méthodes et macros Rust en 0.9
+
+```rust
+use crate::domain::Gauge;
+
+fn check(g: &Gauge) {
+    assert!(g.read() > 0);
+}
+```
+
+Si le type est déclaré dans `domain.rs` et que son unique méthode inhérente `read` accessible est définie dans `provider.rs`, le graphe relève les deux dépendances. Le lien vers le fichier de l’implémentation porte le contexte `method` et la ligne de l’appel. Une extraction de données conserve les liens de méthode vers le fournisseur initial. `projection.method_clients` liste les clients concernés.
+
+Le moteur examine notamment `self`, les paramètres et variables de type concret, les champs directs et certains constructeurs dont le retour est explicitement `Self`. Il vérifie le nom, le nombre d’arguments, la visibilité et le type du récepteur. Les traits, les types externes, les spécialisations non prouvées et les chaînes de retours inconnus peuvent conserver le diagnostic `method_dispatch`. L’analyse syntaxique ne remplace pas la vérification des types par Rust.
+
+Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` et d’autres macros standard, ArchTuner visite les expressions des arguments sans exécuter ni développer la macro. Un argument peut donc révéler un nouveau lien ou une incertitude. Les appels personnalisés, masqués ou non pris en charge restent `opaque_macro`. Les inclusions restent bloquantes pour une concordance complète.
+
+| Compteurs Rust | Total | Traités | Incertains |
+|---|---|---|---|
+| Méthodes | `method_calls` | `resolved_method_calls` | `unresolved_method_calls` |
+| Macros | `macro_calls` | `analyzed_macro_calls` | `opaque_macro_calls` |
+
+Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
+
+## Vérifier une prévision sur une copie en 0.9
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 
@@ -111,7 +134,7 @@ Ouvre `ecarts/reconciliation.md` pour voir les nombres de modules, de dépendanc
 | `indeterminate` | Le graphe concorde, mais une incertitude a changé ou un obstacle subsiste, par exemple un import inconnu ou une inclusion de code. | 1 |
 | `mismatch` | Le graphe diffère ou un fichier a changé hors du périmètre prévu. Ce constat est prioritaire. | 1 |
 
-Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode, certaines références qualifiées et les macros non développées restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Régénère les prévisions 0.6 et 0.7 avec ce moteur.
+Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode non attribués, certaines références qualifiées et les macros opaques restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Régénère les prévisions 0.6 à 0.8 avec ce moteur.
 
 La comparaison porte sur les modules, les paires orientées et l’association des fichiers aux modules. Les poids, la nature précise de chaque lien et l’équivalence fonctionnelle ne sont pas établis. La commande ne lance aucun code du projet et ne donne aucun droit d’exécution. Le parcours de vérification habituel conserve ses contrôles et joint les écarts au reçu dans `proof.graph_delta`.
 

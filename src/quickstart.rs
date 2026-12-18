@@ -249,6 +249,13 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
         }
         if report["qualified_paths"].is_number() {
             println!(
+                "Rust calls · {} of {} methods resolved · {} of {} macro invocations analyzed",
+                report["resolved_method_calls"],
+                report["method_calls"],
+                report["analyzed_macro_calls"],
+                report["macro_calls"]
+            );
+            println!(
                 "Rust · {} of {} block imports unresolved · {} of {} qualified paths unresolved",
                 report["unresolved_block_imports"],
                 report["block_imports"],
@@ -376,6 +383,12 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
     }
     if coverage["qualified_paths"].is_number() {
         for field in [
+            "method_calls",
+            "resolved_method_calls",
+            "unresolved_method_calls",
+            "macro_calls",
+            "analyzed_macro_calls",
+            "opaque_macro_calls",
             "block_imports",
             "unresolved_block_imports",
             "qualified_paths",

@@ -77,6 +77,327 @@ fn degree_check(v: &Value) {
 }
 
 #[test]
+fn factory_calls_require_a_proven_self_return_and_arity() {
+    let r = Repo::new("mod model; mod client;");
+    r.put("src/model.rs","pub struct X; impl X { pub fn from_id(_:u8)->Self{X} pub fn read(&self){} pub fn new()->String{String::new()} }");
+    r.put(
+        "src/client.rs",
+        "use crate::model::X as Item; fn main(){
+        let x=Item::from_id(1); x.read();
+        Item::from_id(2).read();
+        Item::new().read();
+        Item::from_id().read();
+    }",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(edge(&v, "client", "model")["kinds"]["method"], 2);
+}
+
+#[test]
+fn concrete_type_aliases_require_identical_resolved_parameters() {
+    let r = Repo::new("mod domain; mod provider; mod client;");
+    r.put(
+        "src/domain.rs",
+        "pub struct Wrap<T>(pub T); pub struct Item; pub struct Other;",
+    );
+    r.put("src/provider.rs","use crate::domain::{Wrap, Item}; type Chosen=Wrap<Item>; impl Chosen {pub fn read(&self){}}");
+    r.put(
+        "src/client.rs",
+        "use crate::domain::{Wrap as W, Item as I, Other}; type Client=W<I>;
+        fn f(x:&Client, y:&W<Other>){x.read();y.read();}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "provider")["weight"], 1);
+    r.put("src/client.rs", "type A=B; type B=A; fn f(x:&A){x.read();}");
+    assert_eq!(r.read()["coverage"]["resolved_method_calls"], 0);
+}
+
+#[test]
+fn conditional_locals_remain_uncertain_without_hiding_imports() {
+    let r = Repo::new(
+        r#"fn f(x:&str) {
+        #[cfg(target_endian="little")] let n=x.len();
+        #[cfg(test)] let unused=crate::missing::value();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], true);
+    assert_eq!(v["coverage"]["complete"], false);
+    assert_eq!(v["coverage"]["unresolved_paths"], 0);
+    assert!(v["coverage"]["limitations"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("nested_cfg")));
+}
+
+#[test]
+fn inactive_methods_do_not_expose_calls_and_initializers_see_the_old_binding() {
+    let r = Repo::new(
+        "mod helper; struct X; impl X {
+        #[cfg(test)]fn check(&self){assert!(crate::helper::check());}
+        fn check(&self)->u8{1} }
+        fn f(x:&X){let x=x.check();}",
+    );
+    r.put("src/helper.rs", "pub fn check()->bool{true}");
+    let v = r.read();
+    assert_eq!(v["graph"]["edges"], serde_json::json!([]));
+    assert_eq!(v["coverage"]["resolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["macro_calls"], 0);
+    assert_eq!(v["coverage"]["complete"], true);
+}
+
+#[test]
+fn fields_keep_visibility_and_active_tuple_positions() {
+    let r = Repo::new("mod domain; mod first; mod second; mod client;");
+    r.put(
+        "src/domain.rs",
+        "pub struct A; pub struct B; pub struct C;
+        pub struct Pack(#[cfg(test)]pub A, pub B, pub C); pub struct Hidden{inner:B}",
+    );
+    r.put(
+        "src/first.rs",
+        "impl crate::domain::B {pub fn read(&self){}}",
+    );
+    r.put(
+        "src/second.rs",
+        "impl crate::domain::C {pub fn read(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        "use crate::domain::{Pack,Hidden}; fn run(p:&Pack,h:&Hidden){p.1.read();h.inner.read();}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "second")["kinds"]["method"], 1);
+    assert!(!v["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["from"] == "client" && e["to"] == "first"));
+}
+
+#[test]
+fn mutable_dispatch_needs_compatible_receiver_evidence() {
+    let r = Repo::new(
+        "struct S; impl S { fn change(&mut self){} }
+        fn f(a:&S,b:&mut S){ a.change(); b.change(); }",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["resolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    r.put(
+        "src/lib.rs",
+        "#[derive(Clone)] struct S; impl S {fn clone(&mut self)->u8{1}}
+        fn f(s:S)->S {s.clone()}",
+    );
+    assert_eq!(r.read()["coverage"]["resolved_method_calls"], 0);
+}
+
+#[test]
+fn shadowed_standard_names_do_not_trust_external_aliases() {
+    let r = Repo::new(
+        "extern crate custom as core; mod tools; fn f(){::core::assert!(crate::tools::read());}",
+    );
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ncustom='1'\n",
+    );
+    r.put("src/tools.rs", "pub fn read()->bool{true}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["opaque_macro_calls"], 1);
+    assert_eq!(v["graph"]["edges"], serde_json::json!([]));
+    r.put(
+        "src/lib.rs",
+        "mod tools; fn f(){::std::assert!(crate::tools::read());}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["analyzed_macro_calls"], 1);
+    assert_eq!(edge(&v, "lib", "tools")["weight"], 1);
+    r.put("Cargo.toml","[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nstd={package='other',version='1'}\n");
+    let v = r.read();
+    assert_eq!(v["coverage"]["opaque_macro_calls"], 1);
+    assert_eq!(v["graph"]["edges"], serde_json::json!([]));
+}
+
+#[test]
+fn inherent_methods_follow_the_impl_file_and_rebind_after_an_edit() {
+    let r = Repo::new("mod domain; mod provider; mod client;");
+    r.put("src/domain.rs", "pub struct Gauge;");
+    r.put(
+        "src/provider.rs",
+        "use crate::domain::Gauge; impl Gauge{pub fn read(&self)->u8{1}}",
+    );
+    r.put(
+        "src/client.rs",
+        "use crate::domain::Gauge as Meter;\nfn f(x:&Meter){x.read(); x.read();}",
+    );
+    let mut cache = CaptureCache::default();
+    let v = cache.capture(&r.0).unwrap();
+    assert_eq!(v["coverage"]["complete"], true);
+    assert_eq!(v["coverage"]["method_calls"], 2);
+    assert_eq!(v["coverage"]["resolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 0);
+    let e = edge(&v, "client", "provider");
+    assert_eq!(e["kinds"]["method"], 2);
+    assert_eq!(e["evidence"][0]["line"], 2);
+    assert_eq!(e["evidence"][0]["contexts"], serde_json::json!(["method"]));
+    r.put(
+        "src/provider.rs",
+        "use crate::domain::Gauge; impl Gauge{fn read(&self)->u8{1}}",
+    );
+    let changed = cache.capture(&r.0).unwrap();
+    assert_eq!(changed, r.read());
+    assert_eq!(changed["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(changed["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        changed["uncertainty"]["keys"][0].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn self_fields_constructors_and_shadowing_keep_occurrences_separate() {
+    let r = Repo::new(
+        "struct Inner(u8); impl Inner {fn read(&self)->u8{self.0}}
+        struct Outer { item:Inner } impl Outer {
+            fn take(&self)->u8 {self.item.read()} fn sum(&self)->u8{self.take()+self.take()}
+        }
+        fn run(other:&dyn Unknown) {let x=Inner(1); x.read(); {let x=other; x.read();} x.read();}
+        trait Unknown{fn other(&self);}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["method_calls"], 6);
+    assert_eq!(v["coverage"]["resolved_method_calls"], 5);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(
+        v["graph"]["unresolved"]["items"][0]["reason"],
+        "method_dispatch"
+    );
+    assert_eq!(v["uncertainty"]["keys"][0].as_array().unwrap().len(), 1);
+    assert_eq!(v["coverage"]["complete"], false);
+}
+
+#[test]
+fn method_names_alone_never_prove_dispatch() {
+    for (definition,call) in [
+        ("fn read(&self){}","fn f<T>(x:T){x.read();}"),
+        ("fn read(&self){}","fn f(x:&dyn Other){x.read();}"),
+        ("fn read(&self){}","fn f(x:&Outside){x.read();}"),
+        ("fn read(){}","fn f(x:&X){x.read();}"),
+        ("fn read(&self, n:u8){}","fn f(x:&X){x.read();}"),
+        ("#[cfg(test)] fn read(&self){}","fn f(x:&X){x.read();}"),
+        ("#[cfg(unix)] fn read(&self){}","fn f(x:&X){x.read();}"),
+        ("fn read(&self){} fn read(&self){}","fn f(x:&X){x.read();}"),
+        ("fn read(&mut self){}","trait Read{fn read(&self);} impl Read for X{fn read(&self){}} fn f(mut x:X){x.read();}"),
+        ("fn read(&self){}","fn f(x:X){let _=|x: &dyn Read| x.read();}"),
+    ] {
+        let r=Repo::new(&format!("struct X; impl X{{{definition}}} {call}"));
+        let v=r.read();
+        assert_eq!(v["coverage"]["unresolved_method_calls"],1,"{definition} {call}");
+        assert_eq!(v["coverage"]["complete"],false);
+    }
+}
+
+#[test]
+fn macro_arguments_expose_real_dependencies_without_inventing_a_complete_capture() {
+    let r = Repo::new(
+        "mod helper; fn f(x:&str){
+        #[cfg(test)] assert!(crate::helper::check());
+        assert!(x.is_empty()); unknown!(crate::helper::check());
+    }",
+    );
+    r.put("src/helper.rs", "pub fn check()->bool{true}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["analyzed_macro_calls"], 1);
+    assert_eq!(v["coverage"]["opaque_macro_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(v["graph"]["edges"], serde_json::json!([]));
+    assert_eq!(v["coverage"]["complete"], false);
+}
+
+#[test]
+fn standard_macros_visit_arguments_with_original_locations_and_multiplicity() {
+    let r = Repo::new("mod client; mod tools;");
+    r.put("src/tools.rs", "pub fn read()->u8{1}");
+    r.put(
+        "src/client.rs",
+        r#"fn f(){
+        let _=format!("crate::tools::ignored() {:?}",vec![
+            crate::tools::read(); 3]);
+        assert_eq!(crate::tools::read(),1);
+        assert!(matches!(crate::tools::read(), 1 | 2));
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["complete"], true);
+    assert_eq!(v["coverage"]["macro_calls"], 5);
+    assert_eq!(v["coverage"]["analyzed_macro_calls"], 5);
+    assert_eq!(v["coverage"]["opaque_macro_calls"], 0);
+    assert_eq!(v["coverage"]["qualified_paths"], 3);
+    let e = edge(&v, "client", "tools");
+    assert_eq!(e["weight"], 3);
+    assert_eq!(e["evidence"][0]["line"], 3);
+    r.put("src/client.rs", "fn f(){assert!(crate::tools::missing());}");
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_paths"], 1);
+    assert_eq!(v["coverage"]["complete"], false);
+}
+
+#[test]
+fn hidden_macro_inputs_stay_opaque_and_never_supply_false_edges() {
+    let r = Repo::new("mod client; mod tools;");
+    r.put("src/tools.rs", "pub fn read()->bool{true}");
+    for body in [
+        "macro_rules! assert {($e:expr)=>{()}} fn f(){assert!(crate::tools::read());}",
+        "use another::thing as assert; fn f(){assert!(crate::tools::read());}",
+        "fn f(){custom::assert!(crate::tools::read());}",
+        "fn f(){use other::thing as vec; let _=vec![crate::tools::read()];}",
+        "fn f(){let _=vec![crate::tools::read() => 5];}",
+        "fn f(){debug_custom!(crate::tools::read());}",
+    ] {
+        r.put("src/client.rs", body);
+        let v = r.read();
+        assert_eq!(v["coverage"]["opaque_macro_calls"], 1, "{body}");
+        assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 0, "{body}");
+    }
+    r.put("src/client.rs", r#"fn f(){assert!(include!("other.rs"));}"#);
+    let v = r.read();
+    assert_eq!(v["coverage"]["imports_complete"], false);
+    assert!(v["coverage"]["limitations"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("source_include")));
+}
+
+#[test]
+fn a_parent_macro_change_invalidates_cached_argument_analysis() {
+    let r = Repo::new("mod client; mod tools;");
+    r.put("src/tools.rs", "pub fn read()->bool{true}");
+    r.put("src/client.rs", "fn f(){assert!(crate::tools::read());}");
+    let mut cache = CaptureCache::default();
+    let first = cache.capture(&r.0).unwrap();
+    assert_eq!(first["coverage"]["analyzed_macro_calls"], 1);
+    for parent in [
+        "macro_rules! assert {($e:expr)=>{()}}",
+        "#![no_implicit_prelude]",
+        "#[macro_use] extern crate helper;",
+    ] {
+        r.put("src/lib.rs", &format!("{parent}\nmod client; mod tools;"));
+        let v = cache.capture(&r.0).unwrap();
+        assert_eq!(v, r.read());
+        assert_eq!(v["coverage"]["opaque_macro_calls"], 1, "{parent}");
+        assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 0);
+    }
+    r.put("src/lib.rs", "mod client; mod tools;");
+    assert_eq!(cache.capture(&r.0).unwrap(), first);
+}
+
+#[test]
 fn a_block_alias_cannot_prove_an_unrelated_module_glob() {
     let r = Repo::new("mod left; mod right; mod client;");
     r.put("src/left.rs", "pub enum Light { Wrong }");

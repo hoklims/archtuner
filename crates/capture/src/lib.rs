@@ -4,7 +4,9 @@
 mod cargo;
 mod fingerprint;
 mod graph;
+mod macro_args;
 pub mod portable;
+mod receivers;
 mod syntax;
 
 use fingerprint::digest;
@@ -111,6 +113,7 @@ impl CaptureCache {
         self.reused_files = 0;
         self.parsed_files = 0;
         self.parsed.retain(|file, _| inv.rust.contains_key(file));
+        let mut reused = Set::new();
         for (file, bytes) in &inv.rust {
             let f = packages
                 .iter()
@@ -124,9 +127,10 @@ impl CaptureCache {
                 .is_some_and(|(hash, features, _)| hash == &inv.files[file] && *features == f)
             {
                 self.reused_files += 1;
+                reused.insert(file.clone());
             } else {
                 let parsed = match std::str::from_utf8(bytes) {
-                    Ok(src) => syntax::parse(src, &f),
+                    Ok(src) => syntax::parse(src, &f, None),
                     Err(_) => Parsed {
                         gaps: vec![(1, "parse_error")],
                         ..Parsed::default()
@@ -135,6 +139,28 @@ impl CaptureCache {
                 self.parsed
                     .insert(file.clone(), (inv.files[file].clone(), f, parsed));
                 self.parsed_files += 1;
+            }
+        }
+        // A parent can introduce a macro that masks the prelude without
+        // changing any bytes in the file that contains the invocation.
+        let masks = graph::macro_policies(
+            &self
+                .parsed
+                .iter()
+                .map(|(f, (_, _, v))| (f.clone(), v))
+                .collect(),
+            &packages,
+        );
+        for (file, policy) in masks {
+            let (_, features, parsed) = self.parsed.get_mut(&file).unwrap();
+            if parsed.macro_policy.as_ref() != Some(&policy) {
+                let src =
+                    std::str::from_utf8(&inv.rust[&file]).map_err(|_| "Invalid Rust input")?;
+                *parsed = syntax::parse(src, features, Some(policy));
+                if reused.contains(&file) {
+                    self.reused_files -= 1;
+                    self.parsed_files += 1;
+                }
             }
         }
         let facts = self

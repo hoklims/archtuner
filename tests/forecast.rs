@@ -73,6 +73,88 @@ fn compare(root: &Path, flags: &[&str], code: i32) -> J {
 }
 
 #[test]
+fn splitting_data_keeps_consumers_bound_to_the_method_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    project(
+        tmp.path(),
+        &[
+            ("lib.rs", "mod source; mod a; mod b;"),
+            (
+                "source.rs",
+                "pub struct Token; impl Token {pub fn read(&self)->u8{1}} fn call(){crate::a::run();crate::b::run();}",
+            ),
+            (
+                "a.rs",
+                "use crate::source::Token; pub fn run(){} fn value(t:&Token)->u8{t.read()}",
+            ),
+            (
+                "b.rs",
+                "use crate::source::Token; pub fn run(){} fn value(t:&Token)->u8{t.read()}",
+            ),
+        ],
+    );
+    let report = optimize(tmp.path());
+    let excluded = &report["recommendations"]["excluded"][0];
+    assert_eq!(excluded["reason"], "method_dependencies_remain");
+    assert_eq!(excluded["projection"]["method_clients"], json!(["a", "b"]));
+    assert_eq!(excluded["cycle_modules"], 3);
+    assert_eq!(excluded["actions"][0]["remove_edges"], json!([]));
+    assert_eq!(
+        excluded["actions"][0]["add_edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let id = &excluded["actions"][0]["id"];
+    assert!(
+        !report["proof"]["catalogue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == *id)
+    );
+}
+
+#[test]
+fn method_and_macro_evidence_is_visible_and_incomplete_dispatch_fails_strictly() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    let code =
+        "use crate::b::B; impl B{fn ready(&self)->bool{true}} fn f(x:&B){assert!(x.ready());}";
+    sample(&r.join("base"), &format!("use crate::a::A;\n{code}"));
+    let raw = arch_capture::capture(&r.join("base")).unwrap();
+    let plan = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+    arch_engine::save(&r.join("decision.json"), &plan).unwrap();
+    sample(&r.join("copy"), code);
+    let good = compare(r, &["--fail-on-mismatch"], 0);
+    assert_eq!(good["status"], "match");
+    assert_eq!(good["observed"]["resolved_method_calls"], 1);
+    assert_eq!(good["observed"]["analyzed_macro_calls"], 1);
+    for cmd in ["scan", "check"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_archtuner"))
+            .current_dir(r)
+            .args([cmd, "copy", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let summary: J = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(summary["method_calls"], 1);
+        assert_eq!(summary["macro_calls"], 1);
+        assert_eq!(summary["opaque_macro_calls"], 0);
+    }
+    sample(&r.join("copy"), &code.replace("x.ready()", "x.unknown()"));
+    let diff = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(diff["status"], "indeterminate");
+    assert_eq!(diff["observed"]["unresolved_method_calls"], 1);
+    assert_eq!(diff["coverage_evidence"]["added"], 1);
+    sample(&r.join("copy"), &code.replace("assert!", "unknown!"));
+    let diff = compare(r, &["--fail-on-mismatch"], 1);
+    assert_eq!(diff["status"], "indeterminate");
+    assert_eq!(diff["observed"]["opaque_macro_calls"], 1);
+}
+
+#[test]
 fn cli_separates_block_imports_from_unresolved_qualified_paths() {
     let d = tempfile::tempdir().unwrap();
     sample(

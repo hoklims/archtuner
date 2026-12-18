@@ -1,5 +1,9 @@
 //! Collecte syntaxique sans expansion de macros ni exécution de code du dépôt.
-use super::fingerprint::digest;
+use super::{
+    fingerprint::digest,
+    macro_args::{self, Policy},
+    receivers::{ident as name, variable, Locals, Receiver, Scope, TypeName},
+};
 use quote::ToTokens;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use syn::{
@@ -86,8 +90,40 @@ pub struct Block {
     pub uses: Set<(String, Usage)>,
 }
 
+pub struct Method {
+    pub borrow: super::receivers::Borrow,
+    pub factory: bool,
+    pub owner: TypeName,
+    pub name: String,
+    pub access: Access,
+    pub args: usize,
+    pub restricted: bool,
+    pub implementation: usize,
+    pub callable: bool,
+}
+
+pub struct Call {
+    pub receiver: Option<Receiver>,
+    pub scope: Parts,
+    pub line: Line,
+    pub name: String,
+    pub args: usize,
+    pub hash: String,
+}
+
 #[derive(Default)]
 pub struct Parsed {
+    pub type_aliases: Map<Parts, TypeName>,
+    pub nominals: Map<Parts, Map<String, (TypeName, Access)>>,
+    pub methods: Vec<Method>,
+    pub calls: Vec<Call>,
+    pub traits: Set<String>,
+    pub macro_count: usize,
+    pub analyzed_macros: usize,
+    pub macro_policy: Option<Policy>,
+    pub macro_candidates: bool,
+    pub macro_rules: Set<String>,
+    pub macro_use: bool,
     pub blocks: Vec<Block>,
     pub variants: Map<Parts, Map<String, bool>>,
     pub no_std: bool,
@@ -136,10 +172,6 @@ impl Reference {
     pub fn is_glob(&self) -> bool {
         self.kind == "import" && self.path.last().is_some_and(|s| s == "*")
     }
-}
-
-fn name(i: &syn::Ident) -> String {
-    i.to_string().trim_start_matches("r#").into()
 }
 
 fn inclusion(id: &str) -> Option<&'static str> {
@@ -212,8 +244,34 @@ fn enabled(m: &Meta, features: &Set<String>) -> Option<bool> {
     result
 }
 
+fn inactive(attrs: &[Attribute], features: &Set<String>) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("test")
+            || (a.path().is_ident("cfg")
+                && a.parse_args::<Meta>()
+                    .ok()
+                    .and_then(|m| enabled(&m, features))
+                    == Some(false))
+    })
+}
+
+fn conditional(attrs: &[Attribute], features: &Set<String>) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg_attr")
+            || (a.path().is_ident("cfg")
+                && a.parse_args::<Meta>()
+                    .ok()
+                    .and_then(|m| enabled(&m, features))
+                    != Some(true))
+    })
+}
+
 struct Collector<'a> {
     facts: Parsed,
+    locals: Locals,
+    implementation: Option<(TypeName, usize)>,
+    impl_count: usize,
+    macro_depth: usize,
     features: &'a Set<String>,
     scope: Parts,
     block: usize,
@@ -227,6 +285,167 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    fn receiver_scope(&self) -> Scope<'_> {
+        Scope {
+            path: &self.scope,
+            block: self.block,
+            generics: &self.type_names,
+        }
+    }
+
+    fn nominal(&mut self, id: &syn::Ident, generics: &syn::Generics, fields: Option<&syn::Fields>) {
+        if self.block != 0 {
+            return;
+        }
+        let parameters = generics.type_params().map(|t| name(&t.ident)).collect();
+        let scope = Scope {
+            path: &self.scope,
+            block: 0,
+            generics: &parameters,
+        };
+        let mut types = Map::new();
+        if let Some(fields) = fields {
+            for (i, f) in fields
+                .iter()
+                .filter(|f| !inactive(&f.attrs, self.features))
+                .enumerate()
+            {
+                if conditional(&f.attrs, self.features) {
+                    if f.ident.is_none() {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(ty) = scope.ty(&f.ty) {
+                    types.insert(
+                        f.ident.as_ref().map(name).unwrap_or_else(|| i.to_string()),
+                        (ty, (&f.vis).into()),
+                    );
+                }
+            }
+        }
+        let mut key = self.scope.clone();
+        key.push(name(id));
+        self.facts.nominals.insert(key, types);
+    }
+
+    fn register_impl(&mut self, item: &syn::ItemImpl) -> Option<(TypeName, usize)> {
+        if self.block != 0 {
+            return None;
+        }
+        self.impl_count += 1;
+        let id = self.impl_count;
+        let parameters = item
+            .generics
+            .type_params()
+            .map(|p| name(&p.ident))
+            .collect();
+        let scope = Scope {
+            path: &self.scope,
+            block: 0,
+            generics: &parameters,
+        };
+        let ty = scope.ty(&item.self_ty)?;
+        let restricted = !item.generics.params.is_empty()
+            || item.generics.where_clause.is_some()
+            || !matches!(item.self_ty.as_ref(),syn::Type::Path(p) if p.path.segments.iter().all(|s|s.arguments.is_empty()));
+        for entry in &item.items {
+            let syn::ImplItem::Fn(f) = entry else {
+                continue;
+            };
+            if inactive(&f.attrs, self.features) {
+                continue;
+            }
+            let recv = f.sig.receiver();
+            let factory = recv.is_none();
+            let returns_self = matches!(&f.sig.output,syn::ReturnType::Type(_,ty)
+                if matches!(ty.as_ref(),syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("Self")));
+            let callable = item.trait_.is_none()
+                && recv.is_none_or(|r| r.colon_token.is_none())
+                && (!factory || (returns_self && f.sig.asyncness.is_none()))
+                && !conditional(&f.attrs, self.features)
+                && !conditional(&item.attrs, self.features);
+            self.facts.methods.push(Method {
+                factory,
+                borrow: recv
+                    .map(super::receivers::Borrow::of)
+                    .unwrap_or(super::receivers::Borrow::Owned),
+                owner: ty.clone(),
+                name: name(&f.sig.ident),
+                access: (&f.vis).into(),
+                implementation: id,
+                args: f.sig.inputs.len() - usize::from(!factory),
+                restricted,
+                callable,
+            });
+        }
+        item.trait_.is_none().then_some((ty, id))
+    }
+
+    fn function_body(&mut self, sig: &syn::Signature, body: &syn::Block, method: bool) {
+        let saved = std::mem::take(&mut self.locals);
+        for input in &sig.inputs {
+            match input {
+                syn::FnArg::Receiver(r) if method && r.colon_token.is_none() => {
+                    if let Some((ty, id)) = &self.implementation {
+                        let mut receiver = Receiver::typed(ty.clone());
+                        receiver.ty.borrow = super::receivers::Borrow::of(r);
+                        receiver.same_impl = Some(*id);
+                        self.locals.insert("self".into(), receiver);
+                    }
+                }
+                syn::FnArg::Typed(a) if !conditional(&a.attrs, self.features) => {
+                    if let (Some(key), Some(ty)) =
+                        (variable(&a.pat), self.receiver_scope().ty(&a.ty))
+                    {
+                        self.locals.insert(key, Receiver::typed(ty));
+                    }
+                }
+                _ => (),
+            }
+        }
+        self.visit_block(body);
+        self.locals = saved;
+    }
+
+    fn argument_macro(&mut self, m: &syn::Macro) {
+        self.facts.macro_candidates |= macro_args::candidate(m);
+        let mut block = self.block;
+        while block != 0 && self.facts.blocks[block].globs.is_empty() {
+            block = self.facts.blocks[block].parent;
+        }
+        let args = self
+            .facts
+            .macro_policy
+            .as_ref()
+            .filter(|_| self.macro_depth < 16 && self.declaration.is_none())
+            .and_then(|p| p.arguments(m, &self.scope, block != 0));
+        let Some(args) = args else {
+            self.visit_macro(m);
+            return;
+        };
+        self.facts.macro_count += 1;
+        self.facts.analyzed_macros += 1;
+        self.facts
+            .macro_names
+            .insert(name(&m.path.segments[0].ident));
+        self.macro_depth += 1;
+        let saved = self.locals.clone();
+        let bound = self.bound.clone();
+        for arg in &args.values {
+            self.visit_expr(arg);
+        }
+        if let Some((pat, guard)) = &args.pattern {
+            self.visit_pat(pat);
+            if let Some(expr) = guard {
+                self.visit_expr(expr);
+            }
+        }
+        self.bound = bound;
+        self.locals = saved;
+        self.macro_depth -= 1;
+    }
+
     fn fingerprint(&self, tokens: &impl ToTokens) -> String {
         digest(format!(
             "{:?}|{:?}|{:?}|{:?}|{}",
@@ -564,6 +783,7 @@ impl<'s> Visit<'s> for Collector<'_> {
             }
             Item::Fn(v) => self.def(&v.sig.ident, &v.vis, "fn", &v.sig),
             Item::Struct(v) => {
+                self.nominal(&v.ident, &v.generics, Some(&v.fields));
                 let mut decl = v.clone();
                 decl.attrs.clear();
                 self.def(&v.ident, &v.vis, "struct", decl);
@@ -576,6 +796,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                 }
             }
             Item::Enum(v) => {
+                self.nominal(&v.ident, &v.generics, None);
                 let mut decl = v.clone();
                 decl.attrs.clear();
                 if self.block == 0 {
@@ -606,8 +827,31 @@ impl<'s> Visit<'s> for Collector<'_> {
                 self.def(&v.ident, &v.vis, "enum", decl)
             }
             Item::Union(v) => self.def(&v.ident, &v.vis, "union", v),
-            Item::Type(v) => self.def(&v.ident, &v.vis, "type", v),
+            Item::Type(v) => {
+                if self.block == 0
+                    && v.generics.params.is_empty()
+                    && !conditional(&v.attrs, self.features)
+                {
+                    if let Some(ty) = self
+                        .receiver_scope()
+                        .ty(&v.ty)
+                        .filter(|ty| ty.borrow == super::receivers::Borrow::Owned)
+                    {
+                        let mut key = self.scope.clone();
+                        key.push(name(&v.ident));
+                        self.facts.type_aliases.insert(key, ty);
+                    }
+                }
+                self.def(&v.ident, &v.vis, "type", v)
+            }
             Item::Trait(v) => {
+                for item in &v.items {
+                    if let syn::TraitItem::Fn(f) = item {
+                        if f.sig.receiver().is_some() && !conditional(&f.attrs, self.features) {
+                            self.facts.traits.insert(name(&f.sig.ident));
+                        }
+                    }
+                }
                 let mut decl = v.clone();
                 decl.attrs.clear();
                 for m in &mut decl.items {
@@ -621,6 +865,7 @@ impl<'s> Visit<'s> for Collector<'_> {
             Item::Const(v) => self.def(&v.ident, &v.vis, "const", &v.ty),
             Item::Static(v) => self.def(&v.ident, &v.vis, "static", v),
             Item::ExternCrate(v) => {
+                self.facts.macro_use |= v.attrs.iter().any(|a| a.path().is_ident("macro_use"));
                 let mut symbol = self.scope.clone();
                 symbol.push(name(v.rename.as_ref().map_or(&v.ident, |(_, n)| n)));
                 if self.block == 0 {
@@ -667,6 +912,9 @@ impl<'s> Visit<'s> for Collector<'_> {
             Item::Macro(v) if v.mac.path.is_ident("macro_rules") && v.ident.is_some() => {
                 // A definition alone cannot import anything. Its call sites
                 // remain opaque. Exported names live at their target root.
+                self.facts
+                    .macro_rules
+                    .insert(name(v.ident.as_ref().unwrap()));
                 let signature = self.fingerprint(v);
                 self.facts.macro_definitions.push(signature.clone());
                 if self.block == 0
@@ -720,6 +968,10 @@ impl<'s> Visit<'s> for Collector<'_> {
             Item::Static(s) => Some(format!("static {}", s.ident)),
             _ => None,
         };
+        let previous_impl = self.implementation.take();
+        if let Item::Impl(i) = item {
+            self.implementation = self.register_impl(i);
+        }
         let previous_types = std::mem::take(&mut self.type_names);
         if matches!(item, Item::Impl(_) | Item::Trait(_)) {
             self.type_names.insert("Self".into());
@@ -728,6 +980,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         self.enclosing.extend(context);
         visit::visit_item(self, item);
         self.enclosing.truncate(depth);
+        self.implementation = previous_impl;
         self.type_names = previous_types;
         self.declaration = previous;
         // Une liaison locale peut masquer un import. Écarter le nom dans
@@ -743,16 +996,36 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
     }
 
+    fn visit_item_fn(&mut self, f: &'s syn::ItemFn) {
+        for attr in &f.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_visibility(&f.vis);
+        self.visit_signature(&f.sig);
+        self.function_body(&f.sig, &f.block, false);
+    }
+
     fn visit_impl_item_fn(&mut self, f: &'s syn::ImplItemFn) {
+        if inactive(&f.attrs, self.features) && self.skip(&f.attrs, f, f.span()) {
+            return;
+        }
         self.enclosing.push(f.sig.to_token_stream().to_string());
         let previous_types = self.type_names.clone();
         let previous_bound = self.bound.clone();
-        visit::visit_impl_item_fn(self, f);
+        for attr in &f.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_visibility(&f.vis);
+        self.visit_signature(&f.sig);
+        self.function_body(&f.sig, &f.block, true);
         self.type_names = previous_types;
         self.bound = previous_bound;
         self.enclosing.pop();
     }
     fn visit_trait_item_fn(&mut self, f: &'s syn::TraitItemFn) {
+        if inactive(&f.attrs, self.features) && self.skip(&f.attrs, f, f.span()) {
+            return;
+        }
         self.enclosing.push(f.sig.to_token_stream().to_string());
         let previous_types = self.type_names.clone();
         let previous_bound = self.bound.clone();
@@ -772,6 +1045,40 @@ impl<'s> Visit<'s> for Collector<'_> {
             self.expression = None;
         }
     }
+    fn visit_expr_closure(&mut self, closure: &'s syn::ExprClosure) {
+        let saved = self.locals.clone();
+        visit::visit_expr_closure(self, closure);
+        self.locals = saved;
+    }
+
+    fn visit_expr_for_loop(&mut self, expr: &'s syn::ExprForLoop) {
+        let saved = self.locals.clone();
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_expr(&expr.expr);
+        self.visit_pat(&expr.pat);
+        self.visit_block(&expr.body);
+        self.locals = saved;
+    }
+    fn visit_expr_if(&mut self, expr: &'s syn::ExprIf) {
+        let saved = self.locals.clone();
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_expr(&expr.cond);
+        self.visit_block(&expr.then_branch);
+        self.locals = saved;
+        if let Some((_, other)) = &expr.else_branch {
+            self.visit_expr(other);
+        }
+    }
+    fn visit_expr_while(&mut self, expr: &'s syn::ExprWhile) {
+        let saved = self.locals.clone();
+        visit::visit_expr_while(self, expr);
+        self.locals = saved;
+    }
+
     fn visit_arm(&mut self, arm: &'s syn::Arm) {
         if arm.attrs.iter().any(|a| {
             a.path().is_ident("cfg")
@@ -787,8 +1094,10 @@ impl<'s> Visit<'s> for Collector<'_> {
         while block != 0 && self.facts.blocks[block].globs.is_empty() {
             block = self.facts.blocks[block].parent;
         }
+        let saved = self.locals.clone();
         if block == 0 {
             visit::visit_arm(self, arm);
+            self.locals = saved;
             return;
         }
         for attr in &arm.attrs {
@@ -803,6 +1112,7 @@ impl<'s> Visit<'s> for Collector<'_> {
             .map(|(id, _)| id.clone())
             .collect();
         let inherited = self.bound.clone();
+        self.locals.retain(|key, _| !bindings.contains(key));
         self.bound.extend(bindings.iter().cloned());
         if let Some((_, guard)) = &arm.guard {
             self.visit_expr(guard);
@@ -811,10 +1121,12 @@ impl<'s> Visit<'s> for Collector<'_> {
         self.used.retain(|(id, _)| !bindings.contains(id));
         self.used.append(&mut pattern);
         self.used.extend(previous);
+        self.locals = saved;
         self.bound = inherited;
     }
     fn visit_pat_ident(&mut self, p: &'s syn::PatIdent) {
         self.bound.insert(name(&p.ident));
+        self.locals.remove(&name(&p.ident));
         visit::visit_pat_ident(self, p);
     }
     fn visit_type_param(&mut self, p: &'s syn::TypeParam) {
@@ -826,7 +1138,39 @@ impl<'s> Visit<'s> for Collector<'_> {
         self.bound.insert(name(&p.ident));
         visit::visit_const_param(self, p);
     }
+    fn visit_local(&mut self, local: &'s syn::Local) {
+        // A conditional local is not a conditional module. Unknown
+        // predicates retain the nested_cfg diagnostic via visit_attribute.
+        if inactive(&local.attrs, self.features) {
+            self.facts.inactive += 1;
+            return;
+        }
+        let binding = variable(&local.pat).and_then(|id| {
+            if conditional(&local.attrs, self.features) {
+                return None;
+            }
+            let scope = self.receiver_scope();
+            let receiver = match &local.pat {
+                syn::Pat::Type(t) => Receiver::typed(scope.ty(&t.ty)?),
+                _ => scope.receiver(&local.init.as_ref()?.expr, &self.locals)?,
+            };
+            Some((id, receiver))
+        });
+        // The new binding is not in scope in its own initializer.
+        for attr in &local.attrs {
+            self.visit_attribute(attr);
+        }
+        if let Some(init) = &local.init {
+            self.visit_local_init(init);
+        }
+        self.visit_pat(&local.pat);
+        if let Some((key, value)) = binding {
+            self.locals.insert(key, value);
+        }
+    }
+
     fn visit_block(&mut self, v: &'s syn::Block) {
+        let saved_locals = self.locals.clone();
         let parent = self.block;
         self.block = self.facts.blocks.len();
         self.facts.blocks.push(Block {
@@ -883,6 +1227,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         self.bound = inherited;
         self.block_glob = opaque;
         self.block = parent;
+        self.locals = saved_locals;
     }
     fn visit_attribute(&mut self, a: &'s Attribute) {
         if a.path().is_ident("no_implicit_prelude") || a.path().is_ident("no_core") {
@@ -919,7 +1264,36 @@ impl<'s> Visit<'s> for Collector<'_> {
             }
         }
     }
+    fn visit_expr_macro(&mut self, expr: &'s syn::ExprMacro) {
+        if inactive(&expr.attrs, self.features) {
+            self.facts.inactive += 1;
+            return;
+        }
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        if conditional(&expr.attrs, self.features) {
+            self.visit_macro(&expr.mac);
+        } else {
+            self.argument_macro(&expr.mac);
+        }
+    }
+    fn visit_stmt_macro(&mut self, stmt: &'s syn::StmtMacro) {
+        if inactive(&stmt.attrs, self.features) {
+            self.facts.inactive += 1;
+            return;
+        }
+        for attr in &stmt.attrs {
+            self.visit_attribute(attr);
+        }
+        if conditional(&stmt.attrs, self.features) {
+            self.visit_macro(&stmt.mac);
+        } else {
+            self.argument_macro(&stmt.mac);
+        }
+    }
     fn visit_macro(&mut self, m: &'s syn::Macro) {
+        self.facts.macro_count += 1;
         self.uncertain_declaration();
         let line = m.span().start().line;
         if let Some(first) = m.path.segments.first() {
@@ -957,11 +1331,19 @@ impl<'s> Visit<'s> for Collector<'_> {
         self.site(line, "opaque_macro", self.fingerprint(m));
     }
     fn visit_expr_method_call(&mut self, e: &'s syn::ExprMethodCall) {
-        self.site(
-            e.method.span().start().line,
-            "method_dispatch",
-            self.fingerprint(&e.method),
-        );
+        if inactive(&e.attrs, self.features) {
+            self.facts.inactive += 1;
+            return;
+        }
+        let receiver = self.receiver_scope().receiver(&e.receiver, &self.locals);
+        self.facts.calls.push(Call {
+            hash: self.fingerprint(&e.method),
+            line: e.method.span().start().line,
+            scope: self.scope.clone(),
+            receiver,
+            name: name(&e.method),
+            args: e.args.len(),
+        });
         visit::visit_expr_method_call(self, e);
     }
     fn visit_expr_path(&mut self, v: &'s syn::ExprPath) {
@@ -1056,14 +1438,19 @@ impl<'s> Visit<'s> for Collector<'_> {
     }
 }
 
-pub fn parse(source: &str, features: &Set<String>) -> Parsed {
+pub fn parse(source: &str, features: &Set<String>, macro_policy: Option<Policy>) -> Parsed {
     let mut c = Collector {
         facts: Parsed {
+            macro_policy,
             loc: source.lines().count(),
             blocks: vec![Block::default()],
             ..Parsed::default()
         },
         features,
+        locals: Map::new(),
+        implementation: None,
+        impl_count: 0,
+        macro_depth: 0,
         scope: vec![],
         block: 0,
         used: Set::new(),

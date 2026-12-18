@@ -88,9 +88,9 @@ Use `archtuner scan . --portable` for a mixed repository with a root Cargo manif
 
 In JSON, `cycles.evidence.base` and `cycles.evidence.head` contain one closed path per cyclic group with the file and outgoing line from that revision. This covers pre-existing and resolved groups as well as additions. `cycles.witnesses` focuses on newly observed edges in the proposed revision.
 
-## Rust imports and qualified paths in 0.8
+## Rust imports and qualified paths
 
-Capture reads each package’s edition, including workspace inheritance. Rust 2015 bare imports start at the target root. In newer editions a child module can shadow an external dependency, while `::` selects the external crate. Capture tracks declared `extern crate` aliases and maps explicitly imported `#[macro_export]` macros to their defining file within the target. Calls remain opaque. A direct, unshadowed unit variant in a match arm can establish use of a local enum glob in the same block.
+Capture reads each package’s edition, including workspace inheritance. Rust 2015 bare imports start at the target root. In newer editions a child module can shadow an external dependency, while `::` selects the external crate. Capture tracks declared `extern crate` aliases and maps explicitly imported `#[macro_export]` macros to their defining file within the target. User-defined macro calls remain opaque. A direct, unshadowed unit variant in a match arm can establish use of a local enum glob in the same block.
 
 Block imports apply to the entire enclosing block and its descendants. Capture follows named and grouped aliases, including forward references. It checks active, unshadowed uses before accepting wildcard imports. Several enum globs can coexist in one block if their active variants have distinct names.
 
@@ -101,11 +101,34 @@ fn read() {
 }
 ```
 
-The alias above stays inside `read`. A direct path like `crate::catalog::Product::new()` can identify a dependency on the file providing the type. If the import already supplies the type, `Product::new()` does not count the same reference twice. Capture also recognizes generic type parameters, `Self` in traits and implementations, primitive types and common prelude names. It determines the dependency owner without checking that the associated member exists. Calls like `value.compute()` still require type information.
+The alias above stays inside `read`. A direct path like `crate::catalog::Product::new()` can identify a dependency on the file providing the type. If the import already supplies the type, `Product::new()` does not count the same reference twice. Capture also recognizes generic type parameters, `Self` in traits and implementations, primitive types and common prelude names. It determines the dependency owner without checking that the associated member exists.
 
 For Rust, `scan --json` and `check --json` report `block_imports`, `unresolved_block_imports`, `qualified_paths` and `unresolved_paths`. Block imports are a subset of imports. Qualified paths are counted separately. `path_issues` lists up to five locations. The reconciliation report includes the candidate counters under `observed`. Strict checking still requires complete imports. With `reconcile --fail-on-mismatch`, only a complete match succeeds.
 
-## Check a refactoring forecast against a copy (0.8)
+## Rust methods and macros in 0.9
+
+```rust
+use crate::domain::Gauge;
+
+fn check(g: &Gauge) {
+    assert!(g.read() > 0);
+}
+```
+
+If `domain.rs` defines the type and `provider.rs` contains its unique accessible inherent method `read`, the graph records both dependencies. The edge to the implementation carries the `method` context and call line. A data extraction retains links to methods that stay in the original module. See `projection.method_clients` for the affected callers.
+
+Capture tracks `self`, concrete parameter and variable types, direct fields and selected constructors returning `Self`. It checks the receiver, name, argument count and visibility. Traits, external types, unproven specializations and unknown return chains may still report `method_dispatch`. Static dependency capture does not type-check the project.
+
+For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and related standard macros, capture visits the argument expressions without expansion or execution. This may expose new dependencies or unresolved calls. Shadowed, custom and unsupported invocations remain `opaque_macro`. Includes still prevent a complete match.
+
+| Rust counters | Total | Handled | Uncertain |
+|---|---|---|---|
+| Methods | `method_calls` | `resolved_method_calls` | `unresolved_method_calls` |
+| Macros | `macro_calls` | `analyzed_macro_calls` | `opaque_macro_calls` |
+
+The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
+
+## Check a refactoring forecast against a copy (0.9)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 
@@ -124,7 +147,7 @@ The command reports the original, predicted and observed graphs in `delta/reconc
 - Select a one-based `--option N` or the first operation’s `--action ID`. A projected but rejected extraction is inspectable by ID. With neither selector, the chosen intervention is used. If keeping wins, specify a selector.
 - The default compares just the first step. Pass `--full-plan` to apply the entire ordered sequence to the model. The candidate itself is only read.
 - A fresh report is bound to the engine build, source inventory and recorded decision. This detects accidental mixing of files. It does not authenticate the author. A saved 0.5 report requires `--legacy-v05` and matching original sources. Legacy reports cannot produce a conclusive match.
-- Regenerate 0.6 and 0.7 forecasts with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
+- Regenerate forecasts from 0.6 through 0.8 with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
 
 | Status | Meaning | Exit with `--fail-on-mismatch` |
 |---|---|---:|
@@ -133,7 +156,7 @@ The command reports the original, predicted and observed graphs in `delta/reconc
 | `indeterminate` | Topology agrees but uncertainty changed or a blocker remains, such as an unknown import or code inclusion. | 1 |
 | `mismatch` | Topology differs or edits exceed the declared scope. This takes precedence. | 1 |
 
-`coverage_evidence` counts stable, added and removed comparable occurrences, lists blockers and shows up to 30 changes. Identification uses the file, module, syntactic context and tokens, allowing line shifts. Method dispatch, some qualified paths and unexpanded macros remain uncertain. Item macro invocations additionally require an unchanged file. This comparison cannot determine runtime types or macro expansions.
+`coverage_evidence` counts stable, added and removed comparable occurrences, lists blockers and shows up to 30 changes. Identification uses the file, module, syntactic context and tokens, allowing line shifts. Unresolved methods, some qualified paths and unexpanded macros remain uncertain. Item macro invocations additionally require an unchanged file. This comparison cannot determine runtime types or macro expansions.
 
 This static check does not run the project, prove behavioral equivalence, compare edge weights or grant a lease. Existing verification still enforces the full set of checks. Its stored receipt includes `proof.graph_delta` for the first step.
 

@@ -134,6 +134,12 @@ pub fn difference(expected: &Graph, actual: &Graph, raw: &J) -> J {
     let (mut observed, b) = topology(actual);
     observed["unresolved_imports"] = raw["coverage"]["unresolved_imports"].clone();
     for field in [
+        "method_calls",
+        "resolved_method_calls",
+        "unresolved_method_calls",
+        "macro_calls",
+        "analyzed_macro_calls",
+        "opaque_macro_calls",
         "block_imports",
         "unresolved_block_imports",
         "qualified_paths",

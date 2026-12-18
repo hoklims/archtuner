@@ -29,6 +29,16 @@ fn project(raw: &J, a: &mut Action) -> Option<J> {
         .iter()
         .map(|(client, _)| client.clone())
         .collect();
+    // A data extraction moves the import but leaves inherent impls behind.
+    // Keep the original pair for each client that also calls those methods.
+    let method_clients: BTreeSet<_> = list(&raw["graph"]["edges"])
+        .iter()
+        .filter(|e| e["to"] == *provider && e["kinds"]["method"].as_u64().unwrap_or(0) > 0)
+        .filter_map(|e| e["from"].as_str())
+        .filter(|id| clients.iter().any(|client| client == id))
+        .collect();
+    a.remove_edges
+        .retain(|(client, _)| !method_clients.contains(client.as_str()));
     let mut pending = Vec::new();
     for client in &clients {
         let mut found = false;
@@ -145,7 +155,8 @@ fn project(raw: &J, a: &mut Action) -> Option<J> {
     }
     Some(
         json!({"mode":if parameter.is_some() {"parameterized"} else {"declarations"},
-        "moved":moved,"carried":carried,"removed_from_provider":retired,"parameter":parameter}),
+        "moved":moved,"carried":carried,"removed_from_provider":retired,"parameter":parameter,
+        "method_clients":method_clients}),
     )
 }
 
@@ -192,6 +203,16 @@ pub(super) fn refine(
                     return false;
                 }
             }
+            if !list(&projection["method_clients"]).is_empty() {
+                let count = predicted.stats().iter().filter(|m| m.cycle).count();
+                if count >= base_cycles {
+                    output.excluded.push(
+                        json!({"id":a.id,"subject":a.subject,"reason":"method_dependencies_remain",
+                        "actions":[a],"projection":projection,"cycle_modules":count}),
+                    );
+                    return false;
+                }
+            }
             output.details.insert(a.id.clone(), projection);
             true
         } else {
@@ -217,10 +238,19 @@ pub(super) fn candidates(raw: &J, graph: &Graph, cost: i64) -> Vec<Action> {
         let (Some(client), Some(provider)) = (edge["from"].as_str(), edge["to"].as_str()) else {
             continue;
         };
-        // A separate qualified use would survive extraction of the import.
+        // A method call has its own known provider, so its original
+        // dependency can be retained explicitly during projection.
+        let imports = edge["kinds"]["import"].as_u64().unwrap_or(0);
+        let methods = if raw["relocation"].is_object() {
+            edge["kinds"]["method"].as_u64().unwrap_or(0)
+        } else {
+            0
+        };
         if client != provider
-            && edge["kinds"]["import"].as_u64().unwrap_or(0) > 0
-            && edge["weight"] == edge["kinds"]["import"]
+            && imports > 0
+            && imports
+                .checked_add(methods)
+                .is_some_and(|weight| edge["weight"] == weight)
             && graph.edges.contains(&(provider.into(), client.into()))
         {
             groups.entry(provider).or_default().insert(client);

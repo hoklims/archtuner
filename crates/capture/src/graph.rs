@@ -1,7 +1,9 @@
 use super::{
     cargo::{parent, relative, Package},
     fingerprint::digest,
-    syntax::{Access, Kind, Parsed, Parts, Reference, Symbol, Usage},
+    macro_args::Policy,
+    receivers::TypeName,
+    syntax::{Access, Call, Kind, Method, Parsed, Parts, Reference, Symbol, Usage},
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -791,8 +793,17 @@ fn expand<'a>(
     edition: &str,
     globs: &BlockGlobs,
 ) -> Result<std::borrow::Cow<'a, Reference>, &'static str> {
+    expand_ref(parsed, index, &parsed.refs[index], edition, globs)
+}
+
+fn expand_ref<'a>(
+    parsed: &Parsed,
+    index: usize,
+    original: &'a Reference,
+    edition: &str,
+    globs: &BlockGlobs,
+) -> Result<std::borrow::Cow<'a, Reference>, &'static str> {
     use std::borrow::Cow;
-    let original = &parsed.refs[index];
     let mut r = Cow::Borrowed(original);
     let mut block = r.block;
     if block == 0 {
@@ -853,6 +864,264 @@ fn expand<'a>(
 struct Edge {
     kinds: Map<&'static str, usize>,
     evidence: Vec<Value>,
+}
+
+/// Standard macro syntax is safe to inspect only with a known namespace.
+/// Ambiguous names in the same target conservatively block bare calls.
+pub(super) fn macro_policies(
+    facts: &Facts,
+    packages: &Map<String, Package>,
+) -> Map<String, Policy> {
+    let mut index = Index::default();
+    for (dir, p) in packages {
+        for target in p.lib.iter().chain(p.bins.iter()) {
+            index.discover(dir, target, facts, p);
+        }
+    }
+    let mut targets = Map::<String, Policy>::new();
+    for (file, (package, base)) in &index.files {
+        let parsed = facts[file];
+        let policy = targets.entry(base[0].clone()).or_default();
+        policy.no_implicit |= parsed.macro_use;
+        policy.legacy = matches!(packages[package].edition.as_str(), "2015" | "unknown");
+        policy.no_std |= parsed.no_std;
+        policy
+            .shadowed_crates
+            .extend(packages[package].shadowed_crates.iter().cloned());
+        for root in ["std", "core"] {
+            if packages[package].local.contains_key(root)
+                || parsed.externals.iter().any(|(path, dep, _, _)| {
+                    path.last().is_some_and(|id| id == root) && dep != root
+                })
+            {
+                policy.shadowed_crates.insert(root.to_owned());
+            }
+        }
+        policy.hidden.extend(parsed.macro_rules.iter().cloned());
+        for r in &parsed.refs {
+            if let Some(id) = &r.alias {
+                if r.kind == "import" && super::macro_args::standard(id) {
+                    policy.hidden.insert(id.clone());
+                }
+            }
+        }
+    }
+    let mut result = Map::new();
+    for (file, (_, base)) in &index.files {
+        let parsed = facts[file];
+        if !parsed.macro_candidates {
+            continue;
+        }
+        let mut policy = targets[&base[0]].clone();
+        policy.no_implicit |= !parsed.no_prelude.is_empty()
+            || (1..=base.len()).any(|n| index.no_prelude.contains(&base[..n]));
+        for r in &parsed.refs {
+            if r.block == 0 && r.is_glob() {
+                policy.wildcards.insert(r.scope.clone());
+            }
+            if let Some(alias) = &r.alias {
+                if matches!(alias.as_str(), "std" | "core") {
+                    policy.hidden.insert(alias.clone());
+                }
+            }
+        }
+        for module in &parsed.modules {
+            if let Some(id) = module
+                .name
+                .last()
+                .filter(|n| matches!(n.as_str(), "std" | "core"))
+            {
+                policy.hidden.insert(id.clone());
+            }
+        }
+        result.insert(file.clone(), policy);
+    }
+    result
+}
+
+struct Provider<'a> {
+    file: &'a str,
+    method: &'a Method,
+    arguments: Option<Vec<Parts>>,
+}
+
+struct Dispatch<'a> {
+    index: &'a Index,
+    facts: &'a Facts<'a>,
+    aliases: &'a Aliases,
+    packages: &'a Map<String, Package>,
+    globs: &'a Map<&'a str, BlockGlobs<'a>>,
+    providers: Map<(Parts, String), Option<Provider<'a>>>,
+    traits: Set<(&'a str, &'a str)>,
+}
+
+impl<'a> Dispatch<'a> {
+    fn reference_key(&self, file: &str, ty: &TypeName) -> Option<Parts> {
+        let (package, base) = &self.index.files[file];
+        let p = &self.packages[package];
+        let reference = Reference {
+            path: ty.segments.clone(),
+            scope: ty.scope.clone(),
+            absolute: ty.absolute,
+            kind: "receiver",
+            site: None,
+            declaration: None,
+            alias: None,
+            access: Access::Private,
+            block: ty.block,
+            lexical_type: false,
+            imported_prefix: false,
+            line: 0,
+        };
+        let scoped = expand_ref(
+            self.facts[file],
+            usize::MAX,
+            &reference,
+            &p.edition,
+            &self.globs[file],
+        )
+        .ok()?;
+        let (_, mut key) = self
+            .index
+            .resolve(base, &scoped, p, self.packages, self.aliases)
+            .ok()??;
+        // A re-export is not a new nominal type. Type aliases and external
+        // types are deliberately not inferred from the last path segment.
+        for _ in 0..=self.aliases.len() {
+            if let Some(dest) = self.aliases.get(&key) {
+                key = dest.clone()?;
+            } else {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn type_key(
+        &self,
+        mut file: &'a str,
+        mut ty: &'a TypeName,
+    ) -> Option<(Parts, Option<Vec<Parts>>)> {
+        let mut visited = Set::new();
+        loop {
+            let key = self.reference_key(file, ty)?;
+            let (owner, local) = self.local(&key)?;
+            let parsed = self.facts[owner];
+            if parsed.nominals.contains_key(local) {
+                let arguments = ty.arguments.as_ref().and_then(|args| {
+                    args.iter()
+                        .map(|arg| {
+                            let param = self.reference_key(file, arg)?;
+                            let (p, l) = self.local(&param)?;
+                            self.facts[p].nominals.contains_key(l).then_some(param)
+                        })
+                        .collect()
+                });
+                return Some((key, arguments));
+            }
+            if !ty.arguments.as_ref().is_some_and(Vec::is_empty) || !visited.insert(key.clone()) {
+                return None;
+            }
+            ty = parsed.type_aliases.get(local)?;
+            file = owner;
+        }
+    }
+
+    fn local<'b>(&self, key: &'b Parts) -> Option<(&'a str, &'b [String])> {
+        let owner = self.index.owners.get(&key[..key.len().checked_sub(1)?])?;
+        let base = &self.index.files[owner].1;
+        Some((owner, &key[base.len()..]))
+    }
+
+    fn collect(&mut self) {
+        for (file, (_, base)) in &self.index.files {
+            let parsed = self.facts[file];
+            for name in &parsed.traits {
+                self.traits.insert((&base[0], name));
+            }
+            for method in &parsed.methods {
+                let Some((key, arguments)) = self.type_key(file, &method.owner) else {
+                    continue;
+                };
+                if key.first() != base.first() {
+                    continue;
+                }
+                let provider = method.callable.then_some(Provider {
+                    file,
+                    method,
+                    arguments,
+                });
+                self.providers
+                    .entry((key, method.name.clone()))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(provider);
+            }
+        }
+    }
+
+    fn resolve(&self, file: &'a str, call: &'a Call) -> Option<&'a str> {
+        let receiver = call.receiver.as_ref()?;
+        let source = joined(&self.index.files[file].1, &call.scope);
+        let (mut key, mut arguments) = match self.type_key(file, &receiver.ty) {
+            Some((key, args)) => {
+                if receiver.constructor.is_some()
+                    && !matches!(self.index.symbols.get(&key)?.kind, Kind::Constructor)
+                {
+                    return None;
+                }
+                (key, args)
+            }
+            None => {
+                let (arity, prefix) = receiver.constructor.as_ref()?;
+                let (key, args) = self.type_key(file, prefix.as_ref()?)?;
+                let name = receiver.ty.segments.last()?;
+                let ctor = self.providers.get(&(key.clone(), name.clone()))?.as_ref()?;
+                let namespace = joined(&self.index.files[ctor.file].1, &ctor.method.owner.scope);
+                if !ctor.method.factory
+                    || ctor.method.restricted
+                    || ctor.method.args != *arity
+                    || ctor.file != self.local(&key)?.0
+                    || args.is_none()
+                    || args != ctor.arguments
+                    || !visible(ctor.method.access, &namespace, &source)
+                {
+                    return None;
+                }
+                (key, args)
+            }
+        };
+        let mut borrow = receiver.ty.borrow;
+        if let Some(field) = &receiver.field {
+            let (owner, local) = self.local(&key)?;
+            let (child, access) = self.facts[owner].nominals.get(local)?.get(field)?;
+            if !visible(*access, &key[..key.len() - 1], &source) {
+                return None;
+            }
+            if borrow != super::receivers::Borrow::Shared
+                && child.borrow != super::receivers::Borrow::Owned
+            {
+                borrow = child.borrow;
+            }
+            (key, arguments) = self.type_key(owner, child)?;
+        }
+        if self.traits.contains(&(key[0].as_str(), call.name.as_str())) {
+            return None;
+        }
+        let entry = self.providers.get(&(key, call.name.clone()))?.as_ref()?;
+        let provider = entry.file;
+        let method = entry.method;
+        let same_impl = provider == file && receiver.same_impl == Some(method.implementation);
+        if method.factory
+            || method.args != call.args
+            || (method.borrow != super::receivers::Borrow::Shared && method.borrow != borrow)
+            || !same_impl
+                && (method.restricted || arguments.is_none() || arguments != entry.arguments)
+        {
+            return None;
+        }
+        let scope = joined(&self.index.files[provider].1, &method.owner.scope);
+        visible(method.access, &scope, &source).then_some(provider)
+    }
 }
 
 pub(super) fn project(
@@ -940,11 +1209,21 @@ pub(super) fn project(
         .iter()
         .map(|(file, (package, base))| {
             (
-                file,
+                file.as_str(),
                 index.block_globs(facts[file], base, &packages[package], packages, &aliases),
             )
         })
         .collect();
+    let mut dispatch = Dispatch {
+        index: &index,
+        facts,
+        aliases: &aliases,
+        packages,
+        globs: &block_globs,
+        providers: Map::new(),
+        traits: Set::new(),
+    };
+    dispatch.collect();
     // Imports first, then paths. Bindings live in a concrete crate and module.
     for imports_pass in [true, false] {
         for (file, (package, base)) in &index.files {
@@ -964,7 +1243,7 @@ pub(super) fn project(
                     qualified_paths += 1;
                 }
                 let result = if r.block != 0 {
-                    let globs = &block_globs[file];
+                    let globs = &block_globs[file.as_str()];
                     if r.is_glob() {
                         globs
                             .targets
@@ -1073,6 +1352,40 @@ pub(super) fn project(
             }
         }
     }
+    let mut method_calls = 0;
+    let mut resolved_method_calls = 0;
+    let mut macro_calls = 0;
+    let mut analyzed_macro_calls = 0;
+    let mut method_keys = Map::<(&str, usize), Vec<String>>::new();
+    for file in index.files.keys() {
+        let parsed = facts[file];
+        macro_calls += parsed.macro_count;
+        analyzed_macro_calls += parsed.analyzed_macros;
+        for call in &parsed.calls {
+            method_calls += 1;
+            let Some(provider) = dispatch.resolve(file, call) else {
+                block_gaps.insert((file.clone(), call.line, "method_dispatch"));
+                method_keys
+                    .entry((file, call.line))
+                    .or_default()
+                    .push(call.hash.clone());
+                continue;
+            };
+            resolved_method_calls += 1;
+            if file == provider {
+                continue;
+            }
+            let edge = edges
+                .entry((mapping[file].clone(), mapping[provider].clone()))
+                .or_default();
+            *edge.kinds.entry("method").or_default() += 1;
+            if edge.evidence.len() < 5 {
+                edge.evidence.push(
+                    json!({"file":file,"line":call.line,"to":provider,"contexts":["method"]}),
+                );
+            }
+        }
+    }
     let mut relocation = Map::new();
     for (file, id) in &mapping {
         let mut declarations = Map::new();
@@ -1134,6 +1447,10 @@ pub(super) fn project(
             import_limits.insert(*why);
         }
         unresolved.push(json!({"file":file,"line":line,"reason":why}));
+        if *why == "method_dispatch" {
+            site_keys.push(method_keys[&(file.as_str(), *line)].as_slice());
+            continue;
+        }
         site_keys.push(
             facts
                 .get(file)
@@ -1175,6 +1492,10 @@ pub(super) fn project(
             "public_api_complete":syntax_complete && api_scope,
             "confirmed_imports":resolved,"confirmed_import_edges":import_edges,
             "unresolved_imports":unknown_imports,"external_imports":external,
+            "method_calls":method_calls,"resolved_method_calls":resolved_method_calls,
+            "unresolved_method_calls":method_calls-resolved_method_calls,
+            "macro_calls":macro_calls,"analyzed_macro_calls":analyzed_macro_calls,
+            "opaque_macro_calls":macro_calls-analyzed_macro_calls,
             "qualified_paths":qualified_paths,"unresolved_paths":unresolved_paths,
             "block_imports":block_imports,"unresolved_block_imports":unresolved_block_imports,
             "imports":imports,"public_signatures":signatures.len(),"production_files":mapping.len(),
