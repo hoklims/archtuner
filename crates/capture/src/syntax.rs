@@ -126,6 +126,7 @@ pub struct Method {
 }
 
 pub struct Call {
+    pub block: usize,
     pub enclosing_type: Option<String>,
     pub receiver: Option<Receiver>,
     pub scope: Parts,
@@ -146,7 +147,7 @@ pub struct Parsed {
     pub nominals: Map<Parts, Map<String, (TypeName, Access)>>,
     pub methods: Vec<Method>,
     pub calls: Vec<Call>,
-    pub traits: Set<String>,
+    pub traits: Map<(Parts, usize), Set<String>>,
     pub macro_count: usize,
     pub analyzed_macros: usize,
     pub macro_policy: Option<Policy>,
@@ -879,7 +880,13 @@ impl<'s> Visit<'s> for Collector<'_> {
                 for member in &v.items {
                     if let syn::TraitItem::Fn(f) = member {
                         if f.sig.receiver().is_some() && !inactive(&f.attrs, self.features) {
-                            self.facts.traits.insert(name(&f.sig.ident));
+                            let mut path = self.scope.clone();
+                            path.push(name(&v.ident));
+                            self.facts
+                                .traits
+                                .entry((path, self.block))
+                                .or_default()
+                                .insert(name(&f.sig.ident));
                         }
                     }
                 }
@@ -1605,6 +1612,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         let receiver = self.receiver_scope().receiver(&e.receiver, &self.locals);
         self.facts.calls.push(Call {
+            block: self.block,
             enclosing_type: self.implementation.as_ref().and_then(|(ty, _)| {
                 match ty.segments.as_slice() {
                     [id] if ty.scope.is_empty() => Some(id.clone()),

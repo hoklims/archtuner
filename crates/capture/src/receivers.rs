@@ -43,7 +43,7 @@ pub enum Step {
     Deref,
     IterItem,
     Success(Option<(String, usize, bool)>),
-    Method(String, usize),
+    Method(String, usize, usize),
     Borrow(Borrow),
 }
 
@@ -358,7 +358,7 @@ impl Scope<'_> {
                 })),
             Expr::MethodCall(m) if m.attrs.is_empty() => self
                 .receiver(&m.receiver, locals)?
-                .then(Step::Method(ident(&m.method), m.args.len())),
+                .then(Step::Method(ident(&m.method), m.args.len(), self.block)),
             Expr::Call(c) => {
                 let Expr::Path(p) = c.func.as_ref() else {
                     return None;

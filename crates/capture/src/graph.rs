@@ -984,6 +984,7 @@ struct Dispatch<'a> {
     conversions: Map<Parts, Option<Vec<Parts>>>,
     traits: Set<(&'a str, &'a str)>,
     pointer_methods: Set<(&'a str, &'a str)>,
+    extensions: Map<Parts, Map<usize, Set<&'a str>>>,
 }
 
 impl<'a> Dispatch<'a> {
@@ -1022,10 +1023,14 @@ impl<'a> Dispatch<'a> {
         let (package, base) = &self.index.files[file];
         let p = &self.packages[package];
         let scoped = self.scoped(file, ty)?;
-        let (_, mut key) = self
+        let (_, key) = self
             .index
             .resolve(base, &scoped, p, self.packages, self.aliases)
             .ok()??;
+        self.canonical(key)
+    }
+
+    fn canonical(&self, mut key: Parts) -> Option<Parts> {
         // A re-export is not a new nominal type. Type aliases and external
         // types are deliberately not inferred from the last path segment.
         for _ in 0..=self.aliases.len() {
@@ -1116,12 +1121,104 @@ impl<'a> Dispatch<'a> {
                     && !self.index.opaque_globs.contains(&full)))
     }
 
+    // Resolve imports to the declaring trait, including anonymous imports
+    // and re-exports. Unrelated names cannot put a trait in scope.
+    fn collect_extensions(&mut self) {
+        let mut declarations = Map::new();
+        for (file, (_, base)) in &self.index.files {
+            for ((local, block), methods) in &self.facts[file].traits {
+                let key = joined(base, local);
+                let scope = key[..key.len() - 1].to_vec();
+                let names = self
+                    .extensions
+                    .entry(scope)
+                    .or_default()
+                    .entry(*block)
+                    .or_default();
+                for method in methods {
+                    self.traits.insert((&base[0], method));
+                    names.insert(method.as_str());
+                }
+                if *block == 0 {
+                    declarations.insert(key, methods);
+                }
+            }
+        }
+        if declarations.is_empty() {
+            return;
+        }
+        for (file, (package, base)) in &self.index.files {
+            let parsed = self.facts[file];
+            let p = &self.packages[package];
+            for (i, r) in parsed
+                .refs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.kind == "import")
+            {
+                let scope = joined(base, &r.scope);
+                let resolved =
+                    expand(parsed, i, &p.edition, &self.globs[file.as_str()]).and_then(|path| {
+                        self.index
+                            .resolve(base, &path, p, self.packages, self.aliases)
+                    });
+                let mut methods = Set::new();
+                match resolved {
+                    Ok(None) => continue,
+                    Ok(Some((_, key))) if r.is_glob() => {
+                        // Inspect visible members, including facade exports,
+                        // even when a trait is imported only for its methods.
+                        for (symbol, def) in &self.index.symbols {
+                            if symbol.len() == key.len() + 1
+                                && symbol.starts_with(&key)
+                                && visible(def.access, &key, &scope)
+                            {
+                                if let Some(items) = self
+                                    .canonical(symbol.clone())
+                                    .and_then(|k| declarations.get(&k))
+                                {
+                                    methods.extend(items.iter().map(String::as_str));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some((_, key))) => {
+                        if let Some(items) = self.canonical(key).and_then(|k| declarations.get(&k))
+                        {
+                            methods.extend(items.iter().map(String::as_str));
+                        }
+                    }
+                    Err(_) => {
+                        // The import could not be resolved. Keep possible
+                        // competitors from this target and its local dependencies.
+                        for &(target, name) in &self.traits {
+                            if target == base[0]
+                                || p.local.values().any(|d| {
+                                    self.packages.get(d).and_then(|p| p.lib.as_deref())
+                                        == Some(target)
+                                })
+                            {
+                                methods.insert(name);
+                            }
+                        }
+                    }
+                }
+                if !methods.is_empty() {
+                    self.extensions
+                        .entry(scope)
+                        .or_default()
+                        .entry(r.block)
+                        .or_default()
+                        .extend(methods);
+                }
+            }
+        }
+    }
+
     fn collect(&mut self) {
+        self.collect_extensions();
         for (file, (_, base)) in &self.index.files {
             let parsed = self.facts[file];
-            for name in &parsed.traits {
-                self.traits.insert((&base[0], name));
-            }
             for conversion in &parsed.conversions {
                 let Some((key, args)) = self.type_key(file, &conversion.owner) else {
                     continue;
@@ -1484,42 +1581,42 @@ impl<'a> Dispatch<'a> {
         let receiver = call.receiver.as_ref()?;
         let source = joined(&self.index.files[file].1, &call.scope);
         let parsed = self.facts[file];
-        // An extension from another file requires a binding in the caller.
-        // Include renames, anonymous imports and globs. Never infer the
-        // provider from a trait name or activate a conditional definition.
-        let imports = parsed
-            .refs
-            .iter()
-            .any(|r| r.kind == "import" && r.scope == call.scope);
-        let package = &self.packages[&self.index.files[file].0];
-        let clash = |name: &str| {
-            parsed.traits.contains(name)
-                || (imports
-                    && (self.traits.contains(&(source[0].as_str(), name))
-                        || package
-                            .local
-                            .values()
-                            .filter_map(|dep| self.packages.get(dep)?.lib.as_deref())
-                            .any(|target| self.traits.contains(&(target, name)))))
+        let clash = |name: &str, mut block: usize| {
+            let Some(scopes) = self.extensions.get(&source) else {
+                return false;
+            };
+            loop {
+                if scopes
+                    .get(&block)
+                    .is_some_and(|methods| methods.contains(name))
+                {
+                    return true;
+                }
+                if block == 0 {
+                    return false;
+                }
+                block = parsed.blocks[block].parent;
+            }
         };
         let prelude = !(1..=source.len()).any(|n| self.index.no_prelude.contains(&source[..n]));
-        let operation = |api: Standard, name: &str, arity: usize, b: Borrow, mutable: bool| {
-            if clash(name)
-                || (!prelude
-                    && (matches!(api, Standard::Iterator | Standard::SliceIter)
-                        || matches!(name, "clone" | "into_iter" | "to_string" | "to_owned")))
-                || (self.index.no_std.contains(&source[0])
-                    && matches!(name, "to_string" | "to_owned" | "to_vec"))
-            {
-                return None;
-            }
-            api.operation(
-                name,
-                arity,
-                b == Borrow::Owned,
-                b == Borrow::Mutable || (b == Borrow::Owned && mutable),
-            )
-        };
+        let operation =
+            |api: Standard, name: &str, arity: usize, b: Borrow, mutable: bool, block: usize| {
+                if clash(name, block)
+                    || (!prelude
+                        && (matches!(api, Standard::Iterator | Standard::SliceIter)
+                            || matches!(name, "clone" | "into_iter" | "to_string" | "to_owned")))
+                    || (self.index.no_std.contains(&source[0])
+                        && matches!(name, "to_string" | "to_owned" | "to_vec"))
+                {
+                    return None;
+                }
+                api.operation(
+                    name,
+                    arity,
+                    b == Borrow::Owned,
+                    b == Borrow::Mutable || (b == Borrow::Owned && mutable),
+                )
+            };
         let mut ty = match self.value(file, &receiver.ty) {
             Some(ValueType::Local(mut ty)) => {
                 if receiver.constructor.is_some()
@@ -1565,7 +1662,8 @@ impl<'a> Dispatch<'a> {
                         }
                         value @ ValueType::Library(api, _, _)
                             if api.constructs(name, *arity)
-                                && (name != "from" || prelude && !clash(name)) =>
+                                && (name != "from"
+                                    || prelude && !clash(name, receiver.ty.block)) =>
                         {
                             value
                         }
@@ -1671,7 +1769,7 @@ impl<'a> Dispatch<'a> {
                     reference = *ty.borrow() != Borrow::Owned;
                     mutable = false;
                 }
-                Step::Method(name, arity) => {
+                Step::Method(name, arity, block) => {
                     ty = match self.project_pointer(&source[0], ty, Some(name))? {
                         ValueType::Local(mut t) => {
                             t.reference = reference;
@@ -1680,7 +1778,7 @@ impl<'a> Dispatch<'a> {
                             self.returned(t, previous)?
                         }
                         ValueType::Library(api, b, payload) => {
-                            let output = operation(api, name, *arity, b, mutable)?;
+                            let output = operation(api, name, *arity, b, mutable, *block)?;
                             self.library_return(api, payload, output)?
                         }
                     };
@@ -1697,7 +1795,8 @@ impl<'a> Dispatch<'a> {
                 Some(Destination::Local(method.file, t.key))
             }
             ValueType::Library(api, b, _) => {
-                operation(api, &call.name, call.args, b, mutable).map(|_| Destination::Standard)
+                operation(api, &call.name, call.args, b, mutable, call.block)
+                    .map(|_| Destination::Standard)
             }
         }
     }
@@ -1803,6 +1902,7 @@ pub(super) fn project(
         conversions: Map::new(),
         traits: Set::new(),
         pointer_methods: Set::new(),
+        extensions: Map::new(),
     };
     dispatch.collect();
     // Imports first, then paths. Bindings live in a concrete crate and module.

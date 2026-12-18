@@ -2186,3 +2186,95 @@ fn f(x:&PathBuf,y:&mut PathBuf) {
     assert_eq!(v["coverage"]["standard_method_calls"], 2);
     assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
 }
+
+#[test]
+fn extension_imports_use_real_destinations_and_the_callers_block() {
+    let r = Repo::new("mod extension;mod api;mod client;");
+    r.put(
+        "src/extension.rs",
+        r#"pub trait Extra{fn iter(&self)->u8;}
+impl Extra for Vec<u8>{fn iter(&self)->u8{1}}"#,
+    );
+    r.put(
+        "src/api.rs",
+        "pub use crate::extension::Extra as Access; pub struct Label;",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use std::vec::Vec as List;
+use crate::api::Label;
+pub fn f(v:List<u8>,_:Label) {
+    let saved=v.iter();
+    {
+        use crate::api::Access as _;
+        let _:u8=v.iter();
+        let _=saved.count();
+    }
+    let _=v.iter().count();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 4);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    let gaps: Vec<_> = v["graph"]["unresolved"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["reason"] == "method_dispatch")
+        .map(|item| item["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(gaps, vec![7]);
+    r.put(
+        "src/client.rs",
+        "use std::vec::Vec as List; fn f(v:List<u8>){let _=v.iter().count();}",
+    );
+    assert_eq!(r.read()["coverage"]["standard_method_calls"], 2);
+    r.put(
+        "src/client.rs",
+        "use crate::extension::Extra as Renamed; fn f(v:Vec<u8>)->u8{v.iter()}",
+    );
+    assert_eq!(r.read()["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn importing_a_workspace_type_does_not_import_its_sibling_trait() {
+    let r = Repo::new("use extra::Token; pub fn f(xs:Vec<u8>,_:Token)->usize{xs.len()}");
+    r.put("Cargo.toml","[workspace]\nmembers=['extra']\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nextra={path='extra'}\n");
+    r.put(
+        "extra/Cargo.toml",
+        "[package]\nname='extra'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    r.put("extra/src/lib.rs","pub struct Token; pub trait Count {fn len(self)->u8;} impl Count for Vec<u8>{fn len(self)->u8{1}}");
+    assert_eq!(r.read()["coverage"]["standard_method_calls"], 1);
+    r.put(
+        "src/lib.rs",
+        "use extra::{Count as _,Token}; pub fn f(xs:Vec<u8>,_:Token)->u8{xs.len()}",
+    );
+    assert_eq!(r.read()["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn a_visible_glob_trait_does_not_leak_out_of_its_block() {
+    let r = Repo::new(
+        r#"mod ext;
+fn f(x:[u8;2]){
+    { use crate::ext::*; let _:u8=x.iter(); }
+    let _=x.iter().count();
+}"#,
+    );
+    r.put(
+        "src/ext.rs",
+        "pub trait Extra {fn iter(&self)->u8;} impl Extra for [u8;2]{fn iter(&self)->u8{0}}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    let gaps: Vec<_> = v["graph"]["unresolved"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["reason"] == "method_dispatch")
+        .map(|item| item["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(gaps, vec![3]);
+}
