@@ -1,5 +1,5 @@
 //! Syntactic inputs of selected standard macros. No expansion or code execution.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use syn::{
     parse::{ParseStream, Parser},
     punctuated::Punctuated,
@@ -11,6 +11,8 @@ use syn::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     pub hidden: BTreeSet<String>,
+    pub forwarders: BTreeMap<String, String>,
+    pub binders: BTreeSet<String>,
     pub shadowed_crates: BTreeSet<String>,
     pub no_implicit: bool,
     pub no_std: bool,
@@ -21,6 +23,7 @@ pub struct Policy {
 #[derive(Default)]
 pub struct Arguments {
     pub values: Vec<Expr>,
+    pub forwarded: Option<String>,
     pub pattern: Option<(Pat, Option<Expr>)>,
 }
 
@@ -51,19 +54,124 @@ pub fn standard(id: &str) -> bool {
     )
 }
 
+// An explicit caller-supplied pattern in a local statement macro
+// can replace a binding. Hygienic let names cannot do that.
+pub fn binds_pattern(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    let mut pattern = false;
+    for token in tokens {
+        match token {
+            TokenTree::Ident(id) if id == "let" => pattern = true,
+            TokenTree::Punct(p) if p.as_char() == '=' || p.as_char() == ';' => pattern = false,
+            TokenTree::Punct(p) if pattern && p.as_char() == '$' => return true,
+            TokenTree::Group(g)
+                if binds_pattern(g.stream())
+                    || (pattern && g.stream().to_string().contains('$')) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// Match the entire definition, including the use of each metavariable.
+// A second arm, extra operation or repeated/reordered argument is opaque.
+pub fn forwarder(item: &syn::ItemMacro) -> Option<String> {
+    if !item
+        .attrs
+        .iter()
+        .any(|a| a.path().is_ident("macro_export") && matches!(a.meta, syn::Meta::Path(_)))
+        || item
+            .attrs
+            .iter()
+            .any(|a| !a.path().is_ident("macro_export") && !a.path().is_ident("doc"))
+    {
+        return None;
+    }
+    fn capture(input: ParseStream<'_>, kind: &str) -> syn::Result<syn::Ident> {
+        input.parse::<Token![$]>()?;
+        let id = input.parse::<syn::Ident>()?;
+        input.parse::<Token![:]>()?;
+        if input.parse::<syn::Ident>()? != kind {
+            return Err(input.error("fragment kind"));
+        }
+        Ok(id)
+    }
+    (|input: ParseStream<'_>| {
+        let matcher;
+        syn::parenthesized!(matcher in input);
+        let receiver = capture(&matcher, "expr")?;
+        matcher.parse::<Token![,]>()?;
+        let level = capture(&matcher, "expr")?;
+        matcher.parse::<Token![,]>()?;
+        matcher.parse::<Token![$]>()?;
+        let repeated;
+        syn::parenthesized!(repeated in matcher);
+        let args = capture(&repeated, "tt")?;
+        matcher.parse::<Token![*]>()?;
+        if !matcher.is_empty()
+            || !repeated.is_empty()
+            || level == receiver
+            || level == args
+            || receiver == args
+        {
+            return Err(input.error("not a unique argument list"));
+        }
+        input.parse::<Token![=>]>()?;
+        let outer;
+        syn::braced!(outer in input);
+        let body;
+        syn::braced!(body in outer);
+        body.parse::<Token![let]>()?;
+        body.parse::<Token![_]>()?;
+        body.parse::<Token![=]>()?;
+        body.parse::<Token![$]>()?;
+        if body.parse::<syn::Ident>()? != receiver {
+            return Err(body.error("receiver"));
+        }
+        body.parse::<Token![.]>()?;
+        let method = body.parse::<syn::Ident>()?;
+        let call;
+        syn::parenthesized!(call in body);
+        let actual: proc_macro2::TokenStream = call.parse()?;
+        let expected = quote::quote!($#level, &format!($( $#args )*));
+        body.parse::<Token![;]>()?;
+        input.parse::<Option<Token![;]>>()?;
+        if !body.is_empty() || !outer.is_empty() || actual.to_string() != expected.to_string() {
+            return Err(input.error("not a single forwarding call"));
+        }
+        Ok(super::receivers::ident(&method))
+    })
+    .parse2(item.mac.tokens.clone())
+    .ok()
+}
+
 pub fn candidate(m: &Macro) -> bool {
-    m.path
-        .segments
-        .last()
-        .is_some_and(|s| standard(&s.ident.to_string()))
+    m.path.get_ident().is_some()
+        || m.path
+            .segments
+            .last()
+            .is_some_and(|s| standard(&s.ident.to_string()))
 }
 
 impl Policy {
     pub fn arguments(&self, m: &Macro, scope: &[String], block_glob: bool) -> Option<Arguments> {
         let id = m.path.segments.last()?.ident.to_string();
-        if !standard(&id) {
-            return None;
-        }
+        let forwarded = if !standard(&id) {
+            if !scope.is_empty()
+                || m.path.get_ident().is_none()
+                || self.no_std
+                || self.legacy
+                || self.hidden.contains("format")
+            {
+                return None;
+            }
+            Some(self.forwarders.get(&id)?.clone())
+        } else {
+            None
+        };
         let std_only = matches!(
             id.as_str(),
             "vec" | "print" | "println" | "eprint" | "eprintln" | "format" | "dbg"
@@ -74,7 +182,7 @@ impl Policy {
             1 if !absolute
                 && !self.no_implicit
                 && !hidden_glob
-                && !self.hidden.contains(&id)
+                && (forwarded.is_some() || !self.hidden.contains(&id))
                 && !(std_only && self.no_std) => {}
             2 => {
                 let root = m.path.segments[0].ident.to_string();
@@ -88,7 +196,19 @@ impl Policy {
             }
             _ => return None,
         }
-        let args = read(&id, m)?;
+        let mut args = read(&id, m)?;
+        if let Some(method) = forwarded {
+            if !matches!(
+                args.values.get(2),
+                Some(Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(_),
+                    ..
+                }))
+            ) {
+                return None;
+            }
+            args.forwarded = Some(method);
+        }
         // Item declarations inside opaque token streams could change the
         // macro namespace used to classify this very invocation.
         struct Guard(bool);
@@ -123,6 +243,7 @@ fn read(id: &str, m: &Macro) -> Option<Arguments> {
             input.parse::<Option<Token![,]>>()?;
             Ok(Arguments {
                 values: vec![value],
+                forwarded: None,
                 pattern: Some((pat, guard)),
             })
         })
@@ -172,5 +293,6 @@ fn read(id: &str, m: &Macro) -> Option<Arguments> {
     Some(Arguments {
         values,
         pattern: None,
+        forwarded: None,
     })
 }

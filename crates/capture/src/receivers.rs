@@ -26,6 +26,7 @@ impl Borrow {
 #[derive(Clone, Debug)]
 pub struct TypeName {
     pub intrinsic: Option<Standard>,
+    pub layered: bool,
     pub segments: Vec<String>,
     // A Result<T, ()> still identifies T even when its full specialization is unknown.
     pub first_only: Option<Box<TypeName>>,
@@ -84,6 +85,8 @@ pub enum Step {
     NumericCast,
     ClosureItem(String, usize),
     Field(String),
+    TupleSlot(usize, usize, bool),
+    SelfFactory(String, usize),
     Bind(bool),
     Deref,
     IterItem,
@@ -169,9 +172,32 @@ pub fn success(pat: &Pat, source: Option<Receiver>, block: usize) -> Option<(Str
     ))
 }
 
+pub fn tuple_bindings(pat: &Pat, source: Receiver) -> Vec<(String, Receiver)> {
+    let Pat::Tuple(tuple) = pat else {
+        return vec![];
+    };
+    if !tuple.attrs.is_empty() || tuple.elems.iter().any(|slot| !matches!(slot, Pat::Wild(w) if w.attrs.is_empty())
+        && !matches!(slot, Pat::Ident(i) if i.attrs.is_empty() && i.by_ref.is_none() && i.subpat.is_none())) {
+        return vec![];
+    }
+    tuple
+        .elems
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            let binding = variable(slot)?;
+            let value = source
+                .clone()
+                .then(Step::TupleSlot(i, tuple.elems.len(), mutable(slot)))?
+                .then(Step::Bind(mutable(slot)))?;
+            Some((binding, value))
+        })
+        .collect()
+}
+
 pub fn variable(pat: &Pat) -> Option<String> {
     match pat {
-        Pat::Ident(p) if p.subpat.is_none() => Some(ident(&p.ident)),
+        Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() => Some(ident(&p.ident)),
         Pat::Type(t) => variable(&t.pat),
         _ => None,
     }
@@ -315,6 +341,7 @@ pub fn uniform(item: &syn::ItemImpl) -> bool {
 }
 
 pub struct Scope<'a> {
+    pub implementation: Option<&'a (TypeName, usize)>,
     pub path: &'a [String],
     pub block: usize,
     pub generics: &'a BTreeSet<String>,
@@ -360,6 +387,7 @@ impl Scope<'_> {
             _ => None,
         };
         Some(TypeName {
+            layered: false,
             intrinsic: None,
             first_only,
             arguments,
@@ -374,6 +402,7 @@ impl Scope<'_> {
     // These forms denote built-in types regardless of imports or aliases.
     fn builtin(&self, kind: Standard, borrow: Borrow, element: Option<&Type>) -> TypeName {
         TypeName {
+            layered: false,
             intrinsic: Some(kind),
             first_only: element.and_then(|t| self.ty(t)).map(Box::new),
             arguments: None,
@@ -389,12 +418,23 @@ impl Scope<'_> {
         match ty {
             Type::Reference(r) => {
                 let mut ty = self.ty(&r.elem)?;
+                ty.layered |= ty.borrow != Borrow::Owned;
                 ty.borrow = if r.mutability.is_some() && ty.borrow != Borrow::Shared {
                     Borrow::Mutable
                 } else {
                     Borrow::Shared
                 };
                 Some(ty)
+            }
+            Type::Tuple(t) if !t.elems.is_empty() => {
+                let mut out = self.builtin(Standard::Tuple, Borrow::Owned, None);
+                out.arguments = Some(
+                    t.elems
+                        .iter()
+                        .map(|elem| self.ty(elem))
+                        .collect::<Option<_>>()?,
+                );
+                Some(out)
             }
             Type::Slice(s) => Some(self.builtin(Standard::Slice, Borrow::Owned, Some(&s.elem))),
             Type::Array(a) => Some(self.builtin(Standard::Slice, Borrow::Owned, Some(&a.elem))),
@@ -487,6 +527,19 @@ impl Scope<'_> {
                 {
                     return None;
                 }
+                if p.path.leading_colon.is_none()
+                    && p.path.segments.len() == 2
+                    && p.path.segments[0].ident == "Self"
+                    && p.path.segments.iter().all(|s| s.arguments.is_none())
+                {
+                    let (owner, id) = self.implementation?;
+                    let mut receiver = Receiver::typed(owner.clone());
+                    receiver.same_impl = Some(*id);
+                    return receiver.then(Step::SelfFactory(
+                        ident(&p.path.segments[1].ident),
+                        c.args.len(),
+                    ));
+                }
                 // A function named like a type is not enough. The global
                 // resolver still has to verify a tuple constructor or an
                 // accessible function with a known return type.
@@ -500,4 +553,30 @@ impl Scope<'_> {
             _ => None,
         }
     }
+}
+
+pub fn single_bound(item: &syn::ItemImpl) -> Option<&syn::Path> {
+    if item.generics.where_clause.is_some() || item.generics.params.len() != 1 {
+        return None;
+    }
+    let param = item.generics.type_params().next()?;
+    if !param.attrs.is_empty() || param.bounds.len() != 1 || param.default.is_some() {
+        return None;
+    }
+    let syn::TypeParamBound::Trait(bound) = param.bounds.first()? else {
+        return None;
+    };
+    if bound.lifetimes.is_some()
+        || !matches!(bound.modifier, syn::TraitBoundModifier::None)
+        || !bound.path.segments.iter().all(|s| s.arguments.is_none())
+    {
+        return None;
+    }
+    let Type::Path(p) = item.self_ty.as_ref() else {
+        return None;
+    };
+    let syn::PathArguments::AngleBracketed(args) = &p.path.segments.last()?.arguments else {
+        return None;
+    };
+    (p.qself.is_none() && args.args.len()==1 && matches!(args.args.first(),Some(syn::GenericArgument::Type(Type::Path(t))) if t.qself.is_none() && t.path.is_ident(&param.ident))).then_some(&bound.path)
 }

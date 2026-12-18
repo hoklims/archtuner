@@ -880,10 +880,18 @@ pub(super) fn macro_policies(
         }
     }
     let mut targets = Map::<String, Policy>::new();
+    let mut definitions = Map::new();
     for (file, (package, base)) in &index.files {
         let parsed = facts[file];
         let policy = targets.entry(base[0].clone()).or_default();
         policy.no_implicit |= parsed.macro_use;
+        policy.binders.extend(parsed.binders.iter().cloned());
+        for (id, method) in &parsed.forwarders {
+            definitions
+                .entry((&base[0], id))
+                .and_modify(|m| *m = None)
+                .or_insert(method.as_ref());
+        }
         policy.legacy = matches!(packages[package].edition.as_str(), "2015" | "unknown");
         policy.no_std |= parsed.no_std;
         policy
@@ -914,6 +922,29 @@ pub(super) fn macro_policies(
             continue;
         }
         let mut policy = targets[&base[0]].clone();
+        for ((target, id), method) in &definitions {
+            let Some(method) = method else { continue };
+            if *target != &base[0] || super::macro_args::standard(id) {
+                continue;
+            }
+            let mut bindings = parsed
+                .refs
+                .iter()
+                .filter(|r| r.kind == "import" && r.alias.as_ref() == Some(*id));
+            let visible = match bindings.next() {
+                None => base.len() == 1,
+                Some(r) => {
+                    r.scope.is_empty()
+                        && r.block == 0
+                        && !r.absolute
+                        && r.path == ["crate", id.as_str()]
+                        && bindings.next().is_none()
+                }
+            };
+            if visible && !parsed.uncertain_import {
+                policy.forwarders.insert((*id).clone(), (*method).clone());
+            }
+        }
         policy.no_implicit |= !parsed.no_prelude.is_empty()
             || (1..=base.len()).any(|n| index.no_prelude.contains(&base[..n]));
         for r in &parsed.refs {
@@ -960,6 +991,7 @@ impl ValueType<'_> {
 }
 
 struct ReceiverType {
+    layered: bool,
     reference: bool,
     mutable: bool,
     key: Parts,
@@ -1278,6 +1310,7 @@ impl<'a> Dispatch<'a> {
     fn typed(&self, file: &'a str, ty: &'a TypeName) -> Option<ReceiverType> {
         let (key, args) = self.type_key(file, ty)?;
         Some(ReceiverType {
+            layered: ty.layered,
             reference: ty.borrow != Borrow::Owned,
             mutable: false,
             key,
@@ -1296,6 +1329,18 @@ impl<'a> Dispatch<'a> {
         file: &str,
         source: &Parts,
     ) -> Option<&Provider<'a>> {
+        // An enum variant shadows an identically named associated
+        // function. A reference can itself implement Clone before autoderef.
+        if (factory
+            && self
+                .index
+                .variants
+                .get(&ty.key)
+                .is_some_and(|v| v.contains_key(name)))
+            || (ty.layered && name == "clone")
+        {
+            return None;
+        }
         let candidates = self.providers.get(&(ty.key.clone(), name.into()))?;
         let mut viable = candidates.iter().filter(|p| {
             // Different proven specializations do not compete. Unknown
@@ -1353,6 +1398,17 @@ impl<'a> Dispatch<'a> {
             return None;
         }
         let same_impl = entry.file == file && ty.same_impl == Some(method.implementation);
+        let same_bound = || -> Option<bool> {
+            let from = self.facts[file].impl_bounds.get(&ty.same_impl?)?;
+            let to = self.facts[entry.file]
+                .impl_bounds
+                .get(&method.implementation)?;
+            let (owner, local) = self.local(&ty.key)?;
+            Some(
+                self.facts[owner].nominal_arity.get(local) == Some(&1)
+                    && self.reference_key(file, from)? == self.reference_key(entry.file, to)?,
+            )
+        };
         let uniform = method.uniform_arity.is_some_and(|n| {
             // An omitted default type or const parameter narrows the impl.
             self.local(&ty.key)
@@ -1367,18 +1423,35 @@ impl<'a> Dispatch<'a> {
                 && !(method.borrow == Borrow::Mutable && ty.borrow == Borrow::Owned && ty.mutable))
             || (!same_impl
                 && !uniform
-                && (method.restricted || ty.args.is_none() || ty.args != entry.arguments))
+                && (method.restricted || ty.args.is_none() || ty.args != entry.arguments)
+                && same_bound() != Some(true))
         {
             return None;
+        }
+        if let Some(path) = &method.clone_trait {
+            let (package, _) = &self.index.files[file];
+            if !self
+                .index
+                .prelude(source, "Clone", &self.packages[package].edition)
+                || !matches!(
+                    self.standard_path(entry.file, path)?.as_str(),
+                    "Clone" | "std::clone::Clone" | "core::clone::Clone"
+                )
+            {
+                return None;
+            }
+            return Some(entry);
         }
         let namespace = joined(&self.index.files[entry.file].1, &method.owner.scope);
         visible(method.access, &namespace, source).then_some(entry)
     }
 
     fn standard(&self, file: &str, ty: &TypeName) -> Option<Standard> {
-        if let Some(intrinsic) = ty.intrinsic {
-            return Some(intrinsic);
-        }
+        ty.intrinsic
+            .or_else(|| Standard::path(&self.standard_path(file, ty)?))
+    }
+
+    fn standard_path(&self, file: &str, ty: &TypeName) -> Option<String> {
         let (package, base) = &self.index.files[file];
         let p = &self.packages[package];
         let scope = joined(base, &ty.scope);
@@ -1400,6 +1473,10 @@ impl<'a> Dispatch<'a> {
             }
         }
         let root = r.path.first()?;
+        if r.absolute && matches!(p.edition.as_str(), "2015" | "unknown") {
+            // In these editions a leading :: can designate a crate module.
+            return None;
+        }
         let key = joined(&scope, std::slice::from_ref(root));
         if p.shadowed_crates.contains(root)
             || p.local.contains_key(root)
@@ -1418,7 +1495,7 @@ impl<'a> Dispatch<'a> {
         if r.path.len() == 1 && (r.absolute || !self.index.prelude(&scope, root, &p.edition)) {
             return None;
         }
-        Standard::path(&r.path.join("::"))
+        Some(r.path.join("::"))
     }
 
     fn value(&self, mut file: &'a str, mut ty: &'a TypeName) -> Option<ValueType<'a>> {
@@ -1429,6 +1506,9 @@ impl<'a> Dispatch<'a> {
         let mut borrow = ty.borrow;
         loop {
             if let Some(api) = self.standard(file, ty) {
+                if api == Standard::Tuple {
+                    return Some(ValueType::Library(api, borrow, Some((file, ty))));
+                }
                 let first = ty
                     .arguments
                     .as_ref()
@@ -1436,11 +1516,16 @@ impl<'a> Dispatch<'a> {
                     .or(ty.first_only.as_deref());
                 return Some(ValueType::Library(api, borrow, first.map(|t| (file, t))));
             }
-            if !ty.arguments.as_ref().is_some_and(Vec::is_empty) {
-                return None;
-            }
             let key = self.reference_key(file, ty)?;
             let (owner, local) = self.local(&key)?;
+            if !ty.arguments.as_ref().is_some_and(Vec::is_empty) {
+                // A generic alias can reorder or discard its arguments.
+                // Keep only the proven outer family, never its payload.
+                let family = self.facts[owner].alias_families.get(local)?;
+                let api = self.standard(owner, family)?;
+                return matches!(api, Standard::Option | Standard::Result)
+                    .then_some(ValueType::Library(api, borrow, None));
+            }
             ty = self.facts[owner].type_aliases.get(local)?;
             if !seen.insert(key) {
                 return None;
@@ -1456,6 +1541,7 @@ impl<'a> Dispatch<'a> {
         match entry.method.output.as_ref()? {
             super::syntax::Output::This(borrow) => {
                 ty.borrow = *borrow;
+                ty.layered = false;
                 ty.mutable = false;
                 Some(ValueType::Local(ty))
             }
@@ -1605,6 +1691,7 @@ impl<'a> Dispatch<'a> {
                 Borrow::Owned,
                 payload,
             )),
+            Output::Carry(result) => Some(ValueType::Library(result, Borrow::Owned, payload)),
             Output::Known(result) => Some(ValueType::Library(result, Borrow::Owned, None)),
             Output::Shared(result) => Some(ValueType::Library(result, Borrow::Shared, None)),
             Output::Items => Some(ValueType::Library(
@@ -1620,7 +1707,7 @@ impl<'a> Dispatch<'a> {
             Output::Preserve => Some(ValueType::Library(api, Borrow::Owned, payload)),
             Output::Payload => {
                 let (owner, out) = payload?;
-                if api == Standard::SharedOption {
+                if matches!(api, Standard::SharedOption | Standard::SharedResult) {
                     self.shared_item(owner, out)
                 } else {
                     self.value(owner, out)
@@ -1729,6 +1816,27 @@ impl<'a> Dispatch<'a> {
                             let ctor = self.lookup(&initial, name, *arity, true, file, &source)?;
                             self.returned(initial, ctor)?
                         }
+                        ValueType::Library(Standard::Integer, Borrow::Owned, _)
+                            if *arity == 1
+                                && matches!(name.as_str(), "from" | "try_from")
+                                && self.index.prelude(
+                                    &source,
+                                    if name == "try_from" {
+                                        "TryFrom"
+                                    } else {
+                                        "From"
+                                    },
+                                    &self.packages[&self.index.files[file].0].edition,
+                                )
+                                && !clash(name, receiver.ty.block) =>
+                        {
+                            let result = if name == "try_from" {
+                                Standard::Result
+                            } else {
+                                Standard::Integer
+                            };
+                            ValueType::Library(result, Borrow::Owned, None)
+                        }
                         value @ ValueType::Library(api, _, _)
                             if api.constructs(name, *arity)
                                 && (name != "from"
@@ -1749,6 +1857,14 @@ impl<'a> Dispatch<'a> {
         let mut reference = *ty.borrow() != Borrow::Owned;
         for step in &receiver.steps {
             match step {
+                Step::SelfFactory(name, arity) => {
+                    let ValueType::Local(initial) = ty else {
+                        return None;
+                    };
+                    let ctor = self.lookup(&initial, name, *arity, true, file, &source)?;
+                    ty = self.returned(initial, ctor)?;
+                    reference = *ty.borrow() != Borrow::Owned;
+                }
                 Step::Bind(binding) => {
                     // A borrowed place (e.g. *x or x.field) can be read into
                     // a fresh owned binding. Its mutability is then local.
@@ -1765,6 +1881,9 @@ impl<'a> Dispatch<'a> {
                     reference = false;
                 }
                 Step::Borrow(borrow) => {
+                    if let ValueType::Local(t) = &mut ty {
+                        t.layered |= reference;
+                    }
                     reference = true;
                     let b = ty.borrow();
                     if *b != Borrow::Shared {
@@ -1829,6 +1948,34 @@ impl<'a> Dispatch<'a> {
                     reference = true;
                     mutable = false;
                 }
+                Step::TupleSlot(index, len, explicit_mut) => {
+                    let ValueType::Library(Standard::Tuple, b, Some((owner, tuple))) = ty else {
+                        return None;
+                    };
+                    let slots = tuple.arguments.as_ref()?;
+                    if slots.len() != *len || tuple.layered {
+                        return None;
+                    }
+                    ty = self.value(owner, slots.get(*index)?)?;
+                    if reference {
+                        if *explicit_mut || *ty.borrow() != Borrow::Owned {
+                            return None;
+                        }
+                        *ty.borrow() = b;
+                    }
+                    reference = *ty.borrow() != Borrow::Owned;
+                }
+                Step::Field(field) if matches!(ty, ValueType::Library(Standard::Tuple, _, _)) => {
+                    let ValueType::Library(_, b, Some((owner, tuple))) = ty else {
+                        return None;
+                    };
+                    let index: usize = field.parse().ok()?;
+                    ty = self.value(owner, tuple.arguments.as_ref()?.get(index)?)?;
+                    reference = *ty.borrow() != Borrow::Owned;
+                    if b == Borrow::Shared || !reference {
+                        *ty.borrow() = b;
+                    }
+                }
                 Step::Field(field) => {
                     let ValueType::Local(parent) = self.project_pointer(&source[0], ty, None)?
                     else {
@@ -1854,7 +2001,7 @@ impl<'a> Dispatch<'a> {
                     let borrow = if reference { borrow } else { Borrow::Owned };
                     let expected = match api {
                         Standard::Option | Standard::SharedOption => "Some",
-                        Standard::Result => "Ok",
+                        Standard::Result | Standard::SharedResult => "Ok",
                         _ => return None,
                     };
                     if pattern.as_ref().is_some_and(|(id, block, _)| {
@@ -1863,7 +2010,7 @@ impl<'a> Dispatch<'a> {
                     {
                         return None;
                     }
-                    ty = if api == Standard::SharedOption {
+                    ty = if matches!(api, Standard::SharedOption | Standard::SharedResult) {
                         self.shared_item(owner, payload)?
                     } else {
                         self.value(owner, payload)?
@@ -2170,11 +2317,13 @@ pub(super) fn project(
     let mut standard_method_calls = 0;
     let mut macro_calls = 0;
     let mut analyzed_macro_calls = 0;
+    let mut forwarded_macro_calls = 0;
     let mut method_keys = Map::<(&str, usize), Vec<String>>::new();
     for file in index.files.keys() {
         let parsed = facts[file];
         macro_calls += parsed.macro_count;
         analyzed_macro_calls += parsed.analyzed_macros;
+        forwarded_macro_calls += parsed.forwarded_macros;
         let mut record = |provider: &str, key: &Parts, kind: &'static str, line: usize| {
             if file == provider {
                 return;
@@ -2347,6 +2496,7 @@ pub(super) fn project(
             "standard_method_calls":standard_method_calls,
             "unresolved_method_calls":method_calls-resolved_method_calls,
             "macro_calls":macro_calls,"analyzed_macro_calls":analyzed_macro_calls,
+            "forwarded_macro_calls":forwarded_macro_calls,
             "opaque_macro_calls":macro_calls-analyzed_macro_calls,
             "qualified_paths":qualified_paths,"unresolved_paths":unresolved_paths,
             "block_imports":block_imports,"unresolved_block_imports":unresolved_block_imports,

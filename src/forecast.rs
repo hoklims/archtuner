@@ -145,6 +145,7 @@ pub fn difference(expected: &Graph, actual: &Graph, raw: &J) -> J {
         "unresolved_method_calls",
         "macro_calls",
         "analyzed_macro_calls",
+        "forwarded_macro_calls",
         "opaque_macro_calls",
         "block_imports",
         "unresolved_block_imports",

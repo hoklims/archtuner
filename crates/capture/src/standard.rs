@@ -2,6 +2,8 @@
 /// introduce dependencies between project files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standard {
+    Tuple,
+    SharedResult,
     Float,
     Instant,
     Duration,
@@ -166,16 +168,20 @@ impl Standard {
             ) if owned => Output::Known(Self::Option),
             (Self::Iterator | Self::SliceIter, "any" | "all", 1) if writable => Output::Stop,
             (Self::Option | Self::SharedOption, "is_some_and" | "is_none_or", 1)
-            | (Self::Result, "is_ok_and" | "is_err_and", 1)
+            | (Self::Result | Self::SharedResult, "is_ok_and" | "is_err_and", 1)
                 if owned =>
             {
                 Output::Stop
             }
-            (Self::Option | Self::SharedOption, "ok_or_else" | "ok_or", 1) if owned => {
-                Output::Known(Self::Result)
+            (Self::Option, "ok_or_else" | "ok_or", 1) if owned => Output::Carry(Self::Result),
+            (Self::SharedOption, "ok_or_else" | "ok_or", 1) if owned => {
+                Output::Carry(Self::SharedResult)
             }
-            (Self::Result, "ok" | "err", 0) if owned => Output::Known(Self::Option),
-            (Self::Option | Self::SharedOption, "take" | "as_mut", 0) if writable => {
+            (Self::Result, "ok", 0) if owned => Output::Carry(Self::Option),
+            (Self::SharedResult, "ok", 0) if owned => Output::Carry(Self::SharedOption),
+            (Self::Result | Self::SharedResult, "err", 0) if owned => Output::Known(Self::Option),
+            (Self::Option | Self::SharedOption, "take", 0) if writable => Output::Preserve,
+            (Self::Option | Self::SharedOption, "as_mut", 0) if writable => {
                 Output::Known(Self::Option)
             }
             (Self::Slice | Self::Vec, "get_mut", 1) if writable => Output::Known(Self::Option),
@@ -263,31 +269,37 @@ impl Standard {
             }
 
             (Self::Option | Self::SharedOption, "is_some" | "is_none", 0)
-            | (Self::Result, "is_ok" | "is_err", 0) => Output::Stop,
+            | (Self::Result | Self::SharedResult, "is_ok" | "is_err", 0) => Output::Stop,
             (
-                Self::Option | Self::SharedOption | Self::Result,
+                Self::Option | Self::SharedOption | Self::Result | Self::SharedResult,
                 "unwrap" | "unwrap_or_default",
                 0,
             )
             | (
-                Self::Option | Self::SharedOption | Self::Result,
+                Self::Option | Self::SharedOption | Self::Result | Self::SharedResult,
                 "expect" | "unwrap_or" | "unwrap_or_else",
                 1,
             ) if owned => Output::Payload,
-            (Self::Result, "map_err", 1) if owned => Output::Preserve,
+            (Self::Result | Self::SharedResult, "map_err", 1) if owned => Output::Preserve,
             (Self::Option | Self::SharedOption, "map" | "and_then", 1) if owned => {
                 Output::Known(Self::Option)
             }
-            (Self::Result, "map" | "and_then", 1) if owned => Output::Known(Self::Result),
-            (Self::Option | Self::SharedOption | Self::Result, "map_or" | "map_or_else", 2)
-                if owned =>
-            {
-                Output::Stop
+            (Self::Result | Self::SharedResult, "map" | "and_then", 1) if owned => {
+                Output::Known(Self::Result)
             }
+            (
+                Self::Option | Self::SharedOption | Self::Result | Self::SharedResult,
+                "map_or" | "map_or_else",
+                2,
+            ) if owned => Output::Stop,
+            (Self::Option, "as_ref", 0) => Output::Carry(Self::SharedOption),
+            (Self::Result, "as_ref", 0) => Output::Carry(Self::SharedResult),
             (Self::Option | Self::SharedOption, "as_ref" | "as_deref", 0) => {
                 Output::Known(Self::Option)
             }
-            (Self::Result, "as_ref" | "as_deref", 0) => Output::Known(Self::Result),
+            (Self::Result, "as_deref", 0) | (Self::SharedResult, "as_ref" | "as_deref", 0) => {
+                Output::Known(Self::Result)
+            }
 
             (Self::PathBuf, "as_path", 0) => Output::Shared(Self::Path),
             (Self::Path | Self::PathBuf, "display", 0) => Output::Known(Self::Display),
@@ -341,6 +353,7 @@ pub enum Output {
     Stop,
     Known(Standard),
     Shared(Standard),
+    Carry(Standard),
     Items,
     First,
     Payload,

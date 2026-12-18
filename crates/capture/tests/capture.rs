@@ -2631,3 +2631,197 @@ fn f(x:&Item,n:u8){
     assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
     assert_eq!(v["coverage"]["analyzed_macro_calls"], 1);
 }
+
+#[test]
+fn tuple_returns_keep_slot_origin_arity_and_shared_access() {
+    let r = Repo::new("mod left;mod right;mod make;mod client;");
+    r.put(
+        "src/left.rs",
+        "pub struct X;impl X{pub fn read(&self){} pub fn edit(&mut self){}}",
+    );
+    r.put("src/right.rs", "pub struct X;impl X{pub fn read(&self){}}");
+    r.put("src/make.rs","use crate::left::X as A;use crate::right::X as B;pub fn pair()->Result<(A,B),()>{Ok((A,B))}");
+    r.put(
+        "src/client.rs",
+        r#"use crate::right::X as A;
+fn check(p:&(crate::left::X,A))->Result<(),()> {
+ let (_,b)=crate::make::pair()?;
+ b.read();
+ crate::make::pair()?.0.read();
+ let (a,_)=p;
+ a.read();
+ a.edit();
+ let (..,tail)=p;
+ tail.read();
+ let (x,)=p;
+ x.read();
+ Ok(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 3);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+    assert_eq!(edge(&v, "client", "left")["kinds"]["method"], 2);
+    assert_eq!(edge(&v, "client", "right")["kinds"]["method"], 1);
+}
+
+#[test]
+fn self_factory_and_preserved_success_require_known_output() {
+    let r = Repo::new(
+        r#"struct Item; impl Item{
+ fn new()->Self{Self}
+ fn read(&self){}
+ fn edit(&mut self){}
+ async fn delayed()->Self{Self}
+ fn run(v:&Option<Item>,mut w:Option<Item>)->Result<(),()>{
+   Self::new().read();
+   Self::new(1).read();
+   Self::delayed().read();
+   v.as_ref().ok_or(())?.read();
+   v.as_ref().ok_or(())?.edit();
+   w.take().ok_or_else(||())?.read();
+   w.map(|_| 0u8).ok_or(())?.read();
+   Ok(())
+ }
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 3);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+    assert_eq!(v["coverage"]["standard_method_calls"], 8);
+}
+
+#[test]
+fn concrete_clone_and_library_returns_respect_namespace_and_edition() {
+    let r = Repo::new("mod model;mod copier;mod client;");
+    r.put("src/model.rs", "pub struct A;impl A{pub fn read(&self){}}");
+    r.put(
+        "src/copier.rs",
+        "impl Clone for crate::model::A{fn clone(&self)->Self{Self}}",
+    );
+    let source = r#"type Reply<'a,T>=Result<(T,&'a str),()>;
+ fn parse(x:&str)->Reply<'_,u8>{Ok((1,x))}
+ fn f(a:crate::model::A,x:u64){
+ a.clone().read();
+ u32::try_from(x).unwrap_or(0);
+ i64::from(1u8).saturating_mul(2);
+ parse("").map_err(|_|false);
+ }"#;
+    r.put("src/client.rs", source);
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 2);
+    assert_eq!(edge(&v, "client", "copier")["kinds"]["method"], 1);
+    assert_eq!(v["coverage"]["standard_method_calls"], 3);
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2018'\n",
+    );
+    r.put("src/copier.rs","trait Clone{fn clone(&self)->Self;}impl Clone for crate::model::A{fn clone(&self)->Self{Self}}");
+    r.put(
+        "src/client.rs",
+        &format!("struct Result<A,B>(A,B);\n{source}"),
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+}
+
+#[test]
+fn forwarding_macro_requires_exact_body_and_unique_origin_even_with_cache() {
+    let r = Repo::new("mod writer;mod client;");
+    let def = r#"pub struct Sink;impl Sink{pub fn emit(&mut self,n:u8,s:&str){}}
+ #[macro_export] macro_rules! note { ($s:expr, $l:expr, $($a:tt)*) => {{ let _ = $s.emit($l, &format!($($a)*)); }}; }"#;
+    r.put("src/writer.rs", def);
+    let src = r#"use crate::note;fn f(x:&mut crate::writer::Sink,n:u8){note!(x,1,"{}",n.saturating_add(1));}"#;
+    r.put("src/client.rs", src);
+    let mut cache = CaptureCache::default();
+    let v = cache.capture(&r.0).unwrap();
+    assert_eq!(v["coverage"]["analyzed_macro_calls"], 1);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "writer")["kinds"]["method"], 1);
+    r.put("src/writer.rs", &def.replace("let _", "let _ = 1; let _"));
+    let v = cache.capture(&r.0).unwrap();
+    assert_eq!(v["coverage"]["opaque_macro_calls"], 1);
+    assert_eq!(v["coverage"]["method_calls"], 0);
+    r.put("src/writer.rs", def);
+    r.put(
+        "src/client.rs",
+        &format!("macro_rules! format{{($($t:tt)*)=>{{\"\"}};}}\n{src}"),
+    );
+    assert_eq!(r.read()["coverage"]["method_calls"], 0);
+}
+
+#[test]
+fn reference_clones_and_enum_variants_do_not_select_a_hidden_method() {
+    let r = Repo::new(
+        r#"struct Item; impl Item {fn clone(&self)->u8{1} fn read(&self)->u8{1}}
+ struct Node; impl Clone for Node{fn clone(&self)->Self{Self}}
+ trait Get<'a>{fn get(&self)->&'a Node;}
+ impl<'a> Get<'a> for &'a Node {fn get(&self)->&'a Node{self.clone()}}
+ fn f(t:(&&Item,u8),v:&Node,ref w:&Node) {
+ let _: &Item=t.0.clone();
+ let ref a=v;
+ let _: &Node=a.clone();
+ let _: &Node=w.clone();
+ let _:Node=v.clone();
+ }
+ enum Tag{new()}
+ impl Tag{fn new()->Item{Item} fn run(){let _:u16=Self::new().read();} fn read(&self)->u16{2}}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 5);
+}
+
+#[test]
+fn forwarded_arguments_stop_at_hidden_bindings_and_conditional_imports() {
+    let r = Repo::new(
+        r#"
+ #[macro_export] macro_rules! note { ($s:expr, $l:expr, $($a:tt)*) => {{ let _ = $s.emit($l, &format!($($a)*)); }}; }
+ #[macro_export] macro_rules! quiet { ($($a:tt)*)=>{{}};}
+ mod client;"#,
+    );
+    for change in [
+        r#"#[cfg(target_pointer_width="64")]use crate::quiet as note;"#,
+        "macro_rules! bind {($n:ident)=>{let $n=Sink;};} bind!(x);",
+    ] {
+        let src = r#"use crate::note;struct Sink;impl Sink{fn emit(&self,n:u8,s:&str){}}
+ fn f(x:&Sink,n:u8){CHANGE note!(x,1,"{}",n.saturating_add(1));}"#;
+        r.put("src/client.rs", &src.replace("CHANGE", change));
+        let v = r.read();
+        assert_eq!(v["coverage"]["method_calls"], 0);
+        assert_eq!(v["coverage"]["forwarded_macro_calls"], 0);
+    }
+}
+
+#[test]
+fn legacy_absolute_alias_can_designate_a_local_core_module() {
+    let r = Repo::new(
+        r#"pub mod core{pub mod result{pub enum Result<T,E>{Good(T),Bad(E)}
+ impl<T,E> Result<T,E>{pub fn map_err(&self,_:())->bool{true}}}}
+ type Reply<'a,T>=::core::result::Result<(T,&'a str),()>;
+ fn parse(x:&str)->Reply<'_,u8>{::core::result::Result::Good((1,x))}
+ fn f(x:&str)->bool{parse(x).map_err(())}"#,
+    );
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2015'\n",
+    );
+    assert_eq!(r.read()["coverage"]["standard_method_calls"], 0);
+}
+
+#[test]
+fn caller_supplied_macro_pattern_invalidates_the_prior_receiver_only_in_its_block() {
+    let r = Repo::new(
+        r#"struct X;impl Clone for X{fn clone(&self)->Self{Self}}
+ macro_rules! bind { ($n:ident, $v:expr) => {let $n=$v;};}
+ fn f(x:&X){
+   {bind!(x,&x);let _:&X=x.clone();}
+   let _:X=x.clone();
+ }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+}

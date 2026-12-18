@@ -106,6 +106,23 @@ Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` 
 
 Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
 
+## Suivre les appels de méthodes Rust en 0.14
+
+```rust
+fn sample(pair: Option<(Meter, u8)>) -> Result<u8, ()> {
+    let (meter, _) = pair.ok_or(())?;
+    Ok(meter.read())
+}
+```
+
+La position dans le tuple indique que `meter` est de type `Meter`. L’analyse suit les déstructurations simples et les champs numérotés, certaines opérations sur `Option` et `Result` qui conservent le type de la valeur, ainsi que les retours déclarés des fonctions appelées via `Self`. Un emprunt partagé reste partagé. Après une transformation comme `map`, le type initial ne suffit plus pour attribuer un appel.
+
+L’analyse reconnaît aussi certaines implémentations explicites de `Clone` sur des types concrets, les conversions entre entiers et la famille des alias génériques simples. Un alias peut inverser ses paramètres. Son premier argument ne suffit donc pas à établir la cible d’un appel.
+
+Le nouveau compteur `forwarded_macro_calls` détaille une partie de `analyzed_macro_calls`. Il recense les macros locales exportées dont l’unique règle transmet un récepteur, un événement et des arguments formatés à une seule méthode. L’analyse compte cet appel et ceux des arguments une fois chacun. Elle peut ainsi révéler des appels indéterminés supplémentaires. Elle n’exécute aucune macro. Les imports ambigus, les instructions supplémentaires et les formes non reconnues restent opaques.
+
+Relancez `optimize` avant de comparer la copie avec `reconcile`. Seul `match` valide le mode strict. Le statut `observed_match` indique que le graphe visible correspond à la prévision et que la couverture reste incomplète.
+
 ## Suivre le type d’un appel Rust en 0.13
 
 ```rust
@@ -159,7 +176,7 @@ Pour un port généré à partir d’un type autonome importé, ArchTuner examin
 
 Le champ `coverage_evidence.relocated` distingue les incertitudes de méthode déplacées avec la même implémentation des ajouts et retraits. Jusqu’à 30 correspondances sont décrites dans `relocation_examples`. Le changement de contexte reste bloquant. Le rejeu d’une archive 0.5 conserve sa prévision d’origine.
 
-## Vérifier une prévision sur une copie en 0.13
+## Vérifier une prévision sur une copie en 0.14
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 

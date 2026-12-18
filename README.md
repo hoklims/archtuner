@@ -128,6 +128,23 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
+## Tracking Rust method calls in 0.14
+
+```rust
+fn sample(pair: Option<(Meter, u8)>) -> Result<u8, ()> {
+    let (meter, _) = pair.ok_or(())?;
+    Ok(meter.read())
+}
+```
+
+The declared tuple position identifies the type of `meter`. Capture follows simple tuple bindings and numeric fields, selected `Option` and `Result` operations that preserve the success type, and explicit returns of associated functions called through `Self`. Shared access stays shared. A transformation such as `map` can change the type, so the input type is discarded.
+
+Capture also checks explicit concrete `Clone` implementations, integer conversions and the outer family of simple generic aliases. An alias can reorder its type parameters. Its first argument alone does not establish a method target.
+
+The new `forwarded_macro_calls` counter is a subset of `analyzed_macro_calls`. It counts local exported macros with one recognized arm forwarding a receiver, an event and formatted arguments to one method. Each forwarded call and each method in the arguments enters the method totals once. This can expose additional unresolved calls. No macro code runs. Ambiguous imports, extra statements and unsupported definitions stay opaque.
+
+Regenerate the decision with `optimize` before using `reconcile`. The strict check still requires `match`. An `observed_match` means the visible graph agrees but coverage is incomplete.
+
 ## Following Rust receivers in 0.13
 
 ```rust
@@ -181,7 +198,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.13)
+## Check a refactoring forecast against a copy (0.14)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 

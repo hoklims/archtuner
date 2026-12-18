@@ -390,6 +390,7 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
             "unresolved_method_calls",
             "macro_calls",
             "analyzed_macro_calls",
+            "forwarded_macro_calls",
             "opaque_macro_calls",
             "block_imports",
             "unresolved_block_imports",
