@@ -2825,3 +2825,192 @@ fn caller_supplied_macro_pattern_invalidates_the_prior_receiver_only_in_its_bloc
     assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
     assert_eq!(v["coverage"]["local_method_calls"], 1);
 }
+
+#[test]
+fn map_values_keep_their_provider_and_entry_access() {
+    let r = Repo::new("mod key;mod value;mod reader;mod client;");
+    r.put(
+        "src/key.rs",
+        "#[derive(Hash,Eq,PartialEq)]pub struct Key;impl Key{pub fn read(&self){}}",
+    );
+    r.put("src/value.rs", "pub struct Value;");
+    r.put(
+        "src/reader.rs",
+        "impl crate::value::Value{pub fn read(&self){} pub fn edit(&mut self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use std::collections::HashMap;
+use crate::{key::Key,value::Value};
+fn inspect(m:&mut HashMap<Key,Value>,k:Key)->Option<()>{
+ m.get(&k)?.read();
+ m.get(&k)?.edit();
+ m.entry(k).or_insert(Value).edit();
+ Some(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 4);
+    assert_eq!(v["coverage"]["local_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 2);
+}
+
+#[test]
+fn pair_alias_uses_the_actual_slot_and_argument_namespace() {
+    let r = Repo::new("mod origin;mod reader;mod client;");
+    r.put(
+        "src/origin.rs",
+        r#"pub struct Row;impl Row{pub fn read(&self){}}
+ pub type Pair<T>=(Row,T);
+ pub type Parsed<'a,T>=Result<(T,&'a str),()>;"#,
+    );
+    r.put(
+        "src/reader.rs",
+        "impl crate::client::Row{pub fn read(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::origin::{Pair,Parsed};
+pub struct Row;
+fn inspect(p:Pair<Row>,q:Parsed<'_,Row>)->Result<(),()> {
+ let (a,b)=p;
+ a.read();
+ b.read();
+ let (c,_)=q.map_err(|_|())?;
+ c.read();
+ Ok(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 3);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 2);
+    assert_eq!(edge(&v, "client", "origin")["kinds"]["method"], 1);
+}
+
+#[test]
+fn dynamic_calls_keep_only_the_proven_any_return() {
+    let r = Repo::new(
+        r#"use std::any::Any;
+trait Source{fn view(&self)->&dyn Any; fn edit(&mut self)->&mut dyn Any;}
+fn f(x:&mut dyn Source){
+ x.view().downcast_ref::<u32>().unwrap();
+ x.edit().downcast_mut::<u32>().unwrap();
+ x.view().downcast_mut::<u32>();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert_eq!(v["coverage"]["standard_method_calls"], 4);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+}
+
+#[test]
+fn debug_builders_have_distinct_arities_and_mutability() {
+    let r = Repo::new(
+        r#"use std::fmt;
+fn render(f:&mut fmt::Formatter<'_>, shared:&fmt::Formatter<'_>){
+ let mut b=f.debug_struct("Row");
+ b.field("id",&42).finish();
+ b.field(&42);
+ shared.debug_list();
+ f.debug_tuple("Row").field(&42).finish();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 6);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn typed_constants_and_time_calls_respect_shadows() {
+    let r = Repo::new(
+        r#"use std::time::SystemTime;
+const LIMIT:u16=50;
+fn f(t:SystemTime,m:&std::fs::Metadata) {
+ LIMIT.saturating_sub(2);
+ t.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+ m.len().saturating_mul(512);
+ {let LIMIT=unknown();LIMIT.saturating_sub(1);}
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 5);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn projections_require_an_unambiguous_declaration() {
+    let r = Repo::new(
+        r#"struct Row; impl Row{fn read(&self)->u8{1} fn into(&self)->u8{1}}
+ struct Other;impl Other{fn read(&self)->u32{2}}
+ trait Build{type Out<T>;}
+ impl Build for Row{type Out<T>=(Other,Row);}
+ type Pair<T: Build>=T::Out<(T,Other)>;
+ fn f(p:Pair<Row>,m:&mut std::collections::HashMap<u8,Row>){
+ let _:u32=p.0.read();
+ let _:&mut Row=m.entry(1).or_insert(Row).into();
+ }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn competing_trait_cannot_supply_a_dynamic_return() {
+    let r = Repo::new(
+        r#"trait View{fn expose(&self)->&dyn std::any::Any;}
+ trait Redirect{fn expose(self)->Shadow;}
+ struct Shadow;
+ impl Redirect for &mut dyn View{fn expose(self)->Shadow{Shadow}}
+ impl Shadow{fn downcast_ref<T>(&self)->Option<T>{None}}
+ fn read(x:&mut dyn View){x.expose().downcast_ref::<u16>().unwrap();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+}
+
+#[test]
+fn glob_or_opaque_binding_cannot_prove_a_numeric_constant() {
+    let r = Repo::new(
+        r#"const LIMIT:u16=50;
+ mod other{pub struct Row;impl Row{pub fn saturating_sub(&self,_:u8)->bool{false}} pub const LIMIT:Row=Row;pub fn helper(){}}
+ fn glob()->bool{use crate::other::*;helper();LIMIT.saturating_sub(1)}
+ fn opaque()->bool{macro_rules! def{($id:ident)=>{const $id:crate::other::Row=crate::other::Row;}}def!(LIMIT);LIMIT.saturating_sub(1)}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}
+
+#[test]
+fn unix_metadata_extension_is_scoped_to_the_importing_block() {
+    let r = Repo::new(
+        r#"fn f(m:&std::fs::Metadata) {
+ {use std::os::unix::fs::MetadataExt as _; m.blocks().saturating_mul(512);}
+ m.blocks();
+ }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn mutable_cell_projection_requires_a_writable_guard() {
+    let r = Repo::new(
+        r#"use std::cell::RefCell;
+ struct Row;impl Row{fn edit(&mut self){}}
+ fn f(c:&RefCell<Row>){
+ let v=&mut *c.borrow_mut();v.edit();
+ let g=c.borrow_mut();let w=&mut *g;w.edit();
+ let x=&*c.borrow_mut();x.edit();
+ }"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 3);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+}

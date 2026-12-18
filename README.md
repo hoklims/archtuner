@@ -128,6 +128,24 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
+## Following Rust values in 0.15
+
+```rust
+use std::collections::HashMap;
+
+fn sample(rows: &HashMap<u8, Meter>) -> Option<u8> {
+    Some(rows.get(&0)?.read())
+}
+```
+
+The value type in this map is `Meter`. Capture follows a shared lookup through `?` or `unwrap()` to find the module implementing `read`. A writable entry can supply a mutable value. A transformation such as `map` can change its type and stops this inference.
+
+- For simple two-element type aliases, the substituted type is resolved where the alias is used. The fixed element is resolved where the alias is defined. This works through selected `Result` and `Option` returns.
+- A local trait signature can establish that a method returns a reference to `dyn Any`. Capture can recognize a subsequent downcast while leaving the dynamic call unresolved.
+- The standard library checks now cover formatting builders, filesystem metadata, time and selected numeric constants. Unix metadata extensions require an in-scope import. A competing trait, a shadowed name or insufficient write access can leave a call unresolved.
+
+Regenerate decisions with `archtuner optimize` before using `reconcile`. Only `match` passes the strict check. A static match does not establish behavioral equivalence.
+
 ## Tracking Rust method calls in 0.14
 
 ```rust
@@ -198,7 +216,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.14)
+## Check a refactoring forecast against a copy (0.15)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 

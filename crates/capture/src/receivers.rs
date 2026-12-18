@@ -26,6 +26,8 @@ impl Borrow {
 #[derive(Clone, Debug)]
 pub struct TypeName {
     pub intrinsic: Option<Standard>,
+    pub dynamic: bool,
+    pub second_only: Option<Box<TypeName>>,
     pub layered: bool,
     pub segments: Vec<String>,
     // A Result<T, ()> still identifies T even when its full specialization is unknown.
@@ -106,6 +108,7 @@ pub struct Receiver {
     pub ty: TypeName,
     pub steps: Vec<Step>,
     pub parsed_text: Option<ParsedText>,
+    pub named_value: bool,
     pub constructor: Option<(usize, Option<TypeName>)>,
     pub same_impl: Option<usize>,
 }
@@ -116,6 +119,7 @@ impl Receiver {
             ty,
             steps: vec![],
             parsed_text: None,
+            named_value: false,
             constructor: None,
             same_impl: None,
         }
@@ -373,20 +377,30 @@ impl Scope<'_> {
                 .collect(),
             _ => None,
         };
-        let first_only = match &path.segments.last()?.arguments {
-            syn::PathArguments::AngleBracketed(args) if arguments.is_none() => {
-                match args
-                    .args
-                    .iter()
-                    .find(|arg| !matches!(arg, syn::GenericArgument::Lifetime(_)))
-                {
-                    Some(syn::GenericArgument::Type(t)) => self.ty(t).map(Box::new),
-                    _ => None,
-                }
+        // A complex key or an elided lifetime must not hide a
+        // separately known value type, e.g. HashMap<&str, Row>.
+        let partial = |position| {
+            let syn::PathArguments::AngleBracketed(args) = &path.segments.last()?.arguments else {
+                return None;
+            };
+            if arguments.is_some() {
+                return None;
             }
-            _ => None,
+            match args
+                .args
+                .iter()
+                .filter(|a| !matches!(a, syn::GenericArgument::Lifetime(_)))
+                .nth(position)
+            {
+                Some(syn::GenericArgument::Type(t)) => self.ty(t).map(Box::new),
+                _ => None,
+            }
         };
+        let first_only = partial(0);
+        let second_only = partial(1);
         Some(TypeName {
+            dynamic: false,
+            second_only,
             layered: false,
             intrinsic: None,
             first_only,
@@ -403,6 +417,8 @@ impl Scope<'_> {
     fn builtin(&self, kind: Standard, borrow: Borrow, element: Option<&Type>) -> TypeName {
         TypeName {
             layered: false,
+            dynamic: false,
+            second_only: None,
             intrinsic: Some(kind),
             first_only: element.and_then(|t| self.ty(t)).map(Box::new),
             arguments: None,
@@ -412,6 +428,40 @@ impl Scope<'_> {
             block: self.block,
             borrow,
         }
+    }
+
+    // Only a bare T in exactly one slot can be substituted directly.
+    // The sibling still belongs to the alias declaration's namespace.
+    pub fn pair_alias(&self, alias: &syn::ItemType) -> Option<(usize, TypeName)> {
+        let param = alias.generics.type_params().next()?;
+        if param.default.is_some()
+            || !param.attrs.is_empty()
+            || alias.generics.where_clause.is_some()
+        {
+            return None;
+        }
+        let pair = match alias.ty.as_ref() {
+            Type::Tuple(pair) => pair,
+            Type::Path(path) if path.qself.is_none() => {
+                let syn::PathArguments::AngleBracketed(args) =
+                    &path.path.segments.last()?.arguments
+                else {
+                    return None;
+                };
+                let syn::GenericArgument::Type(Type::Tuple(pair)) = args.args.first()? else {
+                    return None;
+                };
+                pair
+            }
+            _ => return None,
+        };
+        if pair.elems.len() != 2 {
+            return None;
+        }
+        let slot = pair.elems.iter().position(
+            |t| matches!(t,Type::Path(p) if p.qself.is_none() && p.path.is_ident(&param.ident)),
+        )?;
+        Some((slot, self.ty(&pair.elems[1 - slot])?))
     }
 
     pub fn ty(&self, ty: &Type) -> Option<TypeName> {
@@ -436,6 +486,19 @@ impl Scope<'_> {
                 );
                 Some(out)
             }
+            Type::TraitObject(obj) if obj.dyn_token.is_some() && obj.bounds.len() == 1 => {
+                let syn::TypeParamBound::Trait(bound) = obj.bounds.first()? else {
+                    return None;
+                };
+                if bound.lifetimes.is_some()
+                    || !bound.path.segments.iter().all(|s| s.arguments.is_none())
+                {
+                    return None;
+                }
+                let mut ty = self.path(&bound.path)?;
+                ty.dynamic = true;
+                Some(ty)
+            }
             Type::Slice(s) => Some(self.builtin(Standard::Slice, Borrow::Owned, Some(&s.elem))),
             Type::Array(a) => Some(self.builtin(Standard::Slice, Borrow::Owned, Some(&a.elem))),
             Type::Paren(p) => self.ty(&p.elem),
@@ -447,7 +510,16 @@ impl Scope<'_> {
 
     pub fn receiver(&self, expr: &Expr, locals: &Locals) -> Option<Receiver> {
         match expr {
-            Expr::Path(p) if p.qself.is_none() => locals.get(&ident(p.path.get_ident()?))?.clone(),
+            Expr::Path(p) if p.qself.is_none() => {
+                if let Some(id) = p.path.get_ident() {
+                    if let Some(value) = locals.get(&ident(id)) {
+                        return value.clone();
+                    }
+                }
+                let mut value = Receiver::typed(self.path(&p.path)?);
+                value.named_value = true;
+                Some(value)
+            }
             Expr::Macro(m) if m.attrs.is_empty() => {
                 let kind = match ident(&m.mac.path.segments.last()?.ident).as_str() {
                     "format" => Standard::String,

@@ -1226,3 +1226,26 @@ fn strict_reconcile_tracks_tuple_slot_and_new_method_gaps() {
         assert_eq!(drift["coverage_evidence"]["added"], 1);
     }
 }
+
+#[test]
+fn map_lookup_preserves_strict_uncertainty_for_changed_payloads() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for (transform, status, exit) in [("", "match", 0), (".map(|_| other)", "observed_match", 1)] {
+        let body = format!(
+            "struct Row; impl Row{{fn read(&self){{}}}} fn f(m:&std::collections::HashMap<u8,Row>,other:&Row){{m.get(&0){transform}.unwrap().read();}}"
+        );
+        sample(
+            &r.join("base"),
+            &format!("use crate::a::A;\nuse crate::b::B;\n{body}"),
+        );
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        sample(&r.join("copy"), &format!("use crate::b::B;\n{body}"));
+        let v = compare(r, &["--fail-on-mismatch"], exit);
+        assert_eq!(v["status"], status);
+        assert_eq!(v["coverage_evidence"]["stable"], exit);
+        assert_eq!(v["observed"]["local_method_calls"], 1 - exit);
+    }
+}

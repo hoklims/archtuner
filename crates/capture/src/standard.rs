@@ -3,12 +3,25 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standard {
     Tuple,
+    Dynamic,
+    Any,
+    Entry,
+    Formatter,
+    DebugStruct,
+    DebugTuple,
+    DebugList,
+    DebugSet,
+    DebugMap,
+    Metadata,
+    SystemTime,
+    AtomicCount,
     SharedResult,
     Float,
     Instant,
     Duration,
     RefCell,
     RefGuard,
+    RefMut,
     Slice,
     SliceIter,
     Iterator,
@@ -37,11 +50,23 @@ impl Standard {
         Some(match path {
             "std::sync::atomic::AtomicBool" | "core::sync::atomic::AtomicBool" => Self::AtomicBool,
             "str" => Self::Text,
+            "std::fmt::Formatter" | "core::fmt::Formatter" => Self::Formatter,
+            "std::fmt::DebugStruct" | "core::fmt::DebugStruct" => Self::DebugStruct,
+            "std::fmt::DebugTuple" | "core::fmt::DebugTuple" => Self::DebugTuple,
+            "std::fmt::DebugMap" | "core::fmt::DebugMap" => Self::DebugMap,
+            "std::fmt::DebugSet" | "core::fmt::DebugSet" => Self::DebugSet,
+            "std::fmt::DebugList" | "core::fmt::DebugList" => Self::DebugList,
+            "std::fs::Metadata" => Self::Metadata,
+            "std::time::SystemTime" => Self::SystemTime,
+            "std::sync::atomic::AtomicUsize" | "core::sync::atomic::AtomicUsize" => {
+                Self::AtomicCount
+            }
             "f32" | "f64" => Self::Float,
             "std::time::Instant" => Self::Instant,
             "std::time::Duration" | "core::time::Duration" => Self::Duration,
             "std::cell::RefCell" | "core::cell::RefCell" => Self::RefCell,
             "std::cell::Ref" | "core::cell::Ref" => Self::RefGuard,
+            "std::cell::RefMut" | "core::cell::RefMut" => Self::RefMut,
             "std::path::Path" => Self::Path,
             "std::path::PathBuf" => Self::PathBuf,
             "std::rc::Rc" | "std::sync::Arc" => Self::SharedPointer,
@@ -65,7 +90,7 @@ impl Standard {
     pub fn constructs(self, name: &str, arity: usize) -> bool {
         matches!(
             (self, name, arity),
-            (Self::Instant, "now", 0)
+            (Self::Instant | Self::SystemTime, "now", 0)
                 | (Self::Duration, "new", 2)
                 | (
                     Self::Duration,
@@ -113,6 +138,49 @@ impl Standard {
             other => other,
         };
         let output = match (family, name, arity) {
+            (Self::Any, "downcast_ref", 0) => Output::Known(Self::Option),
+            (Self::Any, "downcast_mut", 0) if writable => Output::Known(Self::Option),
+            (Self::Any, "is", 0) => Output::Stop,
+            (Self::Formatter, "write_str" | "write_fmt", 1) if writable => {
+                Output::Known(Self::Result)
+            }
+            (Self::Formatter, "debug_struct", 1) if writable => Output::Known(Self::DebugStruct),
+            (Self::Formatter, "debug_tuple", 1) if writable => Output::Known(Self::DebugTuple),
+            (Self::Formatter, "debug_list", 0) if writable => Output::Known(Self::DebugList),
+            (Self::Formatter, "debug_set", 0) if writable => Output::Known(Self::DebugSet),
+            (Self::Formatter, "debug_map", 0) if writable => Output::Known(Self::DebugMap),
+            (Self::DebugStruct, "field", 2)
+            | (Self::DebugTuple, "field", 1)
+            | (Self::DebugList | Self::DebugSet, "entry", 1)
+            | (Self::DebugMap, "entry", 2)
+            | (Self::DebugList | Self::DebugSet | Self::DebugMap, "entries", 1)
+                if writable =>
+            {
+                Output::Mutable(self)
+            }
+            (
+                Self::DebugStruct
+                | Self::DebugTuple
+                | Self::DebugMap
+                | Self::DebugSet
+                | Self::DebugList,
+                "finish" | "finish_non_exhaustive",
+                0,
+            ) if writable => Output::Known(Self::Result),
+            (Self::Metadata, "len", 0) => Output::Known(Self::Integer),
+            (
+                Self::Metadata,
+                "is_dir" | "is_file" | "is_symlink" | "file_type" | "permissions",
+                0,
+            ) => Output::Stop,
+            (Self::Metadata, "created" | "modified" | "accessed", 0)
+            | (Self::SystemTime, "duration_since", 1)
+            | (Self::SystemTime, "elapsed", 0) => Output::Known(Self::Result),
+            (Self::AtomicCount, "load", 1)
+            | (Self::AtomicCount, "fetch_add" | "fetch_sub" | "swap", 2) => {
+                Output::Known(Self::Integer)
+            }
+            (Self::AtomicCount, "store", 2) => Output::Stop,
             (Self::Instant, "elapsed", 0)
             | (Self::Instant, "duration_since" | "saturating_duration_since", 1) => {
                 Output::Known(Self::Duration)
@@ -122,7 +190,8 @@ impl Standard {
             }
             (Self::Duration, "as_secs_f32" | "as_secs_f64", 0) => Output::Known(Self::Float),
             (Self::RefCell, "borrow", 0) => Output::Guard,
-            (Self::RefCell, "borrow_mut", 0) | (Self::RefCell, "replace", 1) => Output::Stop,
+            (Self::RefCell, "borrow_mut", 0) => Output::Carry(Self::RefMut),
+            (Self::RefCell, "replace", 1) => Output::Stop,
             (Self::Float, "min" | "max" | "powf" | "powi" | "log", 1)
             | (Self::Float, "clamp", 2)
             | (
@@ -207,9 +276,17 @@ impl Standard {
             | (Self::Slice | Self::Vec, "split_at", 1) => Output::Stop,
             (Self::Vec, "as_slice", 0) => Output::Shared(Self::Slice),
             (Self::Slice | Self::Vec, "to_vec", 0) => Output::Known(Self::Vec),
-            (Self::Slice | Self::Vec, "get", 1) | (Self::Map, "get", 1) => {
-                Output::Known(Self::Option)
+            (Self::Map, "get", 1) => Output::First,
+            (Self::Map, "entry", 1) if writable => Output::Carry(Self::Entry),
+            (Self::Entry, "and_modify", 1) if owned => Output::Preserve,
+            (Self::Entry, "or_insert" | "or_insert_with" | "or_insert_with_key", 1)
+            | (Self::Entry, "or_default", 0)
+                if owned =>
+            {
+                Output::MutablePayload
             }
+            (Self::Vec | Self::Map | Self::Set, "retain", 1) if writable => Output::Stop,
+            (Self::Slice | Self::Vec, "get", 1) => Output::Known(Self::Option),
             (Self::Slice | Self::Vec, "chunks" | "chunks_exact" | "windows", 1)
             | (Self::Map, "keys" | "values", 0)
             | (
@@ -353,6 +430,8 @@ pub enum Output {
     Stop,
     Known(Standard),
     Shared(Standard),
+    Mutable(Standard),
+    MutablePayload,
     Carry(Standard),
     Items,
     First,

@@ -86,6 +86,7 @@ pub struct Declaration {
 /// nesting depth. None is a conflicting binding or a block-local item.
 #[derive(Default)]
 pub struct Block {
+    pub uncertain_values: bool,
     pub parent: usize,
     pub names: Map<String, Option<usize>>,
     pub globs: Vec<usize>,
@@ -146,6 +147,9 @@ pub struct Parsed {
     pub factories: Vec<FactoryCall>,
     pub type_aliases: Map<Parts, TypeName>,
     pub alias_families: Map<Parts, TypeName>,
+    pub pair_aliases: Map<Parts, (usize, TypeName)>,
+    pub object_returns: Map<(Parts, String), (super::receivers::Borrow, TypeName)>,
+    pub named_values: Map<Parts, (TypeName, Access)>,
     pub impl_bounds: Map<usize, TypeName>,
     pub nominals: Map<Parts, Map<String, (TypeName, Access)>>,
     pub methods: Vec<Method>,
@@ -1034,10 +1038,33 @@ impl<'s> Visit<'s> for Collector<'_> {
                 }
             }
         }
+        if self.block != 0
+            && matches!(item, Item::Const(_) | Item::Static(_) | Item::Use(_))
+            && conditional(item_attrs(item), self.features)
+            && !inactive(item_attrs(item), self.features)
+        {
+            self.facts.blocks[self.block].uncertain_values = true;
+        }
         if self.skip(item_attrs(item), item, item.span()) {
             return;
         }
         let line = item.span().start().line;
+        if self.block == 0 && !conditional(item_attrs(item), self.features) {
+            let named = match item {
+                Item::Const(v) => Some((&v.ident, &v.ty, &v.vis)),
+                Item::Static(v) if matches!(v.mutability, syn::StaticMutability::None) => {
+                    Some((&v.ident, &v.ty, &v.vis))
+                }
+                _ => None,
+            };
+            if let Some((id, ty, vis)) = named {
+                if let Some(ty) = self.receiver_scope().ty(ty) {
+                    let mut key = self.scope.clone();
+                    key.push(name(id));
+                    self.facts.named_values.insert(key, (ty, vis.into()));
+                }
+            }
+        }
         match item {
             Item::Mod(v) if self.block != 0 => {
                 self.facts.blocks[self.block]
@@ -1171,9 +1198,16 @@ impl<'s> Visit<'s> for Collector<'_> {
                         generics: &parameters,
                         ..self.receiver_scope()
                     };
-                    if let Some(ty) = scope
-                        .ty(&v.ty)
-                        .filter(|t| t.borrow == super::receivers::Borrow::Owned)
+                    let family = scope.ty(&v.ty);
+                    if let Some(shape) = scope
+                        .pair_alias(v)
+                        .filter(|_| family.is_some() || matches!(&*v.ty, syn::Type::Tuple(_)))
+                    {
+                        let mut key = self.scope.clone();
+                        key.push(name(&v.ident));
+                        self.facts.pair_aliases.insert(key, shape);
+                    }
+                    if let Some(ty) = family.filter(|t| t.borrow == super::receivers::Borrow::Owned)
                     {
                         let mut key = self.scope.clone();
                         key.push(name(&v.ident));
@@ -1197,6 +1231,43 @@ impl<'s> Visit<'s> for Collector<'_> {
                 self.def(&v.ident, &v.vis, "type", v)
             }
             Item::Trait(v) => {
+                if self.block == 0
+                    && v.generics.params.is_empty()
+                    && v.generics.where_clause.is_none()
+                    && !conditional(&v.attrs, self.features)
+                {
+                    let mut key = self.scope.clone();
+                    key.push(name(&v.ident));
+                    for member in &v.items {
+                        let syn::TraitItem::Fn(f) = member else {
+                            continue;
+                        };
+                        let sig = &f.sig;
+                        let Some(r) = sig.receiver() else { continue };
+                        if sig.inputs.len() != 1
+                            || r.reference.is_none()
+                            || r.colon_token.is_some()
+                            || sig.asyncness.is_some()
+                            || !sig.generics.params.is_empty()
+                            || sig.generics.where_clause.is_some()
+                            || conditional(&f.attrs, self.features)
+                            || inactive(&f.attrs, self.features)
+                        {
+                            continue;
+                        }
+                        let syn::ReturnType::Type(_, out) = &sig.output else {
+                            continue;
+                        };
+                        if let Some(out) = self.receiver_scope().ty(out).filter(|t| {
+                            t.dynamic && !t.layered && t.borrow != super::receivers::Borrow::Owned
+                        }) {
+                            self.facts.object_returns.insert(
+                                (key.clone(), name(&sig.ident)),
+                                (super::receivers::Borrow::of(r), out),
+                            );
+                        }
+                    }
+                }
                 let mut decl = v.clone();
                 decl.attrs.clear();
                 for m in &mut decl.items {
@@ -1725,6 +1796,7 @@ impl<'s> Visit<'s> for Collector<'_> {
             // A statement macro can introduce a binding with a name
             // supplied by the caller, or shadow a later macro import.
             self.opaque_statement = true;
+            self.facts.blocks[self.block].uncertain_values = true;
             if self.facts.macro_policy.as_ref().is_some_and(|p| {
                 stmt.mac
                     .path
