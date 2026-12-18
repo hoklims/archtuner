@@ -1260,6 +1260,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         let binding = success(
             &expr.pat,
             self.receiver_scope().receiver(&expr.expr, &self.locals),
+            self.block,
         );
         for attr in &expr.attrs {
             self.visit_attribute(attr);
@@ -1299,7 +1300,7 @@ impl<'s> Visit<'s> for Collector<'_> {
                 self.visit_attribute(attr);
             }
             self.visit_pat(&arm.pat);
-            if let Some((id, value)) = success(&arm.pat, self.matched.clone()) {
+            if let Some((id, value)) = success(&arm.pat, self.matched.clone(), self.block) {
                 self.locals.insert(id, Some(value));
             }
             if let Some((_, guard)) = &arm.guard {

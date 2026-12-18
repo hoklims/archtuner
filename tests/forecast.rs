@@ -1064,3 +1064,55 @@ fn unchanged(x:&str){ x.len(); }"#;
         }
     }
 }
+
+#[test]
+fn platform_only_edge_substitution_blocks_an_otherwise_stable_projection() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for (guard, status) in [
+        ("#[cfg(target_os=\"macos\")]", "indeterminate"),
+        ("", "mismatch"),
+    ] {
+        for (dir, body) in [
+            (
+                "base",
+                "use crate::a::A; use crate::b::B; pub fn make()->A {A}",
+            ),
+            ("copy", "use crate::b::B; pub fn make()->B {B}"),
+        ] {
+            let path = r.join(dir);
+            sample(&path, body);
+            for t in ["A", "B"] {
+                fs::write(
+                    path.join(format!("src/{}.rs", t.to_lowercase())),
+                    format!("pub struct {t}; impl {t} {{pub fn read(&self){{}}}}"),
+                )
+                .unwrap();
+            }
+            fs::write(path.join("src/c.rs"),format!("fn untouched(x:&str){{x.len();}}\n{guard}\nfn active(){{crate::error::make().read();}}")).unwrap();
+        }
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        let v = compare(r, &["--fail-on-mismatch"], 1);
+        assert_eq!(v["status"], status);
+        assert_eq!(v["coverage_evidence"]["stable"], 1);
+        assert_eq!(v["expected"]["edges"], v["observed"]["edges"]);
+        if guard.is_empty() {
+            assert_eq!(v["observed"]["imports_complete"], true);
+            assert_eq!(v["coverage_evidence"]["blockers"], json!([]));
+            assert_eq!(v["unexpected_edges"][0]["from"], "c");
+            assert_eq!(v["unexpected_edges"][0]["to"], "b");
+            assert_eq!(v["missing_edges"][0]["from"], "c");
+            assert_eq!(v["missing_edges"][0]["to"], "a");
+        } else {
+            assert_eq!(v["matches_topology"], true);
+            assert!(
+                !v["coverage_evidence"]["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}

@@ -1738,3 +1738,67 @@ fn f(x:Option<fn()->Item>){
     assert_eq!(v["coverage"]["standard_method_calls"], 0);
     assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
 }
+
+#[test]
+fn variant_imports_shadow_the_prelude_at_the_pattern_site() {
+    let r = Repo::new("mod left; mod right; mod renamed; mod client;");
+    r.put("src/left.rs", "pub struct A; impl A{pub fn read(&self){}}");
+    r.put("src/right.rs", "pub struct B; impl B{pub fn read(&self){}}");
+    r.put(
+        "src/renamed.rs",
+        r#"
+use std::result::Result::Err as Ok;
+pub fn f(x:Result<crate::left::A,crate::right::B>){
+    if let Ok(value)=x {value.read();}
+}"#,
+    );
+    r.put(
+        "src/client.rs",
+        r#"
+type Pair=Result<crate::left::A,crate::right::B>;
+fn g(x:Pair,y:Pair){
+    {use std::result::Result::Err as Ok;
+     match x {Ok(value)=>value.read(), _=>{}}}
+    if let Ok(value)=y {value.read();}
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(edge(&v, "client", "left")["kinds"]["method"], 1);
+}
+
+#[test]
+fn mutable_reference_deref_does_not_make_clone_inherent() {
+    let r = Repo::new(
+        r#"
+#[derive(Clone)] struct Item;
+impl Item {fn clone(&mut self)->u8{1}}
+fn duplicate(x:&mut Item)->Item {(*x).clone()}"#,
+    );
+    assert_eq!(r.read()["coverage"]["resolved_method_calls"], 0);
+    r.put(
+        "src/lib.rs",
+        r#"#[derive(Clone)] struct Item;
+impl Item {fn clone(&mut self)->u8{1}}
+fn direct(x:&mut Item)->u8{x.clone()}"#,
+    );
+    assert_eq!(r.read()["coverage"]["resolved_method_calls"], 1);
+}
+
+#[test]
+fn a_standard_method_never_targets_an_unrelated_local_provider() {
+    let r = Repo::new("mod provider; mod client;");
+    r.put(
+        "src/provider.rs",
+        "pub struct Local; impl Local {pub fn lock(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        "use std::sync::Mutex; fn f(m:&Mutex<()>) {drop(m.lock());}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert_eq!(v["graph"]["edges"], serde_json::json!([]));
+}

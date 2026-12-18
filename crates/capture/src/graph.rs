@@ -959,6 +959,7 @@ impl ValueType<'_> {
 }
 
 struct ReceiverType {
+    reference: bool,
     mutable: bool,
     key: Parts,
     args: Option<Vec<Parts>>,
@@ -1157,6 +1158,7 @@ impl<'a> Dispatch<'a> {
     fn typed(&self, file: &'a str, ty: &'a TypeName) -> Option<ReceiverType> {
         let (key, args) = self.type_key(file, ty)?;
         Some(ReceiverType {
+            reference: ty.borrow != Borrow::Owned,
             mutable: false,
             key,
             args,
@@ -1188,9 +1190,9 @@ impl<'a> Dispatch<'a> {
             return None;
         }
         let method = entry.method;
-        // On an owned value the shared autoref precedes the mutable one.
-        // Leave potential prelude trait calls unresolved in that case.
-        if ty.borrow == Borrow::Owned
+        // A shared trait candidate can precede a mutable autoref, including
+        // after dereferencing a mutable reference. Do not select by name.
+        if !ty.reference
             && method.borrow == Borrow::Mutable
             && matches!(
                 name,
@@ -1335,6 +1337,35 @@ impl<'a> Dispatch<'a> {
         self.value(owner, out)
     }
 
+    // A pattern spelling alone does not establish a variant. For example
+    // an import of Result::Err as Ok binds the error payload, not success.
+    fn prelude_variant(&self, file: &str, scope: &Parts, mut block: usize, name: &str) -> bool {
+        let parsed = self.facts[file];
+        while block != 0 {
+            let frame = &parsed.blocks[block];
+            if frame.names.contains_key(name) || !frame.globs.is_empty() {
+                return false;
+            }
+            block = frame.parent;
+        }
+        let mut key = scope.clone();
+        key.push(name.into());
+        let package = &self.index.files[file].0;
+        self.index
+            .prelude(scope, "Result", &self.packages[package].edition)
+            && !self.index.symbols.contains_key(&key)
+            && !self.index.explicit.contains(&key)
+            && !self.aliases.contains_key(&key)
+            && !self.index.externals.contains_key(&key)
+            && !self.index.glob_sources.contains_key(scope)
+            && !parsed.refs.iter().any(|r| {
+                r.kind == "import"
+                    && r.block == 0
+                    && r.alias.as_deref() == Some(name)
+                    && joined(&self.index.files[file].1, &r.scope) == *scope
+            })
+    }
+
     fn resolve(&self, file: &'a str, call: &'a Call) -> Option<Destination<'a>> {
         let receiver = call.receiver.as_ref()?;
         let source = joined(&self.index.files[file].1, &call.scope);
@@ -1437,8 +1468,9 @@ impl<'a> Dispatch<'a> {
                         Standard::Result => "Ok",
                         _ => return None,
                     };
-                    if pattern.as_ref().is_some_and(|id| id != expected)
-                        || (pattern.is_none() && borrow != Borrow::Owned)
+                    if pattern.as_ref().is_some_and(|(id, block)| {
+                        id != expected || !self.prelude_variant(file, &source, *block, id)
+                    }) || (pattern.is_none() && borrow != Borrow::Owned)
                     {
                         return None;
                     }
@@ -1452,6 +1484,7 @@ impl<'a> Dispatch<'a> {
                 Step::Method(name, arity) => {
                     ty = match ty {
                         ValueType::Local(mut t) => {
+                            t.reference = reference;
                             t.mutable = mutable;
                             let previous = self.lookup(&t, name, *arity, false, file, &source)?;
                             self.returned(t, previous)?
@@ -1490,6 +1523,7 @@ impl<'a> Dispatch<'a> {
         }
         match ty {
             ValueType::Local(mut t) => {
+                t.reference = reference;
                 t.mutable = mutable;
                 let method = self.lookup(&t, &call.name, call.args, false, file, &source)?;
                 Some(Destination::Local(method.file, t.key))

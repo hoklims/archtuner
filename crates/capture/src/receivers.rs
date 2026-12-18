@@ -39,7 +39,7 @@ pub enum Step {
     Field(String),
     Bind(bool),
     Deref,
-    Success(Option<String>),
+    Success(Option<(String, usize)>),
     Method(String, usize),
     Borrow(Borrow),
 }
@@ -95,7 +95,7 @@ pub fn mutable(pat: &Pat) -> bool {
     }
 }
 
-pub fn success(pat: &Pat, source: Option<Receiver>) -> Option<(String, Receiver)> {
+pub fn success(pat: &Pat, source: Option<Receiver>, block: usize) -> Option<(String, Receiver)> {
     let Pat::TupleStruct(p) = pat else {
         return None;
     };
@@ -112,7 +112,7 @@ pub fn success(pat: &Pat, source: Option<Receiver>) -> Option<(String, Receiver)
     Some((
         ident(&id.ident),
         source?
-            .then(Step::Success(Some(variant)))?
+            .then(Step::Success(Some((variant, block))))?
             .then(Step::Bind(id.mutability.is_some()))?,
     ))
 }
