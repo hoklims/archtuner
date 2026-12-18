@@ -2278,3 +2278,356 @@ fn f(x:[u8;2]){
         .collect();
     assert_eq!(gaps, vec![3]);
 }
+
+#[test]
+fn wrapped_self_keeps_the_implementation_namespace() {
+    let r = Repo::new("mod model;mod factory;mod reader;mod client;");
+    r.put("src/model.rs", "pub struct Token;");
+    r.put(
+        "src/factory.rs",
+        r#"use crate::model::Token as Local;
+use std::sync::Arc as Shared;
+impl Local {
+    pub fn open()->Result<Self,()>{Ok(Local)}
+    pub fn start()->Shared<Self>{Shared::new(Local)}
+    pub fn again(&self)->Option<Self>{Some(Local)}
+    pub async fn later()->Option<Self>{Some(Local)}
+}"#,
+    );
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Token {pub fn read(&self){} pub fn write(&mut self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Token;
+fn f()->Result<(),u8>{
+    let x=Token::open().map_err(|_|0)?;
+    x.read();
+    Token::start().read();
+    x.again().unwrap().read();
+    Token::start().write();
+    Token::later().unwrap().read();
+    Ok(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 3);
+    let calls = &edge(&v, "client", "reader")["evidence"];
+    assert_eq!(
+        (calls[0]["line"].as_u64(), calls[2]["line"].as_u64()),
+        (Some(4), Some(6))
+    );
+}
+
+#[test]
+fn indexing_requires_a_scalar_index_and_preserves_receiver_access() {
+    let r = Repo::new("mod model; mod reader; mod client;");
+    r.put("src/model.rs", "pub struct Row;");
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Row {pub fn read(&self){} pub fn write(&mut self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Row;
+fn f(rows:&[Row], i:usize, other:std::ops::Range<usize>, mut buf:Vec<Row>)->Option<()> {
+    rows[i].read();
+    rows[0].read();
+    rows.get(i)?.read();
+    buf.get(0).expect("item").read();
+    buf[i].write();
+    rows[i].write();
+    rows[other].read();
+    rows.get(1..)?.read();
+    {let i=0..2; rows[i].read();}
+    for row in &rows[1..] {row.read();}
+    Some(())
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 4);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 6);
+    let sites: Vec<_> = v["graph"]["unresolved"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["reason"] == "method_dispatch")
+        .map(|x| x["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sites, vec![8, 9, 10, 11]);
+}
+
+#[test]
+fn typed_closure_items_do_not_escape_or_survive_unknown_transforms() {
+    let r = Repo::new("mod model;mod reader;mod client;");
+    r.put("src/model.rs", "pub struct Item;");
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Item {pub fn value(&self)->u8{1}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Item;
+fn f(x:&[Item], y:&str) {
+    let _=x.iter().map(|y| y.value()).count();
+    x.iter().for_each(|item|{let _=item.value();});
+    y.value();
+    let _=x.iter().map(|_|"text").map(|v|v.value()).count();
+    x.iter().for_each(|v|{let v="text";v.value();});
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+    assert_eq!(edge(&v, "client", "reader")["kinds"]["method"], 2);
+    let calls = &edge(&v, "client", "reader")["evidence"];
+    assert_eq!(calls[0]["line"], 3);
+    assert_eq!(calls[1]["line"], 4);
+}
+
+#[test]
+fn lifetime_parameters_must_be_free_distinct_and_exhaustive() {
+    let r = Repo::new("mod domain;mod provider;mod client;");
+    r.put(
+        "src/domain.rs",
+        "pub struct Pair<'a,'b>(pub &'a str,pub &'b str);",
+    );
+    r.put(
+        "src/client.rs",
+        "fn f(x:&crate::domain::Pair<'_, '_>){x.read();}",
+    );
+    for (selector, count) in [
+        ("impl<'a,'b> crate::domain::Pair<'a,'b>", 1),
+        ("impl<'a> crate::domain::Pair<'a,'a>", 0),
+        ("impl<'a> crate::domain::Pair<'static,'a>", 0),
+        ("impl<'a:'b,'b> crate::domain::Pair<'a,'b>", 0),
+        ("impl<'a,'b> crate::domain::Pair<'a,'b> where 'b:'a", 0),
+    ] {
+        r.put(
+            "src/provider.rs",
+            &format!("{selector} {{pub fn read(&self){{}}}}"),
+        );
+        let v = r.read();
+        assert_eq!(v["coverage"]["local_method_calls"], count, "{selector}");
+        if count == 1 {
+            assert_eq!(edge(&v, "client", "provider")["kinds"]["method"], 1);
+        }
+    }
+}
+
+#[test]
+fn proven_macro_results_obey_the_existing_namespace_policy() {
+    let r = Repo::new(
+        r#"fn f(){
+    let message=format!("hello {}",1);
+    let _=message.clone();
+    let mut list=vec![1,2];
+    list.push(3);
+    let _=list.iter().count();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 4);
+    assert_eq!(v["coverage"]["analyzed_macro_calls"], 2);
+    r.put(
+        "src/lib.rs",
+        r#"macro_rules! format {()=>{42}}
+macro_rules! vec {()=>{42}}
+fn f(){format!().clone(); vec!().iter(); ::std::format!("ok").clone();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(v["coverage"]["opaque_macro_calls"], 2);
+}
+
+#[test]
+fn numbers_strings_timers_and_cell_guards_have_bounded_signatures() {
+    let r = Repo::new(
+        r#"use std::{time::Instant,cell::{RefCell,Ref},rc::Rc};
+struct Item;
+impl Item {fn read(&self){} fn edit(&mut self){}}
+fn f(n:usize,x:f64,s:&str,cell:&Rc<RefCell<Item>>,guard:Ref<'_,Item>){
+    let _=n.saturating_sub(1).min(10);
+    let _=x.max(0.0).min(1.0);
+    let _=s.split(' ').count();
+    let _=Instant::now().elapsed().as_secs();
+    cell.borrow().read();
+    guard.read();
+    guard.edit();
+    x.max();
+    n.min(1,2);
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 9);
+    assert_eq!(v["coverage"]["local_method_calls"], 2);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+}
+
+#[test]
+fn an_impl_omitting_a_defaulted_parameter_cannot_be_universal() {
+    let r = Repo::new("mod model;mod limited;mod client;");
+    for (definition, actual) in [
+        ("pub struct Token<'a,T=u8>(pub &'a T);", "Token<'_,u16>"),
+        (
+            "pub struct Token<'a,const N:usize=1>(pub &'a [u8;N]);",
+            "Token<'_,2>",
+        ),
+    ] {
+        r.put("src/model.rs", definition);
+        r.put(
+            "src/limited.rs",
+            "impl<'a> crate::model::Token<'a> {pub fn read(&self){}}",
+        );
+        r.put(
+            "src/client.rs",
+            &format!("fn f(x:&crate::model::{actual}){{x.read();}}"),
+        );
+        let v = r.read();
+        assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+        assert!(v["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["to"] != "limited"));
+    }
+}
+
+#[test]
+fn a_slice_trait_does_not_claim_an_element_method_or_override_value_precedence() {
+    let r = Repo::new("mod model;mod reader;mod client;");
+    r.put("src/model.rs", "#[derive(Copy,Clone)] pub struct Row;");
+    r.put("src/reader.rs","impl crate::model::Row {pub fn read(&self)->u8{1} pub fn into(&self)->u8{0} pub fn open()->Option<Self>{Some(Self)}}");
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Row;
+trait Batch{fn read(&self)->u32;}
+impl Batch for [Row]{fn read(&self)->u32{0}}
+fn f(rows:&[Row],i:usize){
+    let _:u8=rows[i].read();
+    let _:u32=rows[1..].read();
+    let _:Row=rows[0].into();
+    let _:Row=Row::open().unwrap().into();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 3);
+    assert_eq!(edge(&v, "client", "reader")["evidence"][0]["line"], 5);
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Row;
+trait ByValue{fn read(self)->u32;}
+impl<T> ByValue for T{fn read(self)->u32{1}}
+fn f(rows:&[Row]){let _:u32=rows[0].read();}"#,
+    );
+    assert_eq!(r.read()["coverage"]["local_method_calls"], 0);
+}
+
+#[test]
+fn vec_macro_clone_cannot_reach_a_homonymous_project_method() {
+    let r = Repo::new("mod other; fn f(){let x=vec![1u8];let _=x.clone();}");
+    r.put(
+        "src/other.rs",
+        "pub struct X; impl X {pub fn clone(&self){}}",
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 1);
+    assert_eq!(v["graph"]["edges"], serde_json::json!([]));
+}
+
+#[test]
+fn consuming_iterator_defaults_precede_an_inherent_auto_borrow() {
+    let r = Repo::new("mod model;mod client;mod decoy;");
+    r.put(
+        "src/model.rs",
+        r#"#[derive(Copy,Clone)] pub struct Row;
+impl Iterator for Row{type Item=u8;fn next(&mut self)->Option<u8>{None}}
+impl Row{pub fn open()->Option<Self>{Some(Self)}}"#,
+    );
+    r.put(
+        "src/decoy.rs",
+        "impl crate::model::Row{pub fn count(&self)->u8{0}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::Row;
+fn f(x:&[Row]){
+    let _:usize=x[0].count();
+    let _:usize=Row::open().unwrap().count();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert!(v["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["to"] != "decoy"));
+}
+
+#[test]
+fn a_shadowed_usize_or_custom_index_is_not_an_element_selector() {
+    let r = Repo::new("mod model;mod reader;mod client;");
+    r.put("src/model.rs", "pub struct Row; pub struct Key;");
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Row{pub fn read(&self)->u8{0}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::model::{Key as usize,Row};
+impl std::ops::Index<usize> for Vec<Row>{
+    type Output=str;
+    fn index(&self,_:usize)->&str{""}
+}
+fn f(x:Vec<Row>,k:usize){x[k].read();}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["local_method_calls"], 0);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+}
+
+#[test]
+fn shared_cell_borrow_does_not_infer_a_mutable_guard_or_competing_borrow() {
+    let r = Repo::new("mod model;mod client;mod reader;");
+    r.put("src/model.rs", "pub struct Row;");
+    r.put(
+        "src/reader.rs",
+        "impl crate::model::Row {pub fn read(&self){} pub fn edit(&mut self){}}",
+    );
+    let source="use std::cell::RefCell; use crate::model::Row;\nfn f(c:&RefCell<Row>){c.borrow().read();c.borrow().edit();}";
+    r.put("src/client.rs", source);
+    let v = r.read();
+    assert_eq!(v["coverage"]["standard_method_calls"], 2);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
+    r.put(
+        "src/client.rs",
+        &format!("use std::borrow::Borrow as _;\n{source}"),
+    );
+    assert_eq!(r.read()["coverage"]["local_method_calls"], 0);
+}
+
+#[test]
+fn typed_casts_and_format_arguments_keep_exact_call_counts() {
+    let r = Repo::new(
+        r#"struct Item; impl Item{fn read(&self)->u8{1}}
+fn f(x:&Item,n:u8){
+    let s=format!("value: {}",x.read());
+    let _=s.clone();
+    let _=(n as usize).saturating_add(1);
+    let _=(n as f64).abs();
+    let _=n.unknown().abs();
+}"#,
+    );
+    let v = r.read();
+    assert_eq!(v["coverage"]["method_calls"], 6);
+    assert_eq!(v["coverage"]["local_method_calls"], 1);
+    assert_eq!(v["coverage"]["standard_method_calls"], 3);
+    assert_eq!(v["coverage"]["unresolved_method_calls"], 2);
+    assert_eq!(v["coverage"]["analyzed_macro_calls"], 1);
+}

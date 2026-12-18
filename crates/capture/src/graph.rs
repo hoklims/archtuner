@@ -2,7 +2,7 @@ use super::{
     cargo::{parent, relative, Package},
     fingerprint::digest,
     macro_args::Policy,
-    receivers::{Borrow, Step, TypeName},
+    receivers::{Borrow, Selector, Step, TypeName},
     standard::{Output, Standard},
     syntax::{Access, Call, Kind, Method, Parsed, Parts, Reference, Symbol, Usage},
 };
@@ -984,6 +984,8 @@ struct Dispatch<'a> {
     conversions: Map<Parts, Option<Vec<Parts>>>,
     traits: Set<(&'a str, &'a str)>,
     pointer_methods: Set<(&'a str, &'a str)>,
+    nonshared_traits: Set<(&'a str, &'a str)>,
+    iterator_candidates: Set<Parts>,
     extensions: Map<Parts, Map<usize, Set<&'a str>>>,
 }
 
@@ -1137,6 +1139,9 @@ impl<'a> Dispatch<'a> {
                     .or_default();
                 for method in methods {
                     self.traits.insert((&base[0], method));
+                    if self.facts[file].nonshared_traits.contains(method) {
+                        self.nonshared_traits.insert((&base[0], method));
+                    }
                     names.insert(method.as_str());
                 }
                 if *block == 0 {
@@ -1219,6 +1224,11 @@ impl<'a> Dispatch<'a> {
         self.collect_extensions();
         for (file, (_, base)) in &self.index.files {
             let parsed = self.facts[file];
+            for ty in &parsed.iterator_candidates {
+                if let Some((key, _)) = self.type_key(file, ty) {
+                    self.iterator_candidates.insert(key);
+                }
+            }
             for conversion in &parsed.conversions {
                 let Some((key, args)) = self.type_key(file, &conversion.owner) else {
                     continue;
@@ -1286,9 +1296,6 @@ impl<'a> Dispatch<'a> {
         file: &str,
         source: &Parts,
     ) -> Option<&Provider<'a>> {
-        if !factory && self.traits.contains(&(ty.key[0].as_str(), name)) {
-            return None;
-        }
         let candidates = self.providers.get(&(ty.key.clone(), name.into()))?;
         let mut viable = candidates.iter().filter(|p| {
             // Different proven specializations do not compete. Unknown
@@ -1300,6 +1307,29 @@ impl<'a> Dispatch<'a> {
             return None;
         }
         let method = entry.method;
+        let key = (ty.key[0].as_str(), name);
+        // An inherent shared method on a borrowed place precedes other
+        // shared candidates. A by-value trait can win before auto-borrow.
+        if !factory
+            && self.traits.contains(&key)
+            && (ty.reference
+                || ty.borrow == Borrow::Owned
+                || method.borrow != Borrow::Shared
+                || self.nonshared_traits.contains(&key))
+        {
+            return None;
+        }
+        if !factory
+            && !ty.reference
+            && method.borrow != Borrow::Owned
+            && (matches!(name, "into" | "try_into" | "into_iter")
+                || self.iterator_candidates.contains(&ty.key)
+                    && Standard::SliceIter
+                        .operation(name, arity, true, false)
+                        .is_some())
+        {
+            return None;
+        }
         // A shared trait candidate can precede a mutable autoref, including
         // after dereferencing a mutable reference. Do not select by name.
         if !ty.reference
@@ -1318,14 +1348,16 @@ impl<'a> Dispatch<'a> {
                     | "le"
                     | "gt"
                     | "ge"
-                    | "into_iter"
-                    | "into"
-                    | "try_into"
             )
         {
             return None;
         }
         let same_impl = entry.file == file && ty.same_impl == Some(method.implementation);
+        let uniform = method.uniform_arity.is_some_and(|n| {
+            // An omitted default type or const parameter narrows the impl.
+            self.local(&ty.key)
+                .is_some_and(|(file, local)| self.facts[file].nominal_arity.get(local) == Some(&n))
+        });
         if !method.callable
             || method.factory != factory
             || method.args != arity
@@ -1334,7 +1366,7 @@ impl<'a> Dispatch<'a> {
                 && method.borrow != ty.borrow
                 && !(method.borrow == Borrow::Mutable && ty.borrow == Borrow::Owned && ty.mutable))
             || (!same_impl
-                && !method.uniform
+                && !uniform
                 && (method.restricted || ty.args.is_none() || ty.args != entry.arguments))
         {
             return None;
@@ -1496,14 +1528,26 @@ impl<'a> Dispatch<'a> {
         ty: ValueType<'a>,
         method: Option<&str>,
     ) -> Option<ValueType<'a>> {
-        let ValueType::Library(Standard::SharedPointer, _, payload) = ty else {
+        let ValueType::Library(
+            wrapper @ (Standard::SharedPointer | Standard::RefGuard),
+            _,
+            payload,
+        ) = ty
+        else {
             return Some(ty);
         };
         if method.is_some_and(|id| self.pointer_methods.contains(&(target, id))) {
             return None;
         }
         if method == Some("clone") {
-            return Some(ty);
+            return (wrapper == Standard::SharedPointer).then_some(ty);
+        }
+        if wrapper == Standard::SharedPointer
+            && matches!(method, Some("borrow" | "borrow_mut" | "replace"))
+        {
+            let (owner, item) = payload?;
+            let inner = self.shared_item(owner, item)?;
+            return matches!(inner, ValueType::Library(Standard::RefCell, _, _)).then_some(inner);
         }
         if method.is_some_and(|id| {
             matches!(
@@ -1541,6 +1585,9 @@ impl<'a> Dispatch<'a> {
             return None;
         }
         let (owner, item) = payload?;
+        if method.is_some_and(|id| self.traits.contains(&(target, id))) {
+            return None;
+        }
         let t = self.shared_item(owner, item)?;
         matches!(t, ValueType::Local(_)).then_some(t)
     }
@@ -1553,6 +1600,11 @@ impl<'a> Dispatch<'a> {
     ) -> Option<ValueType<'a>> {
         match output {
             Output::Stop => None,
+            Output::Guard => Some(ValueType::Library(
+                Standard::RefGuard,
+                Borrow::Owned,
+                payload,
+            )),
             Output::Known(result) => Some(ValueType::Library(result, Borrow::Owned, None)),
             Output::Shared(result) => Some(ValueType::Library(result, Borrow::Shared, None)),
             Output::Items => Some(ValueType::Library(
@@ -1599,9 +1651,26 @@ impl<'a> Dispatch<'a> {
             }
         };
         let prelude = !(1..=source.len()).any(|n| self.index.no_prelude.contains(&source[..n]));
+        let scalar = |selector: &Selector| match selector {
+            Selector::Literal => true,
+            Selector::Variable(ty) => self.standard(file, ty) == Some(Standard::Integer),
+            Selector::Range => false,
+        };
         let operation =
             |api: Standard, name: &str, arity: usize, b: Borrow, mutable: bool, block: usize| {
                 if clash(name, block)
+                    || (api == Standard::Integer
+                        && matches!(name, "min" | "max" | "clamp")
+                        && !prelude)
+                    || (api == Standard::RefCell
+                        && matches!(name, "borrow" | "borrow_mut")
+                        && parsed.refs.iter().any(|r| {
+                            r.kind == "import"
+                                && (r.is_glob()
+                                    || r.path.last().is_some_and(|s| {
+                                        matches!(s.as_str(), "Borrow" | "BorrowMut")
+                                    }))
+                        }))
                     || (!prelude
                         && (matches!(api, Standard::Iterator | Standard::SliceIter)
                             || matches!(name, "clone" | "into_iter" | "to_string" | "to_owned")))
@@ -1702,6 +1771,50 @@ impl<'a> Dispatch<'a> {
                         *b = *borrow;
                     }
                 }
+                Step::NumericCast => {
+                    if !matches!(
+                        ty,
+                        ValueType::Library(Standard::Integer | Standard::Float, Borrow::Owned, _)
+                    ) {
+                        return None;
+                    }
+                }
+                Step::Index(selector) => {
+                    let ValueType::Library(Standard::Slice | Standard::Vec, b, payload) = ty else {
+                        return None;
+                    };
+                    let access = if b == Borrow::Mutable || (b == Borrow::Owned && mutable) {
+                        Borrow::Mutable
+                    } else {
+                        Borrow::Shared
+                    };
+                    if matches!(selector, Selector::Range) {
+                        ty = ValueType::Library(Standard::Slice, access, payload);
+                    } else {
+                        if !scalar(selector) {
+                            return None;
+                        }
+                        let (owner, item) = payload?;
+                        ty = self.value(owner, item)?;
+                        if *ty.borrow() != Borrow::Owned {
+                            return None;
+                        }
+                        *ty.borrow() = access;
+                    }
+                    // Indexing yields a place, not a reference. It does not
+                    // prove the item can be moved out of the collection.
+                    reference = false;
+                    mutable = false;
+                }
+                Step::ClosureItem(name, block) => {
+                    let ValueType::Library(Standard::SliceIter, b, Some((owner, item))) = ty else {
+                        return None;
+                    };
+                    operation(Standard::SliceIter, name, 1, b, mutable, *block)?;
+                    ty = self.shared_item(owner, item)?;
+                    reference = true;
+                    mutable = false;
+                }
                 Step::IterItem => {
                     let (owner, element) = match ty {
                         ValueType::Library(
@@ -1769,7 +1882,7 @@ impl<'a> Dispatch<'a> {
                     reference = *ty.borrow() != Borrow::Owned;
                     mutable = false;
                 }
-                Step::Method(name, arity, block) => {
+                Step::Method(name, arity, block, selector) => {
                     ty = match self.project_pointer(&source[0], ty, Some(name))? {
                         ValueType::Local(mut t) => {
                             t.reference = reference;
@@ -1778,7 +1891,13 @@ impl<'a> Dispatch<'a> {
                             self.returned(t, previous)?
                         }
                         ValueType::Library(api, b, payload) => {
-                            let output = operation(api, name, *arity, b, mutable, *block)?;
+                            let mut output = operation(api, name, *arity, b, mutable, *block)?;
+                            if matches!(api, Standard::Slice | Standard::Vec)
+                                && name == "get"
+                                && selector.as_ref().is_some_and(&scalar)
+                            {
+                                output = Output::First;
+                            }
                             self.library_return(api, payload, output)?
                         }
                     };
@@ -1902,6 +2021,8 @@ pub(super) fn project(
         conversions: Map::new(),
         traits: Set::new(),
         pointer_methods: Set::new(),
+        nonshared_traits: Set::new(),
+        iterator_candidates: Set::new(),
         extensions: Map::new(),
     };
     dispatch.collect();

@@ -112,7 +112,7 @@ pub struct FactoryCall {
 }
 
 pub struct Method {
-    pub uniform: bool,
+    pub uniform_arity: Option<usize>,
     pub output: Option<Output>,
     pub borrow: super::receivers::Borrow,
     pub factory: bool,
@@ -148,6 +148,9 @@ pub struct Parsed {
     pub methods: Vec<Method>,
     pub calls: Vec<Call>,
     pub traits: Map<(Parts, usize), Set<String>>,
+    pub nonshared_traits: Set<String>,
+    pub iterator_candidates: Vec<TypeName>,
+    pub nominal_arity: Map<Parts, usize>,
     pub macro_count: usize,
     pub analyzed_macros: usize,
     pub macro_policy: Option<Policy>,
@@ -355,8 +358,21 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    fn macro_context(&self) -> Option<(&Policy, bool)> {
+        if self.macro_depth >= 16 || self.declaration.is_some() {
+            return None;
+        }
+        let policy = self.facts.macro_policy.as_ref()?;
+        let mut block = self.block;
+        while block != 0 && self.facts.blocks[block].globs.is_empty() {
+            block = self.facts.blocks[block].parent;
+        }
+        Some((policy, block != 0))
+    }
+
     fn receiver_scope(&self) -> Scope<'_> {
         Scope {
+            macros: self.macro_context(),
             path: &self.scope,
             block: self.block,
             generics: &self.type_names,
@@ -369,6 +385,7 @@ impl Collector<'_> {
         }
         let parameters = generics.type_params().map(|t| name(&t.ident)).collect();
         let scope = Scope {
+            macros: None,
             path: &self.scope,
             block: 0,
             generics: &parameters,
@@ -396,6 +413,9 @@ impl Collector<'_> {
         }
         let mut key = self.scope.clone();
         key.push(name(id));
+        self.facts
+            .nominal_arity
+            .insert(key.clone(), generics.params.len());
         self.facts.nominals.insert(key, types);
     }
 
@@ -441,11 +461,26 @@ impl Collector<'_> {
             .map(|p| name(&p.ident))
             .collect();
         let scope = Scope {
+            macros: None,
             path: &self.scope,
             block: 0,
             generics: &parameters,
         };
         let ty = scope.ty(&item.self_ty)?;
+        // Iterator aliases need not spell the trait name. The required
+        // next method is enough to veto unsafe default-method inference.
+        if item.trait_.is_some()
+            && item.items.iter().any(|entry| {
+                let syn::ImplItem::Fn(f) = entry else {
+                    return false;
+                };
+                f.sig.ident == "next"
+                    && f.sig.receiver().is_some()
+                    && !inactive(&f.attrs, self.features)
+            })
+        {
+            self.facts.iterator_candidates.push(ty.clone());
+        }
         let uniform = super::receivers::uniform(item);
         let restricted = !item.generics.params.is_empty()
             || item.generics.where_clause.is_some()
@@ -484,7 +519,14 @@ impl Collector<'_> {
                             ..scope
                         }
                         .ty(out)
-                        .map(Output::Named)
+                        .map(|mut result| {
+                            // The implementation defines Self, including
+                            // when caller and provider use different aliases.
+                            if !restricted && super::receivers::first_is_self(inner) {
+                                result.first_only = Some(Box::new(ty.clone()));
+                            }
+                            Output::Named(result)
+                        })
                     }
                 }
                 _ => None,
@@ -500,7 +542,7 @@ impl Collector<'_> {
                 && !conditional(&f.attrs, self.features)
                 && !conditional(&item.attrs, self.features);
             self.facts.methods.push(Method {
-                uniform,
+                uniform_arity: uniform.then_some(item.generics.params.len()),
                 output,
                 factory,
                 borrow: recv
@@ -552,16 +594,9 @@ impl Collector<'_> {
 
     fn argument_macro(&mut self, m: &syn::Macro) {
         self.facts.macro_candidates |= macro_args::candidate(m);
-        let mut block = self.block;
-        while block != 0 && self.facts.blocks[block].globs.is_empty() {
-            block = self.facts.blocks[block].parent;
-        }
         let args = self
-            .facts
-            .macro_policy
-            .as_ref()
-            .filter(|_| self.macro_depth < 16 && self.declaration.is_none())
-            .and_then(|p| p.arguments(m, &self.scope, block != 0));
+            .macro_context()
+            .and_then(|(p, glob)| p.arguments(m, &self.scope, glob));
         let Some(args) = args else {
             self.visit_macro(m);
             return;
@@ -880,6 +915,13 @@ impl<'s> Visit<'s> for Collector<'_> {
                 for member in &v.items {
                     if let syn::TraitItem::Fn(f) = member {
                         if f.sig.receiver().is_some() && !inactive(&f.attrs, self.features) {
+                            if f.sig.receiver().is_some_and(|r| {
+                                r.colon_token.is_some()
+                                    || r.reference.is_none()
+                                    || r.mutability.is_some()
+                            }) {
+                                self.facts.nonshared_traits.insert(name(&f.sig.ident));
+                            }
                             let mut path = self.scope.clone();
                             path.push(name(&v.ident));
                             self.facts
@@ -1611,6 +1653,40 @@ impl<'s> Visit<'s> for Collector<'_> {
             return;
         }
         let receiver = self.receiver_scope().receiver(&e.receiver, &self.locals);
+        // An unannotated, single-parameter closure inherits an item only
+        // after the graph has verified the receiver and its adapter.
+        let binding = receiver.as_ref().and_then(|value| {
+            if !matches!(name(&e.method).as_str(), "map" | "filter_map" | "for_each")
+                || e.args.len() != 1
+                || !e.attrs.is_empty()
+            {
+                return None;
+            }
+            let syn::Expr::Closure(c) = e.args.first()? else {
+                return None;
+            };
+            if !c.attrs.is_empty()
+                || c.asyncness.is_some()
+                || c.lifetimes.is_some()
+                || c.inputs.len() != 1
+                || !matches!(c.output, syn::ReturnType::Default)
+            {
+                return None;
+            }
+            let syn::Pat::Ident(id) = c.inputs.first()? else {
+                return None;
+            };
+            if id.by_ref.is_some() || id.subpat.is_some() || !id.attrs.is_empty() {
+                return None;
+            }
+            Some((
+                c,
+                name(&id.ident),
+                value
+                    .clone()
+                    .then(Step::ClosureItem(name(&e.method), self.block))?,
+            ))
+        });
         self.facts.calls.push(Call {
             block: self.block,
             enclosing_type: self.implementation.as_ref().and_then(|(ty, _)| {
@@ -1626,7 +1702,19 @@ impl<'s> Visit<'s> for Collector<'_> {
             name: name(&e.method),
             args: e.args.len(),
         });
-        visit::visit_expr_method_call(self, e);
+        if let Some((closure, id, item)) = binding {
+            self.visit_expr(&e.receiver);
+            if let Some(args) = &e.turbofish {
+                self.visit_angle_bracketed_generic_arguments(args);
+            }
+            let saved = self.locals.clone();
+            self.visit_pat(&closure.inputs[0]);
+            self.locals.insert(id, Some(item));
+            self.visit_expr(&closure.body);
+            self.locals = saved;
+        } else {
+            visit::visit_expr_method_call(self, e);
+        }
     }
     fn visit_expr_path(&mut self, v: &'s syn::ExprPath) {
         if v.qself.is_none() {

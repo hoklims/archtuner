@@ -2,6 +2,11 @@
 /// introduce dependencies between project files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standard {
+    Float,
+    Instant,
+    Duration,
+    RefCell,
+    RefGuard,
     Slice,
     SliceIter,
     Iterator,
@@ -29,6 +34,12 @@ impl Standard {
     pub fn path(path: &str) -> Option<Self> {
         Some(match path {
             "std::sync::atomic::AtomicBool" | "core::sync::atomic::AtomicBool" => Self::AtomicBool,
+            "str" => Self::Text,
+            "f32" | "f64" => Self::Float,
+            "std::time::Instant" => Self::Instant,
+            "std::time::Duration" | "core::time::Duration" => Self::Duration,
+            "std::cell::RefCell" | "core::cell::RefCell" => Self::RefCell,
+            "std::cell::Ref" | "core::cell::Ref" => Self::RefGuard,
             "std::path::Path" => Self::Path,
             "std::path::PathBuf" => Self::PathBuf,
             "std::rc::Rc" | "std::sync::Arc" => Self::SharedPointer,
@@ -52,7 +63,20 @@ impl Standard {
     pub fn constructs(self, name: &str, arity: usize) -> bool {
         matches!(
             (self, name, arity),
-            (Self::PathBuf, "new", 0)
+            (Self::Instant, "now", 0)
+                | (Self::Duration, "new", 2)
+                | (
+                    Self::Duration,
+                    "from_secs"
+                        | "from_millis"
+                        | "from_micros"
+                        | "from_nanos"
+                        | "from_secs_f32"
+                        | "from_secs_f64",
+                    1
+                )
+                | (Self::RefCell, "new", 1)
+                | (Self::PathBuf, "new", 0)
                 | (Self::PathBuf | Self::String, "from", 1)
                 | (
                     Self::Vec
@@ -87,7 +111,78 @@ impl Standard {
             other => other,
         };
         let output = match (family, name, arity) {
-            (Self::SharedPointer | Self::String | Self::PathBuf, "clone", 0) => Output::Stop,
+            (Self::Instant, "elapsed", 0)
+            | (Self::Instant, "duration_since" | "saturating_duration_since", 1) => {
+                Output::Known(Self::Duration)
+            }
+            (Self::Duration, "as_secs" | "as_millis" | "as_micros" | "as_nanos", 0) => {
+                Output::Known(Self::Integer)
+            }
+            (Self::Duration, "as_secs_f32" | "as_secs_f64", 0) => Output::Known(Self::Float),
+            (Self::RefCell, "borrow", 0) => Output::Guard,
+            (Self::RefCell, "borrow_mut", 0) | (Self::RefCell, "replace", 1) => Output::Stop,
+            (Self::Float, "min" | "max" | "powf" | "powi" | "log", 1)
+            | (Self::Float, "clamp", 2)
+            | (
+                Self::Float,
+                "abs" | "sqrt" | "round" | "ceil" | "floor" | "exp" | "ln" | "log2" | "log10"
+                | "trunc" | "fract",
+                0,
+            ) => Output::Known(Self::Float),
+            (
+                Self::Float,
+                "is_finite" | "is_infinite" | "is_nan" | "is_sign_negative" | "is_sign_positive",
+                0,
+            ) => Output::Stop,
+            (Self::Integer, "min" | "max", 1) | (Self::Integer, "clamp", 2) if owned => {
+                Output::Known(Self::Integer)
+            }
+            (
+                Self::Text | Self::String,
+                "to_ascii_lowercase" | "to_ascii_uppercase" | "to_lowercase" | "to_uppercase",
+                0,
+            )
+            | (Self::Text | Self::String, "replace", 2) => Output::Known(Self::String),
+            (Self::Text | Self::String, "trim" | "trim_start" | "trim_end", 0) => {
+                Output::Shared(Self::Text)
+            }
+            (Self::Text | Self::String, "starts_with" | "ends_with" | "contains", 1)
+            | (Self::Text | Self::String, "split_at", 1) => Output::Stop,
+            (
+                Self::Text | Self::String,
+                "find" | "rfind" | "strip_prefix" | "strip_suffix" | "split_once",
+                1,
+            ) => Output::Known(Self::Option),
+            (Self::Text | Self::String, "char_indices" | "split_ascii_whitespace", 0) => {
+                Output::Known(Self::Iterator)
+            }
+            (Self::Iterator | Self::SliceIter, "max" | "min" | "last", 0) if owned => {
+                Output::Known(Self::Option)
+            }
+            (
+                Self::Iterator | Self::SliceIter,
+                "max_by" | "min_by" | "max_by_key" | "min_by_key" | "reduce",
+                1,
+            ) if owned => Output::Known(Self::Option),
+            (Self::Iterator | Self::SliceIter, "any" | "all", 1) if writable => Output::Stop,
+            (Self::Option | Self::SharedOption, "is_some_and" | "is_none_or", 1)
+            | (Self::Result, "is_ok_and" | "is_err_and", 1)
+                if owned =>
+            {
+                Output::Stop
+            }
+            (Self::Option | Self::SharedOption, "ok_or_else" | "ok_or", 1) if owned => {
+                Output::Known(Self::Result)
+            }
+            (Self::Result, "ok" | "err", 0) if owned => Output::Known(Self::Option),
+            (Self::Option | Self::SharedOption, "take" | "as_mut", 0) if writable => {
+                Output::Known(Self::Option)
+            }
+            (Self::Slice | Self::Vec, "get_mut", 1) if writable => Output::Known(Self::Option),
+            (Self::Slice | Self::Vec, "iter_mut", 0) if writable => Output::Known(Self::Iterator),
+            (Self::SharedPointer | Self::Vec | Self::String | Self::PathBuf, "clone", 0) => {
+                Output::Stop
+            }
             (Self::AtomicBool, "load", 1)
             | (Self::AtomicBool, "store", 2)
             | (Self::Condvar, "notify_one" | "notify_all", 0) => Output::Stop,
@@ -217,7 +312,11 @@ impl Standard {
             | (Self::Path | Self::PathBuf, "starts_with" | "ends_with" | "strip_prefix", 1) => {
                 Output::Stop
             }
-            (Self::Display | Self::Integer | Self::Text | Self::String, "to_string", 0)
+            (
+                Self::Display | Self::Integer | Self::Float | Self::Text | Self::String,
+                "to_string",
+                0,
+            )
             | (Self::Text, "to_owned", 0) => Output::Known(Self::String),
             (Self::String, "as_str", 0) => Output::Shared(Self::Text),
             (Self::String | Self::Text, "as_bytes", 0) => Output::Shared(Self::Slice),
@@ -246,4 +345,5 @@ pub enum Output {
     First,
     Payload,
     Preserve,
+    Guard,
 }

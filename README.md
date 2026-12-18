@@ -128,6 +128,21 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
+## Following Rust receivers in 0.13
+
+```rust
+pub fn sample(rows: &[Meter], i: usize) -> Option<u8> {
+    let meter = rows.get(i)?;
+    Some(meter.read())
+}
+```
+
+With a proven scalar index, ArchTuner can link `read()` to the module implementing the method on `Meter`. A range selects a slice. An unknown index type, custom indexing, a transformed iterator item or a possible competing method can leave the destination unresolved.
+
+Capture also follows simple closure parameters on shared slice iterators, explicit `Option<Self>`, `Result<Self, E>`, `Rc<Self>` and `Arc<Self>` returns on non-generic implementations, and implementations over distinct unconstrained lifetimes. It uses the declared type in the provider's scope. Selected string, numeric, time and shared cell operations are recognized. A `format!` or `vec!` result is used only when the standard macro checks succeed. No user macro is expanded.
+
+After upgrading, run `archtuner optimize` again on the original tree. Only `match` passes the strict reconciliation check. Rust inference remains a static approximation.
+
 ## Rust collection and path calls in 0.12
 
 ```rust
@@ -166,7 +181,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.12)
+## Check a refactoring forecast against a copy (0.13)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 

@@ -1157,3 +1157,39 @@ fn complete_sequence_calls_can_pass_strict_reconcile_but_opaque_adapters_cannot(
         assert!(drift["coverage_evidence"]["added"].as_u64().unwrap() > 0);
     }
 }
+
+#[test]
+fn strict_reconcile_distinguishes_one_item_from_a_slice_or_new_expression() {
+    let (d, cfg, _, _) = fixture();
+    let r = d.path();
+    for (index, status, code) in [("i", "match", 0), ("1..", "observed_match", 1)] {
+        let body = format!(
+            "struct Item; impl Item{{fn value(&self){{}}}} fn read(x:&[Item],i:usize){{x[{index}].value();}}"
+        );
+        sample(
+            &r.join("base"),
+            &format!("use crate::a::A;\nuse crate::b::B;\n{body}"),
+        );
+        let raw = arch_capture::capture(&r.join("base")).unwrap();
+        let report = plan::compute(&cfg, &raw, 10, "maintenance", 500, true).unwrap();
+        arch_engine::save(&r.join("decision.json"), &report).unwrap();
+        sample(&r.join("copy"), &format!("use crate::b::B;\n{body}"));
+        let v = compare(r, &["--fail-on-mismatch"], code);
+        assert_eq!(v["status"], status);
+        assert_eq!(
+            v["observed"]["local_method_calls"],
+            if code == 0 { 1 } else { 0 }
+        );
+        assert_eq!(v["coverage_evidence"]["stable"], code);
+        sample(
+            &r.join("copy"),
+            &format!(
+                "use crate::b::B;\n{}",
+                body.replace(".value()", ".unknown()")
+            ),
+        );
+        let drift = compare(r, &["--fail-on-mismatch"], 1);
+        assert_eq!(drift["status"], "indeterminate");
+        assert_eq!(drift["coverage_evidence"]["added"], 1);
+    }
+}

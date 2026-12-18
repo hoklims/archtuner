@@ -106,6 +106,21 @@ Pour les formes reconnues de `vec!`, `assert!`, `matches!`, `format!`, `write!` 
 
 Les compteurs de `scan --json`, `check --json`, `coverage.json` et `reconcile.observed` comptent les occurrences visitées. Deux appels sur une même ligne comptent deux fois. Les diagnostics publics restent regroupés par fichier, ligne et motif. Une macro opaque ne donne aucune visibilité sur ses arguments.
 
+## Suivre le type d’un appel Rust en 0.13
+
+```rust
+pub fn sample(rows: &[Meter], i: usize) -> Option<u8> {
+    let meter = rows.get(i)?;
+    Some(meter.read())
+}
+```
+
+Quand l’indice désigne un seul élément, ArchTuner peut relier `read()` au module qui implémente la méthode sur `Meter`. Un intervalle désigne une tranche. Un type d’indice inconnu, une indexation personnalisée, un élément transformé ou une méthode concurrente peuvent laisser la destination indéterminée.
+
+La capture suit aussi certains paramètres de fermetures sur les itérateurs partagés et les retours explicites `Option<Self>`, `Result<Self, E>`, `Rc<Self>` et `Arc<Self>` des implémentations non génériques. Elle interprète `Self` dans le module de définition et reconnaît les implémentations dont les durées de vie sont distinctes et sans contraintes. Elle couvre de nouvelles opérations sur les chaînes, les nombres, le temps et les emprunts partagés. Elle utilise le résultat de `format!` et de `vec!` uniquement après vérification de leur provenance standard, sans développer les macros du projet.
+
+Après mise à jour, relance `archtuner optimize` sur les sources d’origine. Seul `match` passe le contrôle strict. La résolution Rust reste une approximation statique.
+
 ## Appels sur les collections et chemins Rust en 0.12
 
 ```rust
@@ -144,7 +159,7 @@ Pour un port généré à partir d’un type autonome importé, ArchTuner examin
 
 Le champ `coverage_evidence.relocated` distingue les incertitudes de méthode déplacées avec la même implémentation des ajouts et retraits. Jusqu’à 30 correspondances sont décrites dans `relocation_examples`. Le changement de contexte reste bloquant. Le rejeu d’une archive 0.5 conserve sa prévision d’origine.
 
-## Vérifier une prévision sur une copie en 0.12
+## Vérifier une prévision sur une copie en 0.13
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
 

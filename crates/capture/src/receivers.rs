@@ -1,6 +1,6 @@
 //! Receiver evidence is captured at the binding site. The type name is
 //! resolved against the module and block where it was written, not the call.
-use super::standard::Standard;
+use super::{macro_args::Policy, standard::Standard};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, Pat, Type};
 
@@ -37,13 +37,58 @@ pub struct TypeName {
 }
 
 #[derive(Clone, Debug)]
+pub enum Selector {
+    Literal,
+    Variable(Box<TypeName>),
+    Range,
+}
+
+impl Selector {
+    fn scalar(expr: &Expr, locals: &Locals) -> Option<Self> {
+        match expr {
+            Expr::Lit(x) if matches!(&x.lit,syn::Lit::Int(n) if matches!(n.suffix(),""|"usize")) => {
+                Some(Self::Literal)
+            }
+            Expr::Path(p) if p.qself.is_none() => {
+                let v = locals.get(&ident(p.path.get_ident()?))?.as_ref()?;
+                if v.constructor.is_some()
+                    || v.ty.borrow != Borrow::Owned
+                    || v.ty.segments != ["usize"]
+                    || !v.steps.iter().all(|s| matches!(s, Step::Bind(_)))
+                {
+                    return None;
+                }
+                Some(Self::Variable(Box::new(v.ty.clone())))
+            }
+            Expr::Paren(p) => Self::scalar(&p.expr, locals),
+            _ => None,
+        }
+    }
+
+    fn index(expr: &Expr, locals: &Locals) -> Option<Self> {
+        if let Expr::Range(r) = expr {
+            return r
+                .start
+                .iter()
+                .chain(r.end.iter())
+                .all(|e| matches!(Self::scalar(e, locals), Some(Self::Literal)))
+                .then_some(Self::Range);
+        }
+        Self::scalar(expr, locals)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Step {
+    Index(Selector),
+    NumericCast,
+    ClosureItem(String, usize),
     Field(String),
     Bind(bool),
     Deref,
     IterItem,
     Success(Option<(String, usize, bool)>),
-    Method(String, usize, usize),
+    Method(String, usize, usize, Option<Selector>),
     Borrow(Borrow),
 }
 
@@ -190,7 +235,23 @@ pub fn text_input(
     })
 }
 
-/// Only an unconstrained implementation over distinct type parameters
+/// Only an exact first argument of Self can refer to the current nominal.
+/// A named parameter, an associated type and a nested expression are distinct.
+pub fn first_is_self(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    let Some(last) = path.path.segments.last() else {
+        return false;
+    };
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return false;
+    };
+    matches!(args.args.first(),Some(syn::GenericArgument::Type(Type::Path(t)))
+        if t.qself.is_none() && t.path.is_ident("Self"))
+}
+
+/// Only an unconstrained implementation over distinct type or lifetime parameters
 /// applies independently of the concrete arguments at the call site.
 pub fn uniform(item: &syn::ItemImpl) -> bool {
     let syn::Type::Path(p) = item.self_ty.as_ref() else {
@@ -207,6 +268,29 @@ pub fn uniform(item: &syn::ItemImpl) -> bool {
         || item.generics.params.len() != args.args.len()
     {
         return false;
+    }
+    if item
+        .generics
+        .params
+        .iter()
+        .all(|p| matches!(p, syn::GenericParam::Lifetime(_)))
+    {
+        let mut lifetimes = BTreeSet::new();
+        for p in item.generics.lifetimes() {
+            if !p.bounds.is_empty()
+                || !p.attrs.is_empty()
+                || matches!(p.lifetime.ident.to_string().as_str(), "static" | "_")
+            {
+                return false;
+            }
+            lifetimes.insert(ident(&p.lifetime.ident));
+        }
+        return args.args.iter().all(|arg| {
+            let syn::GenericArgument::Lifetime(lifetime) = arg else {
+                return false;
+            };
+            lifetimes.remove(&ident(&lifetime.ident))
+        }) && lifetimes.is_empty();
     }
     let mut names = BTreeSet::new();
     for parameter in &item.generics.params {
@@ -234,6 +318,7 @@ pub struct Scope<'a> {
     pub path: &'a [String],
     pub block: usize,
     pub generics: &'a BTreeSet<String>,
+    pub macros: Option<(&'a Policy, bool)>,
 }
 
 impl Scope<'_> {
@@ -263,7 +348,11 @@ impl Scope<'_> {
         };
         let first_only = match &path.segments.last()?.arguments {
             syn::PathArguments::AngleBracketed(args) if arguments.is_none() => {
-                match args.args.first() {
+                match args
+                    .args
+                    .iter()
+                    .find(|arg| !matches!(arg, syn::GenericArgument::Lifetime(_)))
+                {
                     Some(syn::GenericArgument::Type(t)) => self.ty(t).map(Box::new),
                     _ => None,
                 }
@@ -319,10 +408,29 @@ impl Scope<'_> {
     pub fn receiver(&self, expr: &Expr, locals: &Locals) -> Option<Receiver> {
         match expr {
             Expr::Path(p) if p.qself.is_none() => locals.get(&ident(p.path.get_ident()?))?.clone(),
+            Expr::Macro(m) if m.attrs.is_empty() => {
+                let kind = match ident(&m.mac.path.segments.last()?.ident).as_str() {
+                    "format" => Standard::String,
+                    "vec" => Standard::Vec,
+                    _ => return None,
+                };
+                let (policy, glob) = self.macros?;
+                policy.arguments(&m.mac, self.path, glob)?;
+                Some(Receiver::typed(self.builtin(kind, Borrow::Owned, None)))
+            }
+            Expr::Index(i) if i.attrs.is_empty() => self
+                .receiver(&i.expr, locals)?
+                .then(Step::Index(Selector::index(&i.index, locals)?)),
+            Expr::Cast(c) if c.attrs.is_empty() => {
+                Receiver::typed(self.ty(&c.ty)?).then(Step::NumericCast)
+            }
             Expr::Lit(l) => {
                 let (kind, borrow) = match &l.lit {
                     syn::Lit::Str(_) => (Standard::Text, Borrow::Shared),
                     syn::Lit::ByteStr(_) => (Standard::Slice, Borrow::Shared),
+                    syn::Lit::Float(n) if matches!(n.suffix(), "f32" | "f64") => {
+                        (Standard::Float, Borrow::Owned)
+                    }
                     syn::Lit::Int(n) if Standard::path(n.suffix()) == Some(Standard::Integer) => {
                         (Standard::Integer, Borrow::Owned)
                     }
@@ -356,9 +464,18 @@ impl Scope<'_> {
                     syn::Member::Named(n) => ident(n),
                     syn::Member::Unnamed(n) => n.index.to_string(),
                 })),
-            Expr::MethodCall(m) if m.attrs.is_empty() => self
-                .receiver(&m.receiver, locals)?
-                .then(Step::Method(ident(&m.method), m.args.len(), self.block)),
+            Expr::MethodCall(m) if m.attrs.is_empty() => {
+                self.receiver(&m.receiver, locals)?.then(Step::Method(
+                    ident(&m.method),
+                    m.args.len(),
+                    self.block,
+                    if m.method == "get" && m.args.len() == 1 {
+                        Selector::scalar(m.args.first()?, locals)
+                    } else {
+                        None
+                    },
+                ))
+            }
             Expr::Call(c) => {
                 let Expr::Path(p) = c.func.as_ref() else {
                     return None;
