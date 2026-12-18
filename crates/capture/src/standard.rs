@@ -30,8 +30,8 @@ pub enum Standard {
     SliceIter,
     VecIter,
     BoundItems,
-    Enumerated(super::receivers::Borrow),
-    IndexedPair(super::receivers::Borrow),
+    Enumerated { shared: bool },
+    IndexedPair { shared: bool },
     EnumeratedIndex,
     Peekable,
     Boxed,
@@ -159,18 +159,17 @@ impl Standard {
                 return Some(Output::Carry(Self::Option))
             }
             Self::VecIter | Self::SliceIter if name == "enumerate" && arity == 0 && owned => {
-                let item = if self == Self::VecIter {
-                    super::receivers::Borrow::Owned
-                } else {
-                    super::receivers::Borrow::Shared
-                };
-                return Some(Output::Carry(Self::Enumerated(item)));
+                return Some(Output::Carry(Self::Enumerated {
+                    shared: self == Self::SliceIter,
+                }));
             }
             Self::Peekable if name == "peek" && arity == 0 && writable => {
                 return Some(Output::Known(Self::Option))
             }
             Self::EnumeratedIndex => Self::Integer,
-            Self::MapIter | Self::VecIter | Self::Enumerated(_) | Self::Peekable => Self::Iterator,
+            Self::MapIter | Self::VecIter | Self::Enumerated { .. } | Self::Peekable => {
+                Self::Iterator
+            }
             other => other,
         };
         let output = match (family, name, arity) {

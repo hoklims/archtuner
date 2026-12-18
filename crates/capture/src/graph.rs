@@ -2254,7 +2254,7 @@ impl<'a> Dispatch<'a> {
                             | Standard::SliceIter
                             | Standard::MapIter
                             | Standard::VecIter
-                            | Standard::Enumerated(_)
+                            | Standard::Enumerated { .. }
                             | Standard::Peekable
                             | Standard::Boxed
                     ) || matches!(name, "clone" | "into_iter" | "to_string" | "to_owned")))
@@ -2656,8 +2656,8 @@ impl<'a> Dispatch<'a> {
                             let (owner, element) = payload?.item()?;
                             self.shared_item(owner, element)?
                         }
-                        (Standard::Enumerated(access), Borrow::Owned) => ValueType::Library(
-                            Standard::IndexedPair(access),
+                        (Standard::Enumerated { shared }, Borrow::Owned) => ValueType::Library(
+                            Standard::IndexedPair { shared },
                             Borrow::Owned,
                             payload,
                         ),
@@ -2669,11 +2669,16 @@ impl<'a> Dispatch<'a> {
                 Step::TupleSlot(index, 2, _)
                     if matches!(
                         ty,
-                        ValueType::Library(Standard::IndexedPair(_), Borrow::Owned, _)
+                        ValueType::Library(Standard::IndexedPair { .. }, Borrow::Owned, _)
                     ) =>
                 {
-                    let ValueType::Library(Standard::IndexedPair(access), _, item) = ty else {
+                    let ValueType::Library(Standard::IndexedPair { shared }, _, item) = ty else {
                         return None;
+                    };
+                    let access = if shared {
+                        Borrow::Shared
+                    } else {
+                        Borrow::Owned
                     };
                     ty = match index {
                         0 => ValueType::Library(Standard::EnumeratedIndex, Borrow::Owned, None),
