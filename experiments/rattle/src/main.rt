@@ -1,0 +1,14 @@
+mod cases;
+
+// The descendant is an arbitrary witness. The decision must not inspect it.
+#[total]
+fn prune(upper: i128, incumbent: i128, pareto: bool, descendant: i128) -> bool
+    ensures decision { (result ≡ true) ↔ ((pareto ≡ false) × (upper <ℤ incumbent)) }
+    ensures safe { (result ≡ true) → (descendant ≤ℤ upper) → (descendant <ℤ incumbent) }
+{
+    !pareto && upper < incumbent
+}
+
+fn main() {
+    cases::check();
+}
