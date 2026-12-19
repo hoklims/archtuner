@@ -216,6 +216,55 @@ fn pareto_keeps_lesser_gain_and_coalesces_ties() {
 }
 
 #[test]
+fn only_pareto_exposes_invalid_bound_in_pruned_subtree() {
+    let tree = Tree(|path: &[usize]| match path {
+        [0] => terminal(10, 0),
+        [1] => incomplete(Some(9)),
+        [1, 0] => terminal(11, 0),
+        _ => incomplete(None),
+    });
+    let mut limits = limits(2, 7);
+    let scalar = search(&tree, limits, || false).unwrap();
+    assert!(scalar.pruned >= 1);
+    assert_eq!(scalar.best.unwrap().value.gain, 10);
+
+    limits.pareto = true;
+    assert_eq!(
+        search(&tree, limits, || false),
+        Err("INVALID_UPPER_BOUND".into())
+    );
+}
+
+fn search_with_unknown_branch(gain: i128) -> Result<Report, String> {
+    let tree = Tree(|path: &[usize]| match path {
+        [] => incomplete(None),
+        [0] => terminal(gain, 0),
+        [1] => Assessment {
+            prefix: Check::Unknown,
+            ..incomplete(Some(0))
+        },
+        _ => unreachable!(),
+    });
+    search(&tree, limits(1, 3), || false)
+}
+
+#[test]
+fn unknown_branch_allows_regret_at_i128_max() {
+    let r = search_with_unknown_branch(i128::MIN + 1).unwrap();
+    assert_eq!((r.stop, r.unknown), (Stop::Exhausted, 1));
+    assert_eq!((r.lower, r.upper), (Some(i128::MIN + 1), Some(0)));
+    assert_eq!(r.regret, Some(i128::MAX));
+}
+
+#[test]
+fn unknown_branch_rejects_regret_one_past_i128_max() {
+    assert_eq!(
+        search_with_unknown_branch(i128::MIN),
+        Err("NUMERIC_OVERFLOW".into())
+    );
+}
+
+#[test]
 fn invalid_model_is_not_a_proof() {
     let bad = Tree(|p: &[usize]| {
         if p.is_empty() {
