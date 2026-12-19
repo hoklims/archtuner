@@ -323,6 +323,124 @@ impl Inventory {
         }
         Ok(())
     }
+
+    fn load_referenced_json_config(&mut self, root: &Path, rel: &str) -> Result<bool, String> {
+        if self.json_configs.contains_key(rel) {
+            return Ok(true);
+        }
+        let lower = rel.to_ascii_lowercase();
+        let file_name = lower.rsplit('/').next().unwrap_or("");
+        if !file_name.ends_with(".json") || file_name == "package.json" {
+            return Ok(false);
+        }
+        if rel.split('/').count() > 97
+            || lower.split('/').any(skip)
+            || path_excluded(rel, &self.excludes)
+        {
+            return Ok(false);
+        }
+        let mut cur = root.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for (idx, part) in parts.iter().enumerate() {
+            cur.push(part);
+            let Ok(meta) = fs::symlink_metadata(&cur) else {
+                return Ok(false);
+            };
+            if linked(&meta) {
+                self.skipped += 1;
+                return Ok(false);
+            }
+            let is_last = idx + 1 == parts.len();
+            if is_last {
+                if !meta.is_file() {
+                    return Ok(false);
+                }
+                if meta.len() > MAX_CONFIG_FILE as u64 || meta.len() > MAX_FILE {
+                    self.skipped += 1;
+                    return Ok(false);
+                }
+            } else if !meta.is_dir() {
+                return Ok(false);
+            }
+        }
+        if !self.names.insert(lower) {
+            return Ok(false);
+        }
+        if self.files.len() >= MAX_FILES {
+            return Err("PORTABLE_FILE_COUNT_LIMIT".into());
+        }
+        let mut data = Vec::new();
+        fs::File::open(&cur)
+            .and_then(|f| f.take(MAX_CONFIG_FILE as u64 + 1).read_to_end(&mut data))
+            .map_err(|_| "PORTABLE_READ_FAILED")?;
+        if data.len() > MAX_CONFIG_FILE || data.len() as u64 > MAX_FILE {
+            self.skipped += 1;
+            return Ok(false);
+        }
+        self.bytes += data.len() as u64;
+        if self.bytes > MAX_INPUT {
+            return Err("PORTABLE_INPUT_LIMIT".into());
+        }
+        if data.contains(&0) {
+            self.skipped += 1;
+            return Ok(false);
+        }
+        let Ok(text) = String::from_utf8(data) else {
+            self.skipped += 1;
+            return Ok(false);
+        };
+        self.files.insert(rel.to_owned(), digest(text.as_bytes()));
+        self.json_configs.insert(rel.to_owned(), text);
+        Ok(true)
+    }
+
+    fn load_extended_tsconfigs(&mut self, root: &Path) -> Result<(), String> {
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = Set::new();
+        for path in self.json_configs.keys() {
+            let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if name != "package.json" && visited.insert(path.clone()) {
+                queue.push_back((path.clone(), 0usize));
+            }
+        }
+        while let Some((cfg_path, depth)) = queue.pop_front() {
+            if depth >= js_config::MAX_EXTENDS_DEPTH {
+                continue;
+            }
+            let Some(text) = self.json_configs.get(&cfg_path).cloned() else {
+                continue;
+            };
+            let base_dir = resolve::dir(&cfg_path);
+            for spec in js_config::extract_extends(&text) {
+                if !spec.starts_with("./") && !spec.starts_with("../") {
+                    continue;
+                }
+                let Some(candidate) = resolve::join(base_dir, &spec) else {
+                    continue;
+                };
+                let mut tries = Vec::new();
+                if candidate.ends_with(".json") {
+                    tries.push(candidate);
+                } else {
+                    tries.push(format!("{candidate}.json"));
+                    tries.push(if candidate.is_empty() {
+                        "tsconfig.json".to_owned()
+                    } else {
+                        format!("{candidate}/tsconfig.json")
+                    });
+                }
+                for target in tries {
+                    if self.load_referenced_json_config(root, &target)? {
+                        if visited.insert(target.clone()) {
+                            queue.push_back((target, depth + 1));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -344,6 +462,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         ..Default::default()
     };
     inv.walk(root, root, 0)?;
+    inv.load_extended_tsconfigs(root)?;
     if inv.sources.is_empty() {
         return Err("PORTABLE_NO_SUPPORTED_SOURCE".into());
     }

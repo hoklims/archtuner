@@ -449,3 +449,240 @@ fn portable_token_limit_is_non_fatal_and_exclude_paths_skips_it() {
         .iter()
         .any(|l| l == "token_limit_exceeded"));
 }
+
+#[test]
+fn portable_ts_child_baseurl_rebases_inherited_paths() {
+    let v = Tree::new(&[
+        (
+            "tsconfig.base.json",
+            r#"{
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "@app/*": ["src/*"]
+                }
+              }
+            }"#,
+        ),
+        (
+            "packages/web/tsconfig.json",
+            r#"{
+              "extends": "../../tsconfig.base.json",
+              "compilerOptions": {
+                "baseUrl": "."
+              }
+            }"#,
+        ),
+        ("src/helper.ts", "export const rootHelper = 1;"),
+        ("packages/web/src/helper.ts", "export const webHelper = 2;"),
+        (
+            "packages/web/src/main.ts",
+            "import { webHelper } from '@app/helper.js';\nexport const out = webHelper;",
+        ),
+    ])
+    .read();
+
+    edge(&v, "packages/web/src/main.ts", "packages/web/src/helper.ts");
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(v["coverage"]["unresolved_imports"], 0);
+}
+
+#[test]
+fn portable_ts_baseurl_precedes_workspace_package() {
+    let v = Tree::new(&[
+        (
+            "package.json",
+            r#"{"name":"acme","private":true,"workspaces":["packages/*"]}"#,
+        ),
+        (
+            "packages/utils/package.json",
+            r#"{"name":"utils","exports":{".":"./src/index.ts"}}"#,
+        ),
+        ("packages/utils/src/index.ts", "export const ws = 1;"),
+        (
+            "packages/app/tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"src"}}"#,
+        ),
+        ("packages/app/src/utils.ts", "export const local = 2;"),
+        (
+            "packages/app/src/main.ts",
+            "import { local } from 'utils';\nexport const a = local;",
+        ),
+        (
+            "packages/other/src/main.ts",
+            "import { ws } from 'utils';\nexport const b = ws;",
+        ),
+    ])
+    .read();
+
+    edge(&v, "packages/app/src/main.ts", "packages/app/src/utils.ts");
+    edge(
+        &v,
+        "packages/other/src/main.ts",
+        "packages/utils/src/index.ts",
+    );
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(v["coverage"]["unresolved_imports"], 0);
+}
+
+#[test]
+fn portable_ts_export_conditions_respect_import_kind() {
+    let v = Tree::new(&[
+        (
+            "package.json",
+            r#"{"name":"acme","private":true,"workspaces":["packages/*"]}"#,
+        ),
+        (
+            "packages/dual/package.json",
+            r#"{
+              "name": "@acme/dual",
+              "exports": {
+                ".": {
+                  "import": "./src/esm.ts",
+                  "require": "./src/cjs.ts",
+                  "default": "./src/fallback.ts"
+                }
+              }
+            }"#,
+        ),
+        ("packages/dual/src/esm.ts", "export const mode = 'esm';"),
+        ("packages/dual/src/cjs.ts", "export const mode = 'cjs';"),
+        (
+            "packages/dual/src/fallback.ts",
+            "export const mode = 'fallback';",
+        ),
+        (
+            "packages/cjs-fallback/package.json",
+            r#"{
+              "name": "@acme/cjs-fallback",
+              "exports": {
+                ".": {
+                  "import": "./src/esm.ts",
+                  "default": "./src/fallback.ts"
+                }
+              }
+            }"#,
+        ),
+        (
+            "packages/cjs-fallback/src/esm.ts",
+            "export const kind = 'esm';",
+        ),
+        (
+            "packages/cjs-fallback/src/fallback.ts",
+            "export const kind = 'fallback';",
+        ),
+        (
+            "packages/app/src/esm_consumer.ts",
+            "import { mode } from '@acme/dual';\nexport const out = mode;",
+        ),
+        (
+            "packages/app/src/cjs_consumer.js",
+            "const a = require('@acme/dual');\nconst b = require('@acme/cjs-fallback');\nmodule.exports = [a, b];",
+        ),
+    ])
+    .read();
+
+    edge(
+        &v,
+        "packages/app/src/esm_consumer.ts",
+        "packages/dual/src/esm.ts",
+    );
+    edge(
+        &v,
+        "packages/app/src/cjs_consumer.js",
+        "packages/dual/src/cjs.ts",
+    );
+    edge(
+        &v,
+        "packages/app/src/cjs_consumer.js",
+        "packages/cjs-fallback/src/fallback.ts",
+    );
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 3);
+    assert_eq!(v["coverage"]["unresolved_imports"], 0);
+}
+
+#[test]
+fn portable_ts_package_imports_resolve_bare_targets_as_packages() {
+    let v = Tree::new(&[
+        (
+            "package.json",
+            r#"{"name":"acme","private":true,"workspaces":["packages/*"]}"#,
+        ),
+        (
+            "packages/core/package.json",
+            r#"{
+              "name": "@acme/core",
+              "exports": {
+                ".": "./src/index.ts",
+                "./*": "./src/*.ts"
+              }
+            }"#,
+        ),
+        ("packages/core/src/index.ts", "export const core = 1;"),
+        ("packages/core/src/math.ts", "export const add = 2;"),
+        (
+            "packages/app/package.json",
+            r##"{
+              "name": "@acme/app",
+              "imports": {
+                "#local/*": "./src/local/*.ts",
+                "#core": "@acme/core",
+                "#core/*": "@acme/core/*",
+                "#dep": "external-dep"
+              }
+            }"##,
+        ),
+        (
+            "packages/app/external-dep.ts",
+            "export const shouldNotMatch = 99;",
+        ),
+        ("packages/app/src/local/fmt.ts", "export const fmt = 3;"),
+        (
+            "packages/app/src/main.ts",
+            "import { fmt } from '#local/fmt.js';\nimport { core } from '#core';\nimport { add } from '#core/math.js';\nimport ext from '#dep';\nexport const out = [fmt, core, add, ext];",
+        ),
+    ])
+    .read();
+
+    edge(
+        &v,
+        "packages/app/src/main.ts",
+        "packages/app/src/local/fmt.ts",
+    );
+    edge(&v, "packages/app/src/main.ts", "packages/core/src/index.ts");
+    edge(&v, "packages/app/src/main.ts", "packages/core/src/math.ts");
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 3);
+    assert_eq!(v["coverage"]["unresolved_imports"], 1);
+    assert_eq!(v["graph"]["unresolved"]["counts"]["package_or_alias"], 1);
+}
+
+#[test]
+fn portable_ts_extends_arbitrary_named_json_configs() {
+    let v = Tree::new(&[
+        ("tsconfig.json", r#"{"extends":"./config/ts-base.json"}"#),
+        ("config/ts-base.json", r#"{"extends":"./shared/defaults"}"#),
+        (
+            "config/shared/defaults.json",
+            r#"{
+              // Arbitrary filename in a nested folder
+              "compilerOptions": {
+                "paths": {
+                  "@cfg/*": ["../../src/cfg/*"]
+                }
+              }
+            }"#,
+        ),
+        ("src/cfg/settings.ts", "export const port = 8080;"),
+        (
+            "src/main.ts",
+            "import { port } from '@cfg/settings.js';\nexport const p = port;",
+        ),
+    ])
+    .read();
+
+    edge(&v, "src/main.ts", "src/cfg/settings.ts");
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(v["coverage"]["unresolved_imports"], 0);
+    assert!(v["files"]["config/ts-base.json"].is_string());
+    assert!(v["files"]["config/shared/defaults.json"].is_string());
+}
