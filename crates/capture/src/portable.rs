@@ -11,12 +11,14 @@ use std::io::Read;
 use std::path::Path;
 
 mod extract;
+mod js_config;
 mod lex;
 mod resolve;
 #[cfg(test)]
 mod tests;
 
 const MAX_FILE: u64 = 4 * 1024 * 1024;
+const MAX_CONFIG_FILE: usize = 512 * 1024;
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 const MAX_EVIDENCE: usize = 5;
@@ -74,30 +76,37 @@ fn skip(name: &str) -> bool {
         || name.contains("api_key")
 }
 
+fn is_js_config_manifest(name: &str) -> bool {
+    name == "package.json"
+        || name == "tsconfig.json"
+        || name == "jsconfig.json"
+        || (name.starts_with("tsconfig.") && name.ends_with(".json"))
+        || (name.starts_with("jsconfig.") && name.ends_with(".json"))
+}
+
 fn manifest(name: &str) -> bool {
-    matches!(
-        name,
-        "cargo.toml"
-            | "cargo.lock"
-            | "go.mod"
-            | "go.sum"
-            | "package.json"
-            | "package-lock.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "tsconfig.json"
-            | "jsconfig.json"
-            | "pyproject.toml"
-            | "poetry.lock"
-            | "requirements.txt"
-            | "uv.lock"
-            | "pom.xml"
-            | "build.gradle"
-            | "composer.json"
-            | "composer.lock"
-            | "gemfile"
-            | "gemfile.lock"
-    ) || name.ends_with(".csproj")
+    is_js_config_manifest(name)
+        || matches!(
+            name,
+            "cargo.toml"
+                | "cargo.lock"
+                | "go.mod"
+                | "go.sum"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "pyproject.toml"
+                | "poetry.lock"
+                | "requirements.txt"
+                | "uv.lock"
+                | "pom.xml"
+                | "build.gradle"
+                | "composer.json"
+                | "composer.lock"
+                | "gemfile"
+                | "gemfile.lock"
+        )
+        || name.ends_with(".csproj")
 }
 
 /// Apply the same source and manifest filters when reading Git objects.
@@ -158,10 +167,40 @@ struct Inventory {
     files: Map<String, String>,
     sources: Map<String, (Lang, String)>,
     go_roots: Map<String, String>,
+    json_configs: Map<String, String>,
+    excludes: Vec<String>,
     tests: Set<String>,
     names: Set<String>,
     skipped: usize,
     bytes: u64,
+}
+
+fn path_excluded(rel: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let rel_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    for raw in patterns {
+        let pat = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        if !pat.contains('*') {
+            if rel == pat
+                || (rel.len() > pat.len()
+                    && rel.starts_with(pat)
+                    && rel.as_bytes()[pat.len()] == b'/')
+            {
+                return true;
+            }
+        } else {
+            let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+            if js_config::glob_match_segments(&pat_segs, &rel_segs) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn linked(meta: &fs::Metadata) -> bool {
@@ -200,6 +239,18 @@ impl Inventory {
             if linked(&meta) {
                 self.skipped += 1;
                 continue;
+            }
+            if !self.excludes.is_empty() {
+                let rel_check = path
+                    .strip_prefix(root)
+                    .map_err(|_| "PORTABLE_OUTSIDE_ROOT")?
+                    .to_str()
+                    .ok_or("PORTABLE_NON_UTF8_PATH")?
+                    .replace('\\', "/");
+                if path_excluded(&rel_check, &self.excludes) {
+                    self.skipped += 1;
+                    continue;
+                }
             }
             if meta.is_dir() {
                 self.walk(root, &path, depth + 1)?;
@@ -253,6 +304,10 @@ impl Inventory {
                         }
                     }
                 }
+            } else if is_js_config_manifest(&name) && data.len() <= MAX_CONFIG_FILE {
+                if let Ok(txt) = std::str::from_utf8(&data) {
+                    self.json_configs.insert(relative.clone(), txt.to_owned());
+                }
             }
             if let Some(lang) = lang {
                 if data.contains(&0) {
@@ -279,16 +334,64 @@ struct Evidence {
 /// The caller selects the root. No commands, interpreters or package managers
 /// are invoked. Resolution uses only the already inventoried relative names.
 pub fn capture(root: &Path) -> Result<Value, String> {
-    let mut inv = Inventory::default();
+    capture_with_excludes(root, &[])
+}
+
+/// Portable capture with optional caller-configured relative path exclusions.
+pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Value, String> {
+    let mut inv = Inventory {
+        excludes: exclude_paths.to_vec(),
+        ..Default::default()
+    };
     inv.walk(root, root, 0)?;
     if inv.sources.is_empty() {
         return Err("PORTABLE_NO_SUPPORTED_SOURCE".into());
     }
+    let mut analyzed_sources = Map::new();
+    let mut extracted = Vec::new();
+    let mut unknown = Vec::new();
+    let mut unknown_reasons = Map::<&str, usize>::new();
+    let mut token_limit_files = 0usize;
+
+    for (file, (lang, text)) in inv.sources {
+        match extract::imports(&text, lang) {
+            Ok(imports) => {
+                extracted.push((file.clone(), lang, imports));
+                analyzed_sources.insert(file, (lang, text));
+            }
+            Err(e) if e == "PORTABLE_TOKEN_LIMIT" => {
+                inv.skipped += 1;
+                token_limit_files += 1;
+                *unknown_reasons.entry("token_limit_exceeded").or_insert(0) += 1;
+                if unknown.len() < MAX_UNKNOWN {
+                    let key = digest(&file);
+                    unknown.push(json!({
+                        "file": file,
+                        "line": 1,
+                        "kind": "file",
+                        "reason": "token_limit_exceeded",
+                        "target_id": key
+                    }));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if analyzed_sources.is_empty() {
+        return Err(if token_limit_files > 0 {
+            "PORTABLE_TOKEN_LIMIT".into()
+        } else {
+            "PORTABLE_NO_SUPPORTED_SOURCE".into()
+        });
+    }
+
+    let js_resolver = js_config::JsResolver::build(&inv.json_configs);
     let mut mapping = Map::new();
     let mut ids = Set::new();
     let mut languages = Map::<Lang, usize>::new();
     let mut index = resolve::Index::default();
-    for (file, (lang, text)) in &inv.sources {
+    for (file, (lang, text)) in &analyzed_sources {
         let id = file_id(file);
         if !ids.insert(id.clone()) {
             return Err("PORTABLE_ID_COLLISION".into());
@@ -298,16 +401,21 @@ pub fn capture(root: &Path) -> Result<Value, String> {
         index.add(file, lang, text)?;
     }
     let mut links = Map::<(&str, &str), Evidence>::new();
-    let mut unknown = Vec::new();
-    let mut unknown_reasons = Map::new();
     let mut resolved = 0usize;
-    for (file, (lang, text)) in &inv.sources {
-        for import in extract::imports(text, lang)? {
-            let result = index.resolve(file, lang, &import, &inv.sources, &inv.go_roots);
+    for (file, lang, imports) in &extracted {
+        for import in imports {
+            let result = index.resolve(
+                file,
+                lang,
+                import,
+                &analyzed_sources,
+                &inv.go_roots,
+                &js_resolver,
+            );
             match result {
                 Ok(target) if target != file => {
                     resolved += 1;
-                    let edge = links.entry((file, target)).or_default();
+                    let edge = links.entry((file.as_str(), target)).or_default();
                     edge.count += 1;
                     if edge.examples.len() < MAX_EVIDENCE {
                         let mut e = json!({"file":file,"line":import.line,"to":target,
@@ -341,7 +449,7 @@ pub fn capture(root: &Path) -> Result<Value, String> {
         edges.push(json!({"from":mapping[a],"to":mapping[b],"weight":e.count,"kinds":{"import":e.count},"evidence":e.examples}));
     }
     let mut modules = Vec::new();
-    for (file, (_, text)) in &inv.sources {
+    for (file, (_, text)) in &analyzed_sources {
         let (ins, outs) = degree.get(file.as_str()).copied().unwrap_or_default();
         let instability = (ins + outs > 0).then(|| outs as f64 / (ins + outs) as f64);
         modules.push(
@@ -351,11 +459,37 @@ pub fn capture(root: &Path) -> Result<Value, String> {
     }
     let unresolved = unknown_reasons.values().sum::<usize>();
     let revision = digest(serde_json::to_vec(&inv.files).map_err(|_| "PORTABLE_DIGEST")?);
+    let mut excluded_roles = vec![
+        "tests",
+        "fixtures",
+        "generated",
+        "build",
+        "vendor",
+        "hidden",
+        "sensitive",
+        "unsupported",
+        "links",
+    ];
+    if !exclude_paths.is_empty() {
+        excluded_roles.push("configured");
+    }
+    let mut limitations = vec![
+        "advisory_only",
+        "lexical_scan",
+        "source_subset",
+        "no_compiler",
+        "no_runtime_resolution",
+        "no_api_extraction",
+        "bounded_evidence",
+    ];
+    if token_limit_files > 0 {
+        limitations.push("token_limit_exceeded");
+    }
     Ok(json!({
         "graph":{
             "schema_version":1,"repository":{"name":"local","revision":revision},
             "grouping":{"depth":1,"packageBoundaries":false,"groups":[]},
-            "excluded":{"roles":["tests","fixtures","generated","build","vendor","hidden","sensitive","unsupported","links"],"files":inv.tests.len()+inv.skipped},
+            "excluded":{"roles":excluded_roles,"files":inv.tests.len()+inv.skipped},
             "modules":modules,"fileModules":mapping,"edges":edges,
             "unresolved":{"items":unknown,"counts":unknown_reasons,"truncated":unresolved>MAX_UNKNOWN,"advisory":true}
         },
@@ -367,6 +501,6 @@ pub fn capture(root: &Path) -> Result<Value, String> {
             "unresolved_imports":unresolved,"public_signatures":0,
             "complete":false,"imports_complete":false,"public_api_complete":false,
             "syntax_complete":false,"semantic_complete":false,
-            "limitations":["advisory_only","lexical_scan","source_subset","no_compiler","no_runtime_resolution","no_api_extraction","bounded_evidence"]}
+            "limitations":limitations}
     }))
 }

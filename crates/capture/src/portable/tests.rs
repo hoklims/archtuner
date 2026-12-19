@@ -1,4 +1,4 @@
-use super::capture;
+use super::{capture, capture_with_excludes};
 use serde_json::Value;
 use std::{
     fs,
@@ -251,4 +251,201 @@ fn portable_links_are_skipped() {
     let v = tree.read();
     assert_eq!(v["coverage"]["skipped_entries"], 1);
     assert!(v["files"]["linked.py"].is_null());
+}
+
+#[test]
+fn portable_ts_monorepo_workspaces_exports_paths_and_esm() {
+    let v = Tree::new(&[
+        (
+            "package.json",
+            r#"{"name":"acme-monorepo","private":true,"workspaces":["packages/*"]}"#,
+        ),
+        (
+            "tsconfig.base.json",
+            r#"{
+              // JSONC comment and trailing comma
+              "compilerOptions": {
+                "paths": {
+                  "@acme/shared/*": ["packages/core/src/shared/*"],
+                },
+              },
+            }"#,
+        ),
+        (
+            "packages/core/package.json",
+            r##"{
+              "name": "@acme/core",
+              "exports": {
+                ".": { "types": "./dist/index.d.ts", "import": "./src/index.ts" },
+                "./*": "./src/*.ts",
+                "./private/*": null
+              },
+              "imports": {
+                "#internal/*": "./src/internal/*.ts"
+              }
+            }"##,
+        ),
+        (
+            "packages/core/tsconfig.json",
+            r#"{"extends":"../../tsconfig.base.json"}"#,
+        ),
+        (
+            "packages/core/src/index.ts",
+            "export { formatMoney } from './money.js';\nimport { secretUtil } from '#internal/util.js';\nexport const x = secretUtil;",
+        ),
+        (
+            "packages/core/src/money.ts",
+            "import { round } from '@acme/shared/math.js';\nexport const formatMoney = round;",
+        ),
+        (
+            "packages/core/src/internal/util.ts",
+            "import { ping } from '@acme/billing-api/health.js';\nexport const secretUtil = ping;",
+        ),
+        (
+            "packages/core/src/shared/math.ts",
+            "export const round = (n: number) => n;",
+        ),
+        (
+            "packages/billing-api/package.json",
+            r#"{
+              "name": "@acme/billing-api",
+              "exports": {
+                ".": { "default": "./dist/index.js" },
+                "./*": "./src/*"
+              }
+            }"#,
+        ),
+        (
+            "packages/billing-api/tsconfig.json",
+            r#"{"extends":"../../tsconfig.base.json","compilerOptions":{"outDir":"dist","rootDir":"src"}}"#,
+        ),
+        (
+            "packages/billing-api/src/index.ts",
+            "import { formatMoney } from '@acme/core';\nimport { Controller } from '@nestjs/common';\nimport { z } from 'zod';\nimport { blocked } from '@acme/core/private/hidden';\nexport const api = [formatMoney, Controller, z, blocked];",
+        ),
+        (
+            "packages/billing-api/src/health.ts",
+            "import { api } from '@acme/billing-api';\nexport const ping = () => api;",
+        ),
+    ])
+    .read();
+
+    // Cross-package, subpath export, subpath import, tsconfig extends+paths, ESM .js->.ts, and dist->src mapping:
+    edge(
+        &v,
+        "packages/core/src/index.ts",
+        "packages/core/src/money.ts",
+    );
+    edge(
+        &v,
+        "packages/core/src/index.ts",
+        "packages/core/src/internal/util.ts",
+    );
+    edge(
+        &v,
+        "packages/core/src/money.ts",
+        "packages/core/src/shared/math.ts",
+    );
+    edge(
+        &v,
+        "packages/core/src/internal/util.ts",
+        "packages/billing-api/src/health.ts",
+    );
+    edge(
+        &v,
+        "packages/billing-api/src/index.ts",
+        "packages/core/src/index.ts",
+    );
+    edge(
+        &v,
+        "packages/billing-api/src/health.ts",
+        "packages/billing-api/src/index.ts",
+    );
+
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 6);
+    // External packages (@nestjs/common, zod) + null-blocked export (@acme/core/private/hidden) stay unresolved.
+    assert_eq!(v["coverage"]["unresolved_imports"], 3);
+    assert_eq!(v["graph"]["unresolved"]["counts"]["package_or_alias"], 3);
+}
+
+#[test]
+fn portable_single_package_self_imports_and_out_of_root_extends() {
+    let v = Tree::new(&[
+        (
+            "package.json",
+            r#"{
+              "name": "@acme/billing-api",
+              "exports": {
+                ".": "./src/index.ts",
+                "./*": "./src/*.ts"
+              }
+            }"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{
+              "extends": "../../../tsconfig.base.json",
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "@local/*": ["src/*"]
+                }
+              }
+            }"#,
+        ),
+        (
+            "src/index.ts",
+            "export { run } from '@acme/billing-api/services/calc.js';\nimport { fmt } from '@local/utils/fmt.js';\nimport React from 'react';",
+        ),
+        (
+            "src/services/calc.ts",
+            "import { fmt } from '@acme/billing-api/utils/fmt.js';\nexport const run = fmt;",
+        ),
+        ("src/utils/fmt.ts", "export const fmt = (v: string) => v;"),
+    ])
+    .read();
+
+    edge(&v, "src/index.ts", "src/services/calc.ts");
+    edge(&v, "src/index.ts", "src/utils/fmt.ts");
+    edge(&v, "src/services/calc.ts", "src/utils/fmt.ts");
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 3);
+    // Only external `react` remains unresolved.
+    assert_eq!(v["coverage"]["unresolved_imports"], 1);
+    assert_eq!(v["graph"]["unresolved"]["counts"]["package_or_alias"], 1);
+}
+
+#[test]
+fn portable_token_limit_is_non_fatal_and_exclude_paths_skips_it() {
+    let huge = "a;".repeat(100_005); // > 200,000 tokens, ~200 KB (< 4 MiB)
+    let tree = Tree::new(&[
+        (
+            "src/a.ts",
+            "import { b } from './b.js';\nexport const a = b;",
+        ),
+        ("src/b.ts", "export const b = 1;"),
+        ("docs/prototype-bundle.js", &huge),
+    ]);
+
+    let v = tree.read();
+    edge(&v, "src/a.ts", "src/b.ts");
+    assert_eq!(v["graph"]["modules"].as_array().unwrap().len(), 2);
+    assert_eq!(v["coverage"]["skipped_entries"], 1);
+    assert_eq!(
+        v["graph"]["unresolved"]["counts"]["token_limit_exceeded"],
+        1
+    );
+    assert!(v["coverage"]["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l == "token_limit_exceeded"));
+
+    let excluded = capture_with_excludes(&tree.0, &["docs/".to_owned()]).unwrap();
+    edge(&excluded, "src/a.ts", "src/b.ts");
+    assert_eq!(excluded["coverage"]["unresolved_imports"], 0);
+    assert!(!excluded["coverage"]["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l == "token_limit_exceeded"));
 }

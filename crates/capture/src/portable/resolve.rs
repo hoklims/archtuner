@@ -1,5 +1,6 @@
 use super::{
     extract::{declared_package, Import},
+    js_config::{resolve_ts_target, JsResolver},
     lex::{language, Lang},
 };
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -8,7 +9,7 @@ pub(super) fn dir(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |t| t.0)
 }
 
-fn join(base: &str, path: &str) -> Option<String> {
+pub(super) fn join(base: &str, path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains([':', '\\', '\0', '\r', '\n', '?', '#']) {
         return None;
     }
@@ -81,6 +82,7 @@ impl<'a> Index<'a> {
         import: &Import,
         sources: &'a Map<String, (Lang, String)>,
         go_roots: &Map<String, String>,
+        js: &JsResolver,
     ) -> Outcome<'a> {
         let spec = &import.path;
         if spec.is_empty() || spec.len() > 1024 {
@@ -95,35 +97,12 @@ impl<'a> Index<'a> {
         };
         match lang {
             "typescript" | "javascript" => {
-                if !spec.starts_with("./") && !spec.starts_with("../") {
-                    return Err("package_or_alias");
-                }
-                let target = join(parent, spec).ok_or("invalid_relative_path")?;
-                let ext = target
-                    .rsplit('/')
-                    .next()
-                    .and_then(|n| n.rsplit_once('.'))
-                    .map(|t| t.1);
-                match ext {
-                    Some(ext @ ("js" | "mjs" | "cjs" | "jsx")) => {
-                        check(target.clone());
-                        let base = &target[..target.len() - ext.len()];
-                        for e in match ext {
-                            "mjs" => &["mts"][..],
-                            "cjs" => &["cts"][..],
-                            "jsx" => &["tsx"][..],
-                            _ => &["ts", "tsx"][..],
-                        } {
-                            check(format!("{base}{e}"))
-                        }
-                    }
-                    Some("ts" | "tsx" | "mts" | "cts") => check(target),
-                    _ => {
-                        for e in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"] {
-                            check(format!("{target}.{e}"));
-                            check(format!("{target}/index.{e}"));
-                        }
-                    }
+                if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".."
+                {
+                    let target = join(parent, spec).ok_or("invalid_relative_path")?;
+                    resolve_ts_target(&target, sources, &mut candidates);
+                } else {
+                    js.resolve(file, spec, sources, &mut candidates)?;
                 }
             }
             "python" => {

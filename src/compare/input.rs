@@ -18,16 +18,37 @@ pub(super) struct Scan {
 
 impl Scan {
     fn revision(repo: &Path, sha: String, args: &Args, time: u64) -> R<Self> {
-        let dir = git_input::materialize(repo, &sha)?;
-        let root = dir.path().canonicalize().map_err(|e| e.to_string())?;
+        let materialized = git_input::materialize(repo, &sha)?;
+        let root = materialized
+            .dir
+            .path()
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
         let mut flags = Args(args.0.clone());
         flags.0.insert(
             "--root".into(),
             root.to_str().ok_or("non-UTF8 temporary path")?.to_owned(),
         );
         quickstart::settings(&root, false, &mut flags)?;
-        let (mut raw, summary) =
+        let (mut raw, mut summary) =
             quickstart::capture(&flags, 100, time).map_err(|e| format!("{}: {e}", &sha[..12]))?;
+        if materialized.skipped_symlinks > 0 {
+            if let Some(limits) = raw["coverage"]["limitations"].as_array_mut() {
+                if !limits.iter().any(|v| v == "skipped_non_source_symlinks") {
+                    limits.push(json!("skipped_non_source_symlinks"));
+                }
+            } else {
+                raw["coverage"]["limitations"] = json!(["skipped_non_source_symlinks"]);
+            }
+            if let Some(obj) = summary.as_object_mut() {
+                obj.remove("scan_id");
+            }
+            summary["scan_id"] = json!(quickstart::scan_id(
+                &raw["graph"],
+                &raw["coverage"],
+                &summary
+            ));
+        }
         Ok(Self {
             graph: raw["graph"].take(),
             summary,
