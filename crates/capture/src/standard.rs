@@ -28,11 +28,14 @@ pub enum Standard {
     RefMut,
     Slice,
     SliceIter,
+    SplitSlice,
+    Character,
+    PathComponent,
     VecIter,
     BoundItems,
     Enumerated { shared: bool },
     IndexedPair { shared: bool },
-    EnumeratedIndex,
+    IndexValue,
     Peekable,
     Boxed,
     Writer,
@@ -46,6 +49,7 @@ pub enum Standard {
     PathBuf,
     Display,
     Integer,
+    SignedInteger,
     Text,
     AtomicBool,
     Mutex,
@@ -65,6 +69,7 @@ impl Standard {
         Some(match path {
             "std::sync::atomic::AtomicBool" | "core::sync::atomic::AtomicBool" => Self::AtomicBool,
             "str" => Self::Text,
+            "char" => Self::Character,
             "Box" | "std::boxed::Box" => Self::Boxed,
             "std::fmt::Formatter" | "core::fmt::Formatter" => Self::Formatter,
             "std::fmt::DebugStruct" | "core::fmt::DebugStruct" => Self::DebugStruct,
@@ -90,8 +95,8 @@ impl Standard {
             "std::path::PathBuf" => Self::PathBuf,
             "std::rc::Rc" | "std::sync::Arc" => Self::SharedPointer,
             "std::slice::Iter" | "core::slice::Iter" => Self::SliceIter,
-            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
-            | "i128" | "isize" => Self::Integer,
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => Self::Integer,
+            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => Self::SignedInteger,
             "std::sync::Mutex" => Self::Mutex,
             "std::sync::Condvar" => Self::Condvar,
             "Option" | "std::option::Option" | "core::option::Option" => Self::Option,
@@ -155,6 +160,36 @@ impl Standard {
             Self::OrderedMap => Self::Map,
             Self::OrderedSet => Self::Set,
             Self::Float32 => Self::Float,
+            Self::CowText
+                if matches!(
+                    name,
+                    "replace"
+                        | "to_ascii_lowercase"
+                        | "to_ascii_uppercase"
+                        | "starts_with"
+                        | "ends_with"
+                        | "contains"
+                        | "repeat"
+                ) =>
+            {
+                Self::Text
+            }
+            Self::SliceIter | Self::VecIter | Self::Enumerated { .. }
+                if owned && arity == 1 && matches!(name, "take" | "skip" | "filter") =>
+            {
+                return Some(Output::Preserve)
+            }
+            Self::Iterator if name == "peekable" && arity == 0 && owned => {
+                return Some(Output::Carry(Self::Peekable))
+            }
+            Self::Iterator | Self::Peekable | Self::VecIter
+                if writable && matches!((name, arity), ("next", 0) | ("nth", 1)) =>
+            {
+                return Some(Output::Carry(Self::Option))
+            }
+            Self::SliceIter if writable && matches!((name, arity), ("next", 0) | ("nth", 1)) => {
+                return Some(Output::Carry(Self::SharedOption))
+            }
             Self::MapIter if name == "next" && arity == 0 && writable => {
                 return Some(Output::Carry(Self::Option))
             }
@@ -166,7 +201,10 @@ impl Standard {
             Self::Peekable if name == "peek" && arity == 0 && writable => {
                 return Some(Output::Known(Self::Option))
             }
-            Self::EnumeratedIndex => Self::Integer,
+            Self::SignedInteger if name == "unsigned_abs" && arity == 0 => {
+                return Some(Output::Known(Self::Integer))
+            }
+            Self::IndexValue | Self::SignedInteger => Self::Integer,
             Self::MapIter | Self::VecIter | Self::Enumerated { .. } | Self::Peekable => {
                 Self::Iterator
             }
@@ -212,6 +250,9 @@ impl Standard {
                 "finish" | "finish_non_exhaustive",
                 0,
             ) if writable => Output::Known(Self::Result),
+            (Self::SystemTime, "checked_add" | "checked_sub", 1) => {
+                Output::Nested(Self::Option, Self::SystemTime, false)
+            }
             (Self::Metadata, "len", 0) => Output::Known(Self::Integer),
             (
                 Self::Metadata,
@@ -266,6 +307,16 @@ impl Standard {
             (Self::Text | Self::String, "trim" | "trim_start" | "trim_end", 0) => {
                 Output::Shared(Self::Text)
             }
+            (Self::Text | Self::String, "repeat", 1) => Output::Known(Self::String),
+            (
+                Self::Character,
+                "is_lowercase" | "is_uppercase" | "is_alphabetic" | "is_alphanumeric"
+                | "is_whitespace" | "is_numeric" | "is_ascii" | "is_ascii_digit",
+                0,
+            ) => Output::Stop,
+            (Self::Character, "to_ascii_uppercase" | "to_ascii_lowercase", 0) => {
+                Output::Known(Self::Character)
+            }
             (Self::Text | Self::String, "starts_with" | "ends_with" | "contains", 1)
             | (Self::Text | Self::String, "split_at", 1) => Output::Stop,
             (
@@ -273,9 +324,7 @@ impl Standard {
                 "find" | "rfind" | "strip_prefix" | "strip_suffix" | "split_once",
                 1,
             ) => Output::Known(Self::Option),
-            (Self::Text | Self::String, "char_indices" | "split_ascii_whitespace", 0) => {
-                Output::Known(Self::Iterator)
-            }
+            (Self::Text | Self::String, "char_indices", 0) => Output::Known(Self::Iterator),
             (Self::Iterator | Self::SliceIter, "max" | "min" | "last", 0) if owned => {
                 Output::Known(Self::Option)
             }
@@ -325,8 +374,8 @@ impl Standard {
                 "contains" | "starts_with" | "ends_with" | "binary_search",
                 1,
             )
-            | (Self::Slice | Self::Vec, "as_ptr" | "split_first" | "split_last", 0)
-            | (Self::Slice | Self::Vec, "split_at", 1) => Output::Stop,
+            | (Self::Slice | Self::Vec, "as_ptr" | "split_first" | "split_last", 0) => Output::Stop,
+            (Self::Slice | Self::Vec, "split_at", 1) => Output::Carry(Self::SplitSlice),
             (Self::Vec, "as_slice", 0) => Output::Shared(Self::Slice),
             (Self::Slice | Self::Vec, "to_vec", 0) => Output::Known(Self::Vec),
             (Self::Map, "iter", 0) => Output::Carry(Self::MapIter),
@@ -358,7 +407,7 @@ impl Standard {
             (Self::Vec | Self::String | Self::PathBuf, "push", 1)
             | (Self::String, "push_str", 1)
             | (Self::Map | Self::Vec, "insert", 2)
-            | (Self::Vec, "append", 1)
+            | (Self::Vec, "append" | "extend", 1)
             | (Self::Set, "insert", 1)
             | (Self::Vec | Self::String | Self::Map | Self::Set | Self::PathBuf, "clear", 0)
             | (Self::Vec | Self::String, "reserve" | "truncate", 1)
@@ -443,7 +492,10 @@ impl Standard {
                 Output::Known(Self::CowText)
             }
             (Self::CowText, "into_owned", 0) if owned => Output::Known(Self::String),
-            (Self::Path | Self::PathBuf, "as_os_str", 0) => Output::Shared(Self::OsStr),
+            (Self::OsStr, "as_encoded_bytes", 0) => Output::Shared(Self::Slice),
+            (Self::Path | Self::PathBuf | Self::PathComponent, "as_os_str", 0) => {
+                Output::Shared(Self::OsStr)
+            }
             (Self::OsStr | Self::Path | Self::PathBuf, "to_str", 0) => {
                 Output::Nested(Self::Option, Self::Text, true)
             }
@@ -456,27 +508,51 @@ impl Standard {
             (Self::Path | Self::PathBuf, "file_name" | "file_stem" | "extension", 0) => {
                 Output::Nested(Self::Option, Self::OsStr, true)
             }
-            (Self::Path | Self::PathBuf, "components" | "iter" | "ancestors", 0) => {
-                Output::Known(Self::Iterator)
+            (Self::Path | Self::PathBuf, "components", 0) => {
+                Output::Nested(Self::Iterator, Self::PathComponent, false)
+            }
+            (Self::Path | Self::PathBuf, "iter", 0) => {
+                Output::Nested(Self::Iterator, Self::OsStr, true)
+            }
+            (Self::Path | Self::PathBuf, "ancestors", 0) => {
+                Output::Nested(Self::Iterator, Self::Path, true)
+            }
+            (Self::Path | Self::PathBuf, "strip_prefix", 1) => {
+                Output::Nested(Self::Result, Self::Path, true)
             }
             (
                 Self::Path | Self::PathBuf,
                 "is_dir" | "is_file" | "exists" | "is_absolute" | "is_relative",
                 0,
             )
-            | (Self::Path | Self::PathBuf, "starts_with" | "ends_with" | "strip_prefix", 1) => {
-                Output::Stop
-            }
+            | (Self::Path | Self::PathBuf, "starts_with" | "ends_with", 1) => Output::Stop,
             (
-                Self::Display | Self::Integer | Self::Float | Self::Text | Self::String,
+                Self::Display
+                | Self::Integer
+                | Self::Float
+                | Self::Text
+                | Self::String
+                | Self::Character,
                 "to_string",
                 0,
             )
             | (Self::Text, "to_owned", 0) => Output::Known(Self::String),
             (Self::String, "as_str", 0) => Output::Shared(Self::Text),
             (Self::String | Self::Text, "as_bytes", 0) => Output::Shared(Self::Slice),
-            (Self::String | Self::Text, "chars" | "bytes" | "lines" | "split_whitespace", 0)
-            | (Self::String | Self::Text, "split", 1) => Output::Known(Self::Iterator),
+            (Self::String | Self::Text, "chars", 0) => {
+                Output::Nested(Self::Iterator, Self::Character, false)
+            }
+            (Self::String | Self::Text, "bytes", 0) => {
+                Output::Nested(Self::Iterator, Self::Integer, false)
+            }
+            (
+                Self::String | Self::Text,
+                "lines" | "split_whitespace" | "split_ascii_whitespace",
+                0,
+            )
+            | (Self::String | Self::Text, "split", 1) => {
+                Output::Nested(Self::Iterator, Self::Text, true)
+            }
             (
                 Self::Integer,
                 "saturating_add" | "saturating_sub" | "saturating_mul" | "wrapping_add"

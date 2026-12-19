@@ -128,6 +128,35 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
 
+## Following enum fields and iterator items in 0.18
+
+```rust
+struct Row(u8);
+impl Row {
+    fn read(&self) -> u8 { self.0 }
+}
+
+enum Entry<T> {
+    Ready(T, Row),
+    Pending,
+}
+
+fn sample<T>(entry: &Entry<T>) -> Option<u8> {
+    match entry {
+        Entry::Ready(_, row) => Some(row.read()),
+        Entry::Pending => None,
+    }
+}
+```
+
+The second field of `Entry::Ready` is a `Row` even when the first field has an unknown generic type. ArchTuner can link `read` to its implementation file. The shared borrow of `entry` still prevents mutation of `row`.
+
+- Capture follows both slices from `split_at`, nested tuples in `enumerate`, and items after `skip`, `take` or `filter` on supported iterators. It keeps the accumulator and the current item of `fold` separate. A `map` that can change the item type ends that inference.
+- A concrete local type can supply methods through `Box<T>` or `RefMut<T>`. A competing method on the box, a possible accumulator coercion or dynamic dispatch may leave the provider unresolved.
+- The resolver recognizes more intermediate results on strings, paths and time values. It also checks the types of fields used as indices.
+
+Regenerate the forecast with `archtuner optimize` before calling `reconcile`. Only `match` exits 0 in strict mode. Agreement on the observed graph cannot prove behavioral equivalence.
+
 ## Finding a Rust method implementation in 0.17
 
 ```rust
@@ -264,7 +293,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.17)
+## Check a refactoring forecast against a copy (0.18)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 

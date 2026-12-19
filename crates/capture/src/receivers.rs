@@ -44,12 +44,12 @@ pub struct TypeName {
 pub enum Selector {
     Literal,
     Variable(Box<TypeName>),
-    Enumerated(Box<Receiver>),
+    Proven(Box<Receiver>),
     Range,
 }
 
 impl Selector {
-    fn scalar(expr: &Expr, locals: &Locals) -> Option<Self> {
+    fn scalar(scope: &Scope<'_>, expr: &Expr, locals: &Locals) -> Option<Self> {
         match expr {
             Expr::Lit(x) if matches!(&x.lit,syn::Lit::Int(n) if matches!(n.suffix(),""|"usize")) => {
                 Some(Self::Literal)
@@ -60,7 +60,7 @@ impl Selector {
                     v.steps.as_slice(),
                     [.., Step::TupleSlot(0, 2, _), Step::Bind(_)]
                 ) {
-                    return Some(Self::Enumerated(Box::new(v.clone())));
+                    return Some(Self::Proven(Box::new(v.clone())));
                 }
                 if v.constructor.is_some()
                     || v.ty.borrow != Borrow::Owned
@@ -71,32 +71,49 @@ impl Selector {
                 }
                 Some(Self::Variable(Box::new(v.ty.clone())))
             }
-            Expr::Paren(p) => Self::scalar(&p.expr, locals),
+            Expr::Field(f) if f.attrs.is_empty() => {
+                let syn::Member::Named(member) = &f.member else {
+                    return None;
+                };
+                let index = scope
+                    .receiver(&f.base, locals)?
+                    .then(Step::IndexField(ident(member)))?;
+                Some(Self::Proven(Box::new(index)))
+            }
+            Expr::Paren(p) => Self::scalar(scope, &p.expr, locals),
             _ => None,
         }
     }
 
-    fn index(expr: &Expr, locals: &Locals) -> Option<Self> {
+    fn index(scope: &Scope<'_>, expr: &Expr, locals: &Locals) -> Option<Self> {
         if let Expr::Range(r) = expr {
             return r
                 .start
                 .iter()
                 .chain(r.end.iter())
-                .all(|e| matches!(Self::scalar(e, locals), Some(Self::Literal)))
+                .all(|e| matches!(Self::scalar(scope, e, locals), Some(Self::Literal)))
                 .then_some(Self::Range);
         }
-        Self::scalar(expr, locals)
+        Self::scalar(scope, expr, locals)
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum Step {
     Index(Selector),
+    IndexField(String),
     NumericCast,
     FloatNeg,
     FloatBinary(Box<Receiver>),
     IntegerRange,
-    Variant(Box<TypeName>, String, bool),
+    Variant {
+        owner: Box<TypeName>,
+        name: String,
+        index: usize,
+        len: usize,
+        mutable: bool,
+    },
+    FoldSeed(Box<Receiver>, usize),
     ClosureItem(String, usize),
     Field(String),
     PatternField(Box<TypeName>, String),
@@ -104,6 +121,7 @@ pub enum Step {
     TupleSlot(usize, usize, bool),
     SelfFactory(String, usize),
     Bind(bool),
+    SharedBinding,
     Deref,
     IterItem,
     Success(Option<(String, usize, bool)>),
@@ -146,8 +164,9 @@ impl Receiver {
         // Count nested operands as well. A chain of let x = x + x must
         // never grow an exponential receiver tree.
         if let Step::FloatBinary(rhs)
-        | Step::Index(Selector::Enumerated(rhs))
-        | Step::Method(_, _, _, Some(Selector::Enumerated(rhs))) = &step
+        | Step::FoldSeed(rhs, _)
+        | Step::Index(Selector::Proven(rhs))
+        | Step::Method(_, _, _, Some(Selector::Proven(rhs))) = &step
         {
             self.nested_steps += 1 + rhs.steps.len() + rhs.nested_steps;
         }
@@ -172,32 +191,6 @@ pub fn mutable(pat: &Pat) -> bool {
         Pat::Ident(p) => p.mutability.is_some(),
         _ => false,
     }
-}
-
-pub fn success(pat: &Pat, source: Option<Receiver>, block: usize) -> Option<(String, Receiver)> {
-    let Pat::TupleStruct(p) = pat else {
-        return None;
-    };
-    let variant = ident(p.path.get_ident()?);
-    if p.elems.len() != 1 || !matches!(variant.as_str(), "Some" | "Ok") {
-        return None;
-    }
-    let Pat::Ident(id) = p.elems.first()? else {
-        return None;
-    };
-    if id.by_ref.is_some() || id.subpat.is_some() {
-        return None;
-    }
-    Some((
-        ident(&id.ident),
-        source?
-            .then(Step::Success(Some((
-                variant,
-                block,
-                id.mutability.is_some(),
-            ))))?
-            .then(Step::Bind(id.mutability.is_some()))?,
-    ))
 }
 
 pub fn iteration_bindings(
@@ -249,23 +242,31 @@ pub fn tuple_bindings(pat: &Pat, source: Receiver) -> Vec<(String, Receiver)> {
     let Pat::Tuple(tuple) = pat else {
         return vec![];
     };
-    if !tuple.attrs.is_empty() || tuple.elems.iter().any(|slot| !matches!(slot, Pat::Wild(w) if w.attrs.is_empty())
-        && !matches!(slot, Pat::Ident(i) if i.attrs.is_empty() && i.by_ref.is_none() && i.subpat.is_none())) {
+    if !tuple.attrs.is_empty() || tuple.elems.iter().any(|slot| {
+        !matches!(slot, Pat::Wild(w) if w.attrs.is_empty())
+        && !matches!(slot, Pat::Ident(i) if i.attrs.is_empty() && i.by_ref.is_none() && i.subpat.is_none())
+        && !matches!(slot, Pat::Tuple(_))
+    }) {
         return vec![];
     }
-    tuple
-        .elems
-        .iter()
-        .enumerate()
-        .filter_map(|(i, slot)| {
-            let binding = variable(slot)?;
-            let value = source
+    let mut bindings = Vec::new();
+    for (index, slot) in tuple.elems.iter().enumerate() {
+        let Some(value) =
+            source
                 .clone()
-                .then(Step::TupleSlot(i, tuple.elems.len(), mutable(slot)))?
-                .then(Step::Bind(mutable(slot)))?;
-            Some((binding, value))
-        })
-        .collect()
+                .then(Step::TupleSlot(index, tuple.elems.len(), mutable(slot)))
+        else {
+            continue;
+        };
+        if let Some(binding) = variable(slot) {
+            if let Some(bound) = value.then(Step::Bind(mutable(slot))) {
+                bindings.push((binding, bound));
+            }
+        } else if matches!(slot, Pat::Tuple(_)) {
+            bindings.extend(tuple_bindings(slot, value));
+        }
+    }
+    bindings
 }
 
 pub fn variable(pat: &Pat) -> Option<String> {
@@ -551,41 +552,82 @@ impl Scope<'_> {
         Some((slot, self.ty(&pair.elems[1 - slot])?))
     }
 
-    pub fn variant_binding(
-        &self,
-        pat: &Pat,
-        source: Option<Receiver>,
-    ) -> Option<(String, Receiver)> {
-        let Pat::TupleStruct(p) = pat else {
-            return None;
+    pub fn pattern_bindings(&self, pat: &Pat, source: Option<Receiver>) -> Vec<(String, Receiver)> {
+        let (Pat::TupleStruct(p), Some(source)) = (pat, source) else {
+            return vec![];
         };
         if p.qself.is_some()
             || !p.attrs.is_empty()
-            || p.elems.len() != 1
-            || p.path.segments.len() < 2
             || !p.path.segments.iter().all(|s| s.arguments.is_none())
         {
-            return None;
-        }
-        let Pat::Ident(id) = p.elems.first()? else {
-            return None;
-        };
-        if id.by_ref.is_some() || id.subpat.is_some() || !id.attrs.is_empty() {
-            return None;
+            return vec![];
         }
         let mut path = p.path.clone();
-        let variant = ident(&path.segments.pop()?.into_value().ident);
-        path.segments.pop_punct();
-        let owner = if path.is_ident("Self") {
-            self.implementation?.0.clone()
-        } else {
-            self.path(&path)?
+        let Some(last) = path.segments.pop() else {
+            return vec![];
         };
-        let writable = id.mutability.is_some();
-        let value = source?
-            .then(Step::Variant(Box::new(owner), variant, writable))?
-            .then(Step::Bind(writable))?;
-        Some((ident(&id.ident), value))
+        let name = ident(&last.into_value().ident);
+        path.segments.pop_punct();
+        if path.segments.is_empty() {
+            if !matches!(name.as_str(), "Some" | "Ok")
+                || p.elems.len() != 1
+                || p.path.leading_colon.is_some()
+            {
+                return vec![];
+            }
+            let slot = &p.elems[0];
+            let Some(value) = source.then(Step::Success(Some((name, self.block, mutable(slot)))))
+            else {
+                return vec![];
+            };
+            if let Pat::Ident(id) = slot {
+                if id.by_ref.is_some()
+                    && id.mutability.is_none()
+                    && id.subpat.is_none()
+                    && id.attrs.is_empty()
+                {
+                    return value
+                        .then(Step::SharedBinding)
+                        .map(|v| (ident(&id.ident), v))
+                        .into_iter()
+                        .collect();
+                }
+            }
+            return iteration_bindings(self, slot, value);
+        }
+        // A rest pattern or a conditional field can change positional indices.
+        if p.elems.iter().any(|slot| match slot {
+            Pat::Wild(w) => !w.attrs.is_empty(),
+            Pat::Ident(i) => !i.attrs.is_empty() || i.by_ref.is_some() || i.subpat.is_some(),
+            _ => true,
+        }) {
+            return vec![];
+        }
+        let owner = if path.is_ident("Self") {
+            self.implementation.map(|(ty, _)| ty.clone())
+        } else {
+            self.path(&path)
+        };
+        let Some(owner) = owner else { return vec![] };
+        p.elems
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let binding = variable(slot)?;
+                let writable = mutable(slot);
+                let value = source
+                    .clone()
+                    .then(Step::Variant {
+                        owner: Box::new(owner.clone()),
+                        name: name.clone(),
+                        index,
+                        len: p.elems.len(),
+                        mutable: writable,
+                    })?
+                    .then(Step::Bind(writable))?;
+                Some((binding, value))
+            })
+            .collect()
     }
 
     // Retain the associated item only for a single explicit contract.
@@ -729,7 +771,7 @@ impl Scope<'_> {
             }
             Expr::Index(i) if i.attrs.is_empty() => self
                 .receiver(&i.expr, locals)?
-                .then(Step::Index(Selector::index(&i.index, locals)?)),
+                .then(Step::Index(Selector::index(self, &i.index, locals)?)),
             Expr::Binary(bin)
                 if bin.attrs.is_empty()
                     && matches!(
@@ -773,8 +815,13 @@ impl Scope<'_> {
                         },
                         Borrow::Owned,
                     ),
-                    syn::Lit::Int(n) if Standard::path(n.suffix()) == Some(Standard::Integer) => {
-                        (Standard::Integer, Borrow::Owned)
+                    syn::Lit::Int(n) => {
+                        let kind @ (Standard::Integer | Standard::SignedInteger) =
+                            Standard::path(n.suffix())?
+                        else {
+                            return None;
+                        };
+                        (kind, Borrow::Owned)
                     }
                     _ => return None,
                 };
@@ -812,7 +859,7 @@ impl Scope<'_> {
                     m.args.len(),
                     self.block,
                     if m.method == "get" && m.args.len() == 1 {
-                        Selector::scalar(m.args.first()?, locals)
+                        Selector::scalar(self, m.args.first()?, locals)
                     } else {
                         None
                     },

@@ -3417,3 +3417,215 @@ fn numeric_conversions_keep_a_known_float_family() {
     assert_eq!(v["coverage"]["standard_method_calls"], 3);
     assert_eq!(v["coverage"]["unresolved_method_calls"], 1);
 }
+
+fn method_gaps(report: &Value) -> Vec<u64> {
+    report["graph"]["unresolved"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["reason"] == "method_dispatch")
+        .map(|item| item["line"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn variant_slots_keep_their_declaring_module_and_exact_position() {
+    let r = Repo::new(
+        "mod left;mod right;mod client;pub enum Pair<T>{Both(left::Row,right::Row,Vec<T>)}",
+    );
+    r.put(
+        "src/left.rs",
+        "pub struct Row;impl Row{pub fn read(&self){}}",
+    );
+    r.put(
+        "src/right.rs",
+        "pub struct Row;impl Row{pub fn read(&self){} pub fn edit(&mut self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"use crate::Pair;
+    fn f<T>(p:&Pair<T>){
+        // Each read must use the implementation for its own slot.
+        if let Pair::Both(a,b,xs)=p{
+            a.read();
+            b.read();
+            b.edit();
+            xs.len();
+        }
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [7]);
+    for (provider, line) in [("left", 5), ("right", 6)] {
+        assert_eq!(edge(&v, "client", provider)["evidence"][0]["line"], line);
+    }
+}
+
+#[test]
+fn typed_fold_tracks_both_parameters_and_split_slices() {
+    let r = Repo::new(
+        r#"struct Row;impl Row{fn read(&self){}fn edit(&mut self){}}
+    fn f(xs:&[Row]){
+        let (head,tail)=xs.split_at(1);
+        head.iter().fold(Vec::new(), |mut acc,row| {
+            row.read();
+            row.edit();
+            acc.push(0);
+            acc
+        });
+        tail.iter().map(|_|0).fold(Vec::new(), |acc,row|{
+            acc.push(0);
+            row.read();
+            acc
+        });
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [6, 11, 12]);
+}
+
+#[test]
+fn iterator_adapters_and_nested_slots_keep_only_proven_items() {
+    let r = Repo::new(
+        r#"struct Row;impl Row{fn read(&self){}}
+    fn f(xs:Vec<(u8,Row)>){
+        for (_,(_,row)) in xs.into_iter().skip(1).take(4).filter(|_|true).enumerate(){
+            row.read();
+        }
+    }
+    fn g(v:Result<Row,u8>,w:Option<Row>){
+        v.is_ok_and(|r|{r.read();true});
+        v.is_err_and(|e|{e.read();true});
+        w.is_some_and(|r|{r.read();true});
+        w.is_none_or(|r|{r.read();true});
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [9]);
+}
+
+#[test]
+fn boxed_implementations_require_a_concrete_target_and_visible_trait() {
+    let r=Repo::new("mod engine;mod client;mod api;pub struct Model;impl Model{pub fn new()->Box<Self>{Box::new(Self)}}");
+    r.put("src/api.rs", "pub trait Get{fn get(&self);}");
+    r.put(
+        "src/engine.rs",
+        "impl crate::api::Get for crate::Model{fn get(&self){}}",
+    );
+    r.put(
+        "src/client.rs",
+        r#"fn f(d:Box<dyn crate::api::Get>){
+        let x=crate::Model::new();
+        {use crate::api::Get as _; x.get();}
+        x.get();
+        d.get();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [4, 5]);
+    assert_eq!(edge(&v, "client", "engine")["kinds"]["method"], 1);
+}
+
+#[test]
+fn implicit_guard_projection_obeys_write_access() {
+    let r = Repo::new(
+        r#"struct Row;impl Row{fn edit(&mut self){}}
+    fn f(cell:&std::cell::RefCell<Row>){
+        cell.borrow_mut().edit();
+        let guard=cell.borrow_mut();
+        guard.edit();
+        let mut writable=cell.borrow_mut();
+        writable.edit();
+        cell.borrow().edit();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [5, 8]);
+}
+
+#[test]
+fn hidden_trait_and_generic_return_respect_lexical_types() {
+    let r = Repo::new(
+        r#"mod elsewhere{pub trait Sink{fn send(self);}impl Sink for u8{fn send(self){}}}
+    struct Log;impl Log{fn send(&mut self){}}
+    fn score<T>(_:T)->f64{1.0}
+    fn identity<T>(v:T)->T{v}
+    fn f(mut x:Log){
+        x.send();
+        score(0).max(0.0);
+        identity(x).send();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [8]);
+}
+
+#[test]
+fn standard_text_time_and_path_results_are_bounded() {
+    let r = Repo::new(
+        r#"fn f(s:&str, p:&std::path::Path,t:std::time::SystemTime,d:std::time::Duration){
+        s.chars().next().unwrap().is_lowercase();
+        s.split('.').peekable().next().expect("part").to_string();
+        s.repeat(2).as_str();
+        p.strip_prefix(p).unwrap().components().map(|c|c.as_os_str().to_string_lossy().to_ascii_lowercase());
+        p.as_os_str().as_encoded_bytes().len();
+        t.checked_add(d).unwrap().elapsed();
+        s.chars().map(|_|0).next().unwrap().is_lowercase();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [8]);
+}
+
+#[test]
+fn receiver_precedence_can_hide_the_inner_method() {
+    let r = Repo::new(
+        r#"struct Model;
+    impl Model{fn read(&self)->u8{0}fn flush(&mut self)->u8{1}}
+    trait Outer{fn read(&self)->u16{2}}impl Outer for Box<Model>{}
+    mod other{pub trait Alt:Sized{fn flush(self)->u16{2}}impl Alt for crate::Model{}}
+    fn f(x:Box<Model>,mut y:Model){
+        let _:u16=x.read();
+        {#[cfg(target_pointer_width="64")] use crate::other::Alt as _; y.flush();}
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [6, 7]);
+}
+
+#[test]
+fn a_fold_seed_may_coerce_to_a_different_type() {
+    let r = Repo::new(
+        r#"struct Inner;struct Wrapper(Inner);
+    impl std::ops::Deref for Wrapper{type Target=Inner;fn deref(&self)->&Inner{&self.0}}
+    impl Wrapper{fn read(&self)->u8{1}}impl Inner{fn read(&self)->u32{2}}
+    fn f<'a>(xs:&[u8],w:&'a Wrapper)->&'a Inner{
+        xs.iter().fold::<&Inner,_>(w,|acc,_|{
+            let _:u32=acc.read();
+            acc
+        });
+        xs.iter().fold(w,|acc,_|{
+            let _:u32=acc.read();
+            acc
+        })
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [6, 10]);
+}
+
+#[test]
+fn index_fields_and_signed_methods_need_exact_primitives() {
+    let r = Repo::new(
+        r#"struct Row;impl Row{fn read(&self){}}
+    struct Index{key:usize,other:u16}
+    fn f(key:&Index,rows:&[Row],delta:isize,unsigned:usize){
+        rows[key.key].read();
+        rows[key.other].read();
+        delta.unsigned_abs().saturating_add(1);
+        unsigned.unsigned_abs();
+    }"#,
+    );
+    let v = r.read();
+    assert_eq!(method_gaps(&v), [5, 7]);
+}

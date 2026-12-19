@@ -1422,7 +1422,11 @@ impl<'a> Dispatch<'a> {
                     if !method.factory
                         && matches!(
                             self.value(file, &method.owner),
-                            Some(ValueType::Library(Standard::SharedPointer, _, _))
+                            Some(ValueType::Library(
+                                Standard::SharedPointer | Standard::Boxed | Standard::RefMut,
+                                _,
+                                _
+                            ))
                         )
                     {
                         self.pointer_methods.insert((&base[0], &method.name));
@@ -1459,26 +1463,29 @@ impl<'a> Dispatch<'a> {
 
     // Resolve the visible trait independently of the receiver. An unknown
     // import or two distinct traits with this method are both vetoes.
-    fn unique_trait(
+    fn trait_origin(
         &self,
         file: &str,
         source: &Parts,
         mut block: usize,
         name: &str,
-    ) -> Option<&Parts> {
-        let scopes = self.extensions.get(source)?;
+    ) -> Result<Option<&Parts>, ()> {
+        let scopes = self.extensions.get(source);
         let mut selected = None;
         loop {
-            for &(n, ref origin) in scopes.get(&block).into_iter().flatten() {
+            if block != 0 && self.facts[file].blocks[block].uncertain_values {
+                return Err(());
+            }
+            for &(n, ref origin) in scopes.and_then(|s| s.get(&block)).into_iter().flatten() {
                 if n == name {
                     if origin.is_empty() || selected.is_some_and(|k| k != origin) {
-                        return None;
+                        return Err(());
                     }
                     selected = Some(origin);
                 }
             }
             if block == 0 {
-                return selected;
+                return Ok(selected);
             }
             block = self.facts[file].blocks[block].parent;
         }
@@ -1527,7 +1534,8 @@ impl<'a> Dispatch<'a> {
             return None;
         }
         let candidates = self.providers.get(&(ty.key.clone(), name.into()))?;
-        let extension = block.and_then(|b| self.unique_trait(file, source, b, name));
+        let scoped = block.map_or(Ok(None), |b| self.trait_origin(file, source, b, name));
+        let extension = scoped.ok().flatten();
         let mut viable = candidates.iter().filter(|p| {
             if let Some(path) = &p.method.extension {
                 // Inherent methods still compete. Ignore only a different
@@ -1554,6 +1562,9 @@ impl<'a> Dispatch<'a> {
         if !factory
             && method.extension.is_none()
             && self.traits.contains(&key)
+            && (scoped != Ok(None)
+                || self.index.opaque_globs.contains(source)
+                || self.facts[file].uncertain_import)
             && extension.and_then(|k| self.targets.get(k)) != Some(&Targets::RawPointers)
             && (ty.reference
                 || ty.borrow == Borrow::Owned
@@ -1567,9 +1578,10 @@ impl<'a> Dispatch<'a> {
             && method.borrow != Borrow::Owned
             && (matches!(name, "into" | "try_into" | "into_iter")
                 || self.iterator_candidates.contains(&ty.key)
-                    && Standard::SliceIter
-                        .operation(name, arity, true, false)
-                        .is_some())
+                    && (name == "step_by"
+                        || Standard::SliceIter
+                            .operation(name, arity, true, false)
+                            .is_some()))
         {
             return None;
         }
@@ -1792,6 +1804,7 @@ impl<'a> Dispatch<'a> {
             value,
             ValueType::Library(
                 Standard::Integer
+                    | Standard::SignedInteger
                     | Standard::Float
                     | Standard::Float32
                     | Standard::AtomicCount
@@ -1947,8 +1960,24 @@ impl<'a> Dispatch<'a> {
         }
         let (owner, local) = self.local(&key)?;
         let (out, n, access, generic) = self.facts[owner].functions.get(local)?;
-        // A generic return may prove the outer Vec, never a substitution for T.
-        if *generic && (out.dynamic || self.standard(owner, out) != Some(Standard::Vec)) {
+        // A generic parameter is a hole, even if a local type has its name.
+        // The declared outer type and concrete payloads remain useful.
+        if *generic
+            && (out.dynamic
+                || !matches!(
+                    self.standard(owner, out),
+                    Some(
+                        Standard::Vec
+                            | Standard::Option
+                            | Standard::Result
+                            | Standard::String
+                            | Standard::Integer
+                            | Standard::SignedInteger
+                            | Standard::Float
+                            | Standard::Float32
+                    )
+                ))
+        {
             return None;
         }
         if *n != arity || !visible(*access, &key[..key.len() - 1], source) {
@@ -1995,24 +2024,48 @@ impl<'a> Dispatch<'a> {
         Some(ty)
     }
 
-    // Only shared access to a concrete local pointee is modeled. Calling a
-    // method on the smart pointer itself must not select a homonym on T.
+    // Resolve only concrete local pointees. A method on the wrapper
+    // itself must never be redirected to a homonym on the target.
     fn project_pointer(
         &self,
-        target: &str,
+        file: &str,
+        source: &Parts,
         ty: ValueType<'a>,
-        method: Option<&str>,
+        call: Option<(&str, usize)>,
+        mutable: bool,
     ) -> Option<ValueType<'a>> {
         let ValueType::Library(
-            wrapper @ (Standard::SharedPointer | Standard::RefGuard),
-            _,
+            wrapper @ (Standard::SharedPointer
+            | Standard::RefGuard
+            | Standard::Boxed
+            | Standard::RefMut),
+            borrow,
             payload,
         ) = ty
         else {
             return Some(ty);
         };
+        let target = source[0].as_str();
+        let method = call.map(|(name, _)| name);
         if method.is_some_and(|id| self.pointer_methods.contains(&(target, id))) {
             return None;
+        }
+        if wrapper == Standard::Boxed && matches!(method, Some("as_ref" | "as_mut")) {
+            return Some(ty);
+        }
+        if wrapper == Standard::Boxed {
+            if let Some((name, block)) = call {
+                // A default method needs no body in the wrapper impl.
+                // Do not dereference past an applicable blanket implementation.
+                if matches!(name, "source" | "description" | "cause" | "provide") {
+                    return None;
+                }
+                if let Some(key) = self.trait_origin(file, source, block, name).ok()? {
+                    if self.targets.get(key) != Some(&Targets::LocalTypes) {
+                        return None;
+                    }
+                }
+            }
         }
         if method == Some("clone") {
             return (wrapper == Standard::SharedPointer).then_some(ty);
@@ -2028,6 +2081,10 @@ impl<'a> Dispatch<'a> {
             matches!(
                 id,
                 "clone_from"
+                    | "as_mut"
+                    | "deref_mut"
+                    | "into_raw"
+                    | "downcast"
                     | "borrow"
                     | "borrow_mut"
                     | "as_ref"
@@ -2060,11 +2117,25 @@ impl<'a> Dispatch<'a> {
             return None;
         }
         let (owner, item) = payload?.item()?;
-        if method.is_some_and(|id| self.traits.contains(&(target, id))) {
+        if wrapper != Standard::Boxed
+            && method.is_some_and(|id| self.traits.contains(&(target, id)))
+        {
             return None;
         }
-        let t = self.shared_item(owner, item)?;
-        matches!(t, ValueType::Local(_)).then_some(t)
+        let writable = matches!(wrapper, Standard::RefMut | Standard::Boxed)
+            && (borrow == Borrow::Mutable || (borrow == Borrow::Owned && mutable));
+        let access = if writable {
+            Borrow::Mutable
+        } else {
+            Borrow::Shared
+        };
+        let ValueType::Local(t) = self.unpack(Payload::Item(owner, item), access)? else {
+            return None;
+        };
+        if wrapper == Standard::Boxed && self.iterator_candidates.contains(&t.key) {
+            return None;
+        }
+        Some(ValueType::Local(t))
     }
 
     fn unpack(&self, payload: Payload<'a>, access: Borrow) -> Option<ValueType<'a>> {
@@ -2227,7 +2298,9 @@ impl<'a> Dispatch<'a> {
                 && (b == Borrow::Mutable || (b == Borrow::Owned && mutable))
                 && (!clash(name, block)
                     || self
-                        .unique_trait(file, &source, block, name)
+                        .trait_origin(file, &source, block, name)
+                        .ok()
+                        .flatten()
                         .and_then(|k| self.targets.get(k))
                         == Some(&Targets::LocalTypes))
                 && self.standard_trait_in_scope(file, &call.scope, block, "std::io::Write")
@@ -2237,7 +2310,11 @@ impl<'a> Dispatch<'a> {
             let intrinsic =
                 matches!(api, Standard::ConstPtr | Standard::MutPtr) && b == Borrow::Owned;
             if (!intrinsic && clash(name, block))
-                || (api == Standard::Integer && matches!(name, "min" | "max" | "clamp") && !prelude)
+                || (matches!(
+                    api,
+                    Standard::Integer | Standard::SignedInteger | Standard::IndexValue
+                ) && matches!(name, "min" | "max" | "clamp")
+                    && !prelude)
                 || (api == Standard::RefCell
                     && matches!(name, "borrow" | "borrow_mut")
                     && parsed.refs.iter().any(|r| {
@@ -2257,9 +2334,12 @@ impl<'a> Dispatch<'a> {
                             | Standard::Enumerated { .. }
                             | Standard::Peekable
                             | Standard::Boxed
-                    ) || matches!(name, "clone" | "into_iter" | "to_string" | "to_owned")))
+                    ) || matches!(
+                        name,
+                        "clone" | "extend" | "into_iter" | "to_string" | "to_owned"
+                    )))
                 || (self.index.no_std.contains(&source[0])
-                    && matches!(name, "to_string" | "to_owned" | "to_vec"))
+                    && matches!(name, "to_string" | "to_owned" | "to_vec" | "repeat"))
             {
                 return None;
             }
@@ -2307,7 +2387,7 @@ impl<'a> Dispatch<'a> {
         };
         let (ty, mutable, reference) =
             self.walk(file, receiver, &source, &operation, &competing)?;
-        match self.project_pointer(&source[0], ty, Some(&call.name))? {
+        match self.project_pointer(file, &source, ty, Some((&call.name, call.block)), mutable)? {
             ValueType::Local(mut t) => {
                 t.reference = reference;
                 t.mutable = mutable;
@@ -2325,11 +2405,16 @@ impl<'a> Dispatch<'a> {
                 // for a generic, erased, or unsized pointee.
                 if !matches!(
                     self.standard(owner, element)?,
-                    Standard::Integer | Standard::Float | Standard::Float32
+                    Standard::Integer
+                        | Standard::SignedInteger
+                        | Standard::Float
+                        | Standard::Float32
                 ) {
                     return None;
                 }
-                let key = self.unique_trait(file, &source, call.block, &call.name)?;
+                let key = self
+                    .trait_origin(file, &source, call.block, &call.name)
+                    .ok()??;
                 let mut providers = self
                     .raw_providers
                     .get(&(api == Standard::MutPtr, call.name.clone()))?
@@ -2372,10 +2457,10 @@ impl<'a> Dispatch<'a> {
         let scalar = |selector: &'a Selector| match selector {
             Selector::Literal => true,
             Selector::Variable(ty) => self.standard(file, ty) == Some(Standard::Integer),
-            Selector::Enumerated(v) => matches!(
+            Selector::Proven(v) => matches!(
                 self.walk(file, v, source, operation, competing),
                 Some((
-                    ValueType::Library(Standard::EnumeratedIndex, Borrow::Owned, _),
+                    ValueType::Library(Standard::IndexValue, Borrow::Owned, _),
                     _,
                     false
                 ))
@@ -2448,19 +2533,22 @@ impl<'a> Dispatch<'a> {
                         {
                             value
                         }
-                        ValueType::Library(Standard::Integer, Borrow::Owned, _)
-                            if *arity == 1
-                                && matches!(name.as_str(), "from" | "try_from")
-                                && self.index.prelude(
-                                    source,
-                                    if name == "try_from" {
-                                        "TryFrom"
-                                    } else {
-                                        "From"
-                                    },
-                                    &self.packages[&self.index.files[file].0].edition,
-                                )
-                                && !clash(name, receiver.ty.block) =>
+                        ValueType::Library(
+                            Standard::Integer | Standard::SignedInteger,
+                            Borrow::Owned,
+                            _,
+                        ) if *arity == 1
+                            && matches!(name.as_str(), "from" | "try_from")
+                            && self.index.prelude(
+                                source,
+                                if name == "try_from" {
+                                    "TryFrom"
+                                } else {
+                                    "From"
+                                },
+                                &self.packages[&self.index.files[file].0].edition,
+                            )
+                            && !clash(name, receiver.ty.block) =>
                         {
                             let result = if name == "try_from" {
                                 Standard::Result
@@ -2484,7 +2572,14 @@ impl<'a> Dispatch<'a> {
         // Nested calls have their own Call records and are counted once.
         // Walking their signatures here only propagates the receiver type.
         let mut mutable = receiver.constructor.is_some()
-            && matches!(ty, ValueType::Library(Standard::Writer, Borrow::Owned, _));
+            && matches!(
+                ty,
+                ValueType::Library(
+                    Standard::Writer | Standard::Boxed | Standard::RefMut,
+                    Borrow::Owned,
+                    _
+                )
+            );
         // A borrowed projection restricts mutation without turning an owned
         // field into a reference. Only consume an actual reference once.
         let mut reference = *ty.borrow() != Borrow::Owned;
@@ -2497,6 +2592,14 @@ impl<'a> Dispatch<'a> {
                     let ctor = self.lookup(&initial, name, *arity, None, file, source)?;
                     ty = self.returned(initial, ctor)?;
                     reference = *ty.borrow() != Borrow::Owned;
+                }
+                Step::SharedBinding => {
+                    if reference || *ty.borrow() != Borrow::Owned {
+                        return None;
+                    }
+                    *ty.borrow() = Borrow::Shared;
+                    reference = true;
+                    mutable = false;
                 }
                 Step::Bind(binding) => {
                     // A borrowed place (e.g. *x or x.field) can be read into
@@ -2563,7 +2666,12 @@ impl<'a> Dispatch<'a> {
                     mutable = false;
                 }
                 Step::IntegerRange => {
-                    if reference || !matches!(ty, ValueType::Library(Standard::Integer, _, _)) {
+                    if reference
+                        || !matches!(
+                            ty,
+                            ValueType::Library(Standard::Integer | Standard::SignedInteger, _, _)
+                        )
+                    {
                         return None;
                     }
                     ty = ValueType::Library(Standard::Iterator, Borrow::Owned, None);
@@ -2573,7 +2681,10 @@ impl<'a> Dispatch<'a> {
                     if !matches!(
                         ty,
                         ValueType::Library(
-                            Standard::Integer | Standard::Float | Standard::Float32,
+                            Standard::Integer
+                                | Standard::SignedInteger
+                                | Standard::Float
+                                | Standard::Float32,
                             Borrow::Owned,
                             _
                         )
@@ -2616,12 +2727,37 @@ impl<'a> Dispatch<'a> {
                         return None;
                     }
                 }
+                Step::FoldSeed(iterator, block) => {
+                    // The surrounding result can coerce a borrowed seed or
+                    // smart pointer to another receiver type.
+                    if reference
+                        || matches!(
+                            ty,
+                            ValueType::Library(
+                                Standard::Boxed
+                                    | Standard::SharedPointer
+                                    | Standard::RefGuard
+                                    | Standard::RefMut,
+                                _,
+                                _
+                            )
+                        )
+                    {
+                        return None;
+                    }
+                    let (ValueType::Library(api, b, payload), writable, _) =
+                        self.walk(file, iterator, source, operation, competing)?
+                    else {
+                        return None;
+                    };
+                    operation(api, "fold", 2, b, writable, *block, payload)?;
+                }
                 Step::ClosureItem(_, _) | Step::IterItem => {
                     let ValueType::Library(api, b, payload) = ty else {
                         return None;
                     };
                     if let Step::ClosureItem(name, block) = step {
-                        let arity = if matches!(name.as_str(), "map_or" | "map_or_else") {
+                        let arity = if matches!(name.as_str(), "fold" | "map_or" | "map_or_else") {
                             2
                         } else {
                             1
@@ -2641,6 +2777,11 @@ impl<'a> Dispatch<'a> {
                         }
                     }
                     ty = match (api, b) {
+                        (Standard::Iterator | Standard::Peekable, Borrow::Owned)
+                            if matches!(payload, Some(Payload::Builtin(..))) =>
+                        {
+                            self.unpack(payload?, Borrow::Owned)?
+                        }
                         (Standard::MapIter, Borrow::Owned) => {
                             self.unpack(payload?, Borrow::Owned)?
                         }
@@ -2681,11 +2822,24 @@ impl<'a> Dispatch<'a> {
                         Borrow::Owned
                     };
                     ty = match index {
-                        0 => ValueType::Library(Standard::EnumeratedIndex, Borrow::Owned, None),
+                        0 => ValueType::Library(Standard::IndexValue, Borrow::Owned, None),
                         1 => self.unpack(item?, access)?,
                         _ => return None,
                     };
                     reference = *ty.borrow() != Borrow::Owned;
+                }
+                Step::TupleSlot(0 | 1, 2, _)
+                    if matches!(
+                        ty,
+                        ValueType::Library(Standard::SplitSlice, Borrow::Owned, _)
+                    ) =>
+                {
+                    let ValueType::Library(_, _, item) = ty else {
+                        return None;
+                    };
+                    ty = ValueType::Library(Standard::Slice, Borrow::Shared, item);
+                    reference = true;
+                    mutable = false;
                 }
                 Step::TupleSlot(index, len, explicit_mut) => {
                     let ValueType::Library(Standard::Tuple, b, Some(payload)) = ty else {
@@ -2721,7 +2875,7 @@ impl<'a> Dispatch<'a> {
                         *ty.borrow() = b;
                     }
                 }
-                Step::PatternField(_, field) | Step::Field(field) => {
+                Step::IndexField(field) | Step::PatternField(_, field) | Step::Field(field) => {
                     if let Step::PatternField(path, _) = step {
                         let ValueType::Local(parent) = &ty else {
                             return None;
@@ -2733,7 +2887,8 @@ impl<'a> Dispatch<'a> {
                             return None;
                         }
                     }
-                    let ValueType::Local(parent) = self.project_pointer(&source[0], ty, None)?
+                    let ValueType::Local(parent) =
+                        self.project_pointer(file, source, ty, None, mutable)?
                     else {
                         return None;
                     };
@@ -2742,13 +2897,31 @@ impl<'a> Dispatch<'a> {
                     if !visible(*access, &parent.key[..parent.key.len() - 1], source) {
                         return None;
                     }
+                    if matches!(step, Step::IndexField(_)) {
+                        if child.layered
+                            || child.borrow != Borrow::Owned
+                            || self.standard_path(owner, child)? != "usize"
+                        {
+                            return None;
+                        }
+                        ty = ValueType::Library(Standard::IndexValue, Borrow::Owned, None);
+                        reference = false;
+                        mutable = false;
+                        continue;
+                    }
                     ty = self.value(owner, child)?;
                     reference = *ty.borrow() != Borrow::Owned;
                     if parent.borrow == Borrow::Shared || *ty.borrow() == Borrow::Owned {
                         *ty.borrow() = parent.borrow;
                     }
                 }
-                Step::Variant(path, variant, explicit_mut) => {
+                Step::Variant {
+                    owner: path,
+                    name: variant,
+                    index,
+                    len,
+                    mutable: explicit_mut,
+                } => {
                     let ValueType::Local(parent) = ty else {
                         return None;
                     };
@@ -2756,9 +2929,13 @@ impl<'a> Dispatch<'a> {
                         return None;
                     }
                     let (owner, local) = self.local(&parent.key)?;
-                    let out = self.facts[owner]
+                    let slots = self.facts[owner]
                         .variant_fields
                         .get(&(local.to_vec(), variant.clone()))?;
+                    if slots.len() != *len {
+                        return None;
+                    }
+                    let out = slots.get(*index)?.as_ref()?;
                     if out.layered {
                         return None;
                     }
@@ -2806,7 +2983,13 @@ impl<'a> Dispatch<'a> {
                     mutable = false;
                 }
                 Step::Method(name, arity, block, selector) => {
-                    ty = match self.project_pointer(&source[0], ty, Some(name))? {
+                    ty = match self.project_pointer(
+                        file,
+                        source,
+                        ty,
+                        Some((name, *block)),
+                        mutable,
+                    )? {
                         ValueType::Local(mut t) => {
                             t.reference = reference;
                             t.mutable = mutable;
