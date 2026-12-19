@@ -7,10 +7,10 @@ use super::resolve::{dir, join};
 use serde_json::Value;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
-const MAX_EXTENDS_DEPTH: usize = 4;
+pub(super) const MAX_EXTENDS_DEPTH: usize = 4;
 const MAX_CONDITION_DEPTH: usize = 8;
 
-const EXPORT_CONDITIONS: &[&str] = &[
+const ESM_CONDITIONS: &[&str] = &[
     "source",
     "development",
     "bun",
@@ -18,11 +18,33 @@ const EXPORT_CONDITIONS: &[&str] = &[
     "import",
     "module",
     "default",
-    "require",
     "node",
     "browser",
+    "require",
     "types",
 ];
+
+const CJS_CONDITIONS: &[&str] = &[
+    "source",
+    "development",
+    "bun",
+    "typescript",
+    "require",
+    "default",
+    "node",
+    "browser",
+    "import",
+    "module",
+    "types",
+];
+
+fn export_conditions(import_kind: &str) -> &'static [&'static str] {
+    if import_kind == "require" {
+        CJS_CONDITIONS
+    } else {
+        ESM_CONDITIONS
+    }
+}
 
 #[derive(Clone, Debug)]
 struct PathRule {
@@ -153,6 +175,23 @@ pub(super) fn strip_jsonc(input: &str) -> String {
 
 fn parse_jsonc(text: &str) -> Option<Value> {
     serde_json::from_str(&strip_jsonc(text)).ok()
+}
+
+pub(super) fn extract_extends(text: &str) -> Vec<String> {
+    let Some(val) = parse_jsonc(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(ext) = val.get("extends") {
+        if let Some(s) = ext.as_str() {
+            out.push(s.to_owned());
+        } else if let Some(arr) = ext.as_array() {
+            for item in arr.iter().filter_map(Value::as_str) {
+                out.push(item.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn parse_path_rule(pattern: &str, targets: &Value) -> Option<PathRule> {
@@ -392,6 +431,10 @@ fn resolve_effective_tsconfig(
             .base_url
             .clone()
             .unwrap_or_else(|| cfg_dir.to_owned());
+    } else if raw.base_url.is_some() {
+        if let Some(b) = &effective.base_url {
+            effective.paths_base = b.clone();
+        }
     }
 
     visited.remove(path);
@@ -450,11 +493,7 @@ impl JsResolver {
                         .map(ToOwned::to_owned),
                     in_workspace: false,
                 });
-            } else if name == "tsconfig.json"
-                || name == "jsconfig.json"
-                || (name.starts_with("tsconfig.") && name.ends_with(".json"))
-                || (name.starts_with("jsconfig.") && name.ends_with(".json"))
-            {
+            } else if name.ends_with(".json") {
                 if let Some(val) = parse_jsonc(text) {
                     raw_tsconfigs.insert(path.clone(), parse_raw_tsconfig(&val));
                 }
@@ -505,13 +544,23 @@ impl JsResolver {
         &self,
         file: &str,
         spec: &str,
+        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> Result<(), &'static str> {
         if spec.starts_with('#') {
             if let Some(pkg) = self.nearest_package(file) {
                 if let Some(imports) = &pkg.imports {
-                    if self.resolve_subpath_map(pkg, imports, spec, sources, candidates) {
+                    if self.resolve_subpath_map(
+                        file,
+                        pkg,
+                        imports,
+                        spec,
+                        import_kind,
+                        true,
+                        sources,
+                        candidates,
+                    ) {
                         return Ok(());
                     }
                 }
@@ -532,12 +581,7 @@ impl JsResolver {
             }
         }
 
-        // 2. Check workspace and self `package.json` definitions.
-        if self.resolve_package_spec(file, spec, sources, candidates) {
-            return Ok(());
-        }
-
-        // 3. Check nearest tsconfig.json `baseUrl`.
+        // 2. Check nearest tsconfig.json / jsconfig.json `baseUrl` before workspace packages.
         if let Some(ts) = self.nearest_tsconfig(file) {
             if let Some(base_url) = &ts.base_url {
                 if let Some(target) = join(base_url, spec) {
@@ -547,6 +591,11 @@ impl JsResolver {
                     }
                 }
             }
+        }
+
+        // 3. Check workspace and self `package.json` definitions.
+        if self.resolve_package_spec(file, spec, import_kind, sources, candidates) {
+            return Ok(());
         }
 
         Err("package_or_alias")
@@ -646,6 +695,7 @@ impl JsResolver {
         &self,
         file: &str,
         spec: &str,
+        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> bool {
@@ -676,24 +726,39 @@ impl JsResolver {
             let Some(pkg) = self.packages_by_dir.get(pkg_dir) else {
                 continue;
             };
-            self.resolve_in_package(pkg, &subpath, sources, candidates);
+            self.resolve_in_package(file, pkg, &subpath, import_kind, sources, candidates);
         }
         !candidates.is_empty()
     }
 
     fn resolve_in_package<'a>(
         &self,
+        file: &str,
         pkg: &PackageInfo,
         subpath: &str,
+        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) {
         if let Some(exports) = &pkg.exports {
-            self.resolve_exports(pkg, exports, subpath, sources, candidates);
+            self.resolve_exports(
+                file,
+                pkg,
+                exports,
+                subpath,
+                import_kind,
+                sources,
+                candidates,
+            );
             return;
         }
         if subpath == "." {
-            for field in [&pkg.module, &pkg.main, &pkg.types].into_iter().flatten() {
+            let fields = if import_kind == "require" {
+                [&pkg.main, &pkg.module, &pkg.types]
+            } else {
+                [&pkg.module, &pkg.main, &pkg.types]
+            };
+            for field in fields.into_iter().flatten() {
                 self.resolve_pkg_target(pkg, field, sources, candidates);
                 if !candidates.is_empty() {
                     return;
@@ -710,39 +775,75 @@ impl JsResolver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_exports<'a>(
         &self,
+        file: &str,
         pkg: &PackageInfo,
         exports: &Value,
         subpath: &str,
+        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) {
         match exports {
             Value::String(_) | Value::Array(_) => {
                 if subpath == "." {
-                    self.resolve_condition_value(pkg, exports, None, sources, candidates, 0);
+                    self.resolve_condition_value(
+                        file,
+                        pkg,
+                        exports,
+                        None,
+                        import_kind,
+                        false,
+                        sources,
+                        candidates,
+                        0,
+                    );
                 }
             }
             Value::Object(map) => {
                 let is_subpath_map = map.keys().any(|k| k.starts_with('.'));
                 if !is_subpath_map {
                     if subpath == "." {
-                        self.resolve_condition_value(pkg, exports, None, sources, candidates, 0);
+                        self.resolve_condition_value(
+                            file,
+                            pkg,
+                            exports,
+                            None,
+                            import_kind,
+                            false,
+                            sources,
+                            candidates,
+                            0,
+                        );
                     }
                     return;
                 }
-                self.resolve_subpath_map(pkg, exports, subpath, sources, candidates);
+                self.resolve_subpath_map(
+                    file,
+                    pkg,
+                    exports,
+                    subpath,
+                    import_kind,
+                    false,
+                    sources,
+                    candidates,
+                );
             }
             _ => (),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_subpath_map<'a>(
         &self,
+        file: &str,
         pkg: &PackageInfo,
         map_val: &Value,
         subpath: &str,
+        import_kind: &str,
+        allow_package_targets: bool,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> bool {
@@ -753,7 +854,17 @@ impl JsResolver {
             if exact.is_null() {
                 return false;
             }
-            self.resolve_condition_value(pkg, exact, None, sources, candidates, 0);
+            self.resolve_condition_value(
+                file,
+                pkg,
+                exact,
+                None,
+                import_kind,
+                allow_package_targets,
+                sources,
+                candidates,
+                0,
+            );
             return !candidates.is_empty();
         }
 
@@ -797,15 +908,29 @@ impl JsResolver {
         if target_val.is_null() {
             return false;
         }
-        self.resolve_condition_value(pkg, target_val, Some(&matched), sources, candidates, 0);
+        self.resolve_condition_value(
+            file,
+            pkg,
+            target_val,
+            Some(&matched),
+            import_kind,
+            allow_package_targets,
+            sources,
+            candidates,
+            0,
+        );
         !candidates.is_empty()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_condition_value<'a>(
         &self,
+        file: &str,
         pkg: &PackageInfo,
         val: &Value,
         matched: Option<&str>,
+        import_kind: &str,
+        allow_package_targets: bool,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
         depth: usize,
@@ -820,6 +945,16 @@ impl JsResolver {
                     Some(tail) if s.ends_with('/') => format!("{s}{tail}"),
                     _ => s.clone(),
                 };
+                if allow_package_targets && !target.starts_with("./") {
+                    if !target.starts_with("../")
+                        && !target.starts_with('/')
+                        && !target.starts_with('#')
+                        && !target.is_empty()
+                    {
+                        self.resolve_package_spec(file, &target, import_kind, sources, candidates);
+                    }
+                    return;
+                }
                 self.resolve_pkg_target(pkg, &target, sources, candidates);
                 if candidates.is_empty() {
                     if let Some(stem) = matched {
@@ -835,9 +970,12 @@ impl JsResolver {
             Value::Array(arr) => {
                 for item in arr {
                     self.resolve_condition_value(
+                        file,
                         pkg,
                         item,
                         matched,
+                        import_kind,
+                        allow_package_targets,
                         sources,
                         candidates,
                         depth + 1,
@@ -848,12 +986,16 @@ impl JsResolver {
                 }
             }
             Value::Object(obj) => {
-                for cond in EXPORT_CONDITIONS {
+                let conditions = export_conditions(import_kind);
+                for cond in conditions {
                     if let Some(sub) = obj.get(*cond) {
                         self.resolve_condition_value(
+                            file,
                             pkg,
                             sub,
                             matched,
+                            import_kind,
+                            allow_package_targets,
                             sources,
                             candidates,
                             depth + 1,
@@ -864,11 +1006,14 @@ impl JsResolver {
                     }
                 }
                 for (k, sub) in obj {
-                    if !EXPORT_CONDITIONS.contains(&k.as_str()) {
+                    if !conditions.contains(&k.as_str()) {
                         self.resolve_condition_value(
+                            file,
                             pkg,
                             sub,
                             matched,
+                            import_kind,
+                            allow_package_targets,
                             sources,
                             candidates,
                             depth + 1,

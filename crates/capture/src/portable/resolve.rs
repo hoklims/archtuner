@@ -102,7 +102,7 @@ impl<'a> Index<'a> {
                     let target = join(parent, spec).ok_or("invalid_relative_path")?;
                     resolve_ts_target(&target, sources, &mut candidates);
                 } else {
-                    js.resolve(file, spec, sources, &mut candidates)?;
+                    js.resolve(file, spec, import.kind, sources, &mut candidates)?;
                 }
             }
             "python" => {
