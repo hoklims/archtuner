@@ -182,9 +182,19 @@ fn input(path: &str) -> bool {
         || arch_capture::portable::accepts_path(path)
 }
 
-fn entries(tree: &str) -> R<Vec<(&str, &str)>> {
+fn reject_symlink(path: &str) -> bool {
+    path == ".archtuner" || path.starts_with(".archtuner/") || input(path)
+}
+
+struct TreeEntries<'a> {
+    files: Vec<(&'a str, &'a str)>,
+    skipped_symlinks: usize,
+}
+
+fn entries(tree: &str) -> R<TreeEntries<'_>> {
     let mut files = Vec::new();
     let mut seen = BTreeMap::new();
+    let mut skipped_symlinks = 0usize;
     for record in tree.split_terminator('\0') {
         let (header, path) = record.split_once('\t').ok_or("invalid Git tree")?;
         validate_path(path)?;
@@ -192,7 +202,13 @@ fn entries(tree: &str) -> R<Vec<(&str, &str)>> {
             Some(("100644" | "100755", rest)) => {
                 oid(rest.strip_prefix("blob ").ok_or("expected Git blob")?)?
             }
-            Some(("120000", _)) => return Err(format!("Git symlink not supported: {path}")),
+            Some(("120000", _)) => {
+                if reject_symlink(path) {
+                    return Err(format!("Git symlink not supported: {path}"));
+                }
+                skipped_symlinks += 1;
+                continue;
+            }
             Some(("160000", _)) => return Err(format!("Git submodule not supported: {path}")),
             _ => return Err("unsupported Git tree entry".into()),
         };
@@ -213,7 +229,10 @@ fn entries(tree: &str) -> R<Vec<(&str, &str)>> {
         }
         files.push((id, path));
     }
-    Ok(files)
+    Ok(TreeEntries {
+        files,
+        skipped_symlinks,
+    })
 }
 
 fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)]) -> R<()> {
@@ -249,13 +268,18 @@ fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)]) -> R<()>
     Ok(())
 }
 
-pub(crate) fn materialize(repo: &Path, sha: &str) -> R<TempDir> {
+pub(crate) struct Materialized {
+    pub(crate) dir: TempDir,
+    pub(crate) skipped_symlinks: usize,
+}
+
+pub(crate) fn materialize(repo: &Path, sha: &str) -> R<Materialized> {
     let tree = output(
         repo,
         &["ls-tree", "-rz", "--full-tree", oid(sha)?, "--"],
         "cannot list Git tree",
     )?;
-    let files = entries(&tree)?;
+    let parsed = entries(&tree)?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -268,9 +292,12 @@ pub(crate) fn materialize(repo: &Path, sha: &str) -> R<TempDir> {
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| format!("start git cat-file: {e}"))?;
-    let result = stream_blobs(&mut child, dir.path(), &files);
+    let result = stream_blobs(&mut child, dir.path(), &parsed.files);
     finish(child, result, "git cat-file failed")?;
-    Ok(dir)
+    Ok(Materialized {
+        dir,
+        skipped_symlinks: parsed.skipped_symlinks,
+    })
 }
 
 pub(crate) type Change = (String, Option<String>, String);
@@ -313,6 +340,7 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
             (None, true) => continue,
             (None, false) if old.is_some() => ("A", None, path),
             (None, false) if matches!(status, "A" | "D" | "M") => (status, None, path),
+            (None, false) if status == "T" && !reject_symlink(path) => continue,
             _ => return Err(format!("unsupported Git change {status}: {path}")),
         };
         if result.len() == MAX_FILES {
@@ -378,6 +406,31 @@ mod tests {
             "photo.jpg",
         ] {
             assert!(!input(file), "{file}");
+        }
+    }
+
+    #[test]
+    fn git_tree_skips_non_source_symlinks_and_rejects_source_or_config_symlinks() {
+        let id = "b".repeat(40);
+        let tree = format!(
+            "120000 blob {id}\t.claude/rules\x00120000 blob {id}\t.claude/skills\x00120000 blob {id}\tdocs/README.md\x00100644 blob {id}\tsrc/app.ts\0"
+        );
+        let parsed = entries(&tree).unwrap();
+        assert_eq!(parsed.skipped_symlinks, 3);
+        assert_eq!(parsed.files, vec![(id.as_str(), "src/app.ts")]);
+
+        for rejected in [
+            "a.rs",
+            "src/app.ts",
+            "package.json",
+            "tsconfig.json",
+            ".archtuner",
+            ".archtuner/policy.json",
+        ] {
+            assert!(
+                entries(&format!("120000 blob {id}\t{rejected}\0")).is_err(),
+                "expected symlink at {rejected} to fail closed"
+            );
         }
     }
 }

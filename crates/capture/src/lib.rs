@@ -92,19 +92,36 @@ pub fn capture(root: &Path) -> Result<Value, String> {
     CaptureCache::default().capture(root)
 }
 
+pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Value, String> {
+    CaptureCache::default().capture_with_excludes(root, exclude_paths)
+}
+
 /// Independent syntax projection. Never reuse neutral cache entries here.
 pub fn capture_for_target_os(root: &Path, target_os: &str) -> Result<Value, String> {
-    CaptureCache::default().capture_profile(root, Some(target_os))
+    CaptureCache::default().capture_profile(root, Some(target_os), &[])
 }
 
 impl CaptureCache {
     /// Le cache garde les faits locaux indexés par empreinte et options.
     /// La résolution globale est reconstruite pour chaque instantané.
     pub fn capture(&mut self, root: &Path) -> Result<Value, String> {
-        self.capture_profile(root, None)
+        self.capture_profile(root, None, &[])
     }
 
-    fn capture_profile(&mut self, root: &Path, target_os: Option<&str>) -> Result<Value, String> {
+    pub fn capture_with_excludes(
+        &mut self,
+        root: &Path,
+        exclude_paths: &[String],
+    ) -> Result<Value, String> {
+        self.capture_profile(root, None, exclude_paths)
+    }
+
+    fn capture_profile(
+        &mut self,
+        root: &Path,
+        target_os: Option<&str>,
+        exclude_paths: &[String],
+    ) -> Result<Value, String> {
         if !root
             .join("Cargo.toml")
             .try_exists()
@@ -112,7 +129,7 @@ impl CaptureCache {
         {
             self.parsed_files = 0;
             self.reused_files = 0;
-            return portable::capture(root);
+            return portable::capture_with_excludes(root, exclude_paths);
         }
         let mut inv = Inventory::default();
         inv.walk(root, root)?;

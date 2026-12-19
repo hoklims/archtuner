@@ -27,6 +27,14 @@ pub fn relative(s: &str) -> bool {
         && !s.contains([':', '\\', '\0'])
         && s.split('/').all(|c| !matches!(c, "" | "." | ".."))
 }
+pub fn exclude_pattern(s: &str) -> bool {
+    let trimmed = s.strip_suffix('/').unwrap_or(s);
+    !trimmed.is_empty()
+        && s.len() <= 180
+        && !s.contains([':', '\\', '\0'])
+        && !s.chars().any(char::is_control)
+        && trimmed.split('/').all(|c| !matches!(c, "" | "." | ".."))
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metric {
@@ -72,6 +80,8 @@ pub struct Policy {
     pub metrics: Vec<Metric>,
     pub rules: Vec<Rule>,
     pub execution: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_paths: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +273,9 @@ impl Config {
             || p.rules.len() > 100
         {
             return Err("INVALID_POLICY: profile or limits".into());
+        }
+        if p.exclude_paths.len() > 256 || p.exclude_paths.iter().any(|pat| !exclude_pattern(pat)) {
+            return Err("INVALID_POLICY: exclude_paths".into());
         }
         ids.clear();
         let mut weights = 0u32;

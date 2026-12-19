@@ -715,3 +715,103 @@ fn incompatible_flags_and_missing_revisions_are_errors() {
         assert!(!output.stderr.is_empty());
     }
 }
+
+fn stage_git_symlink(root: &Path, path: &str, target: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(target.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let oid = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{oid},{path}"),
+        ],
+    );
+}
+
+#[test]
+fn pr_and_diff_tolerate_non_source_git_symlinks_without_following_them() {
+    let dir = tempdir().unwrap();
+    let r = dir.path();
+    git(r, &["init", "--template=", "-q", "-b", "main"]);
+    fs::create_dir_all(r.join("packages/core/src")).unwrap();
+    fs::create_dir_all(r.join("packages/service/src")).unwrap();
+    fs::write(
+        r.join("package.json"),
+        r#"{"name":"acme","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        r.join("packages/core/package.json"),
+        r#"{"name":"@acme/core","exports":{".":"./src/index.ts"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        r.join("packages/service/package.json"),
+        r#"{"name":"@acme/service","exports":{".":"./src/index.ts"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        r.join("packages/core/src/index.ts"),
+        "export const core = 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        r.join("packages/service/src/index.ts"),
+        "import { core } from '@acme/core';\nexport const service = core;\n",
+    )
+    .unwrap();
+    git(r, &["add", "-A"]);
+    stage_git_symlink(r, ".claude/rules", "../outside-untrusted");
+    stage_git_symlink(r, ".claude/skills", "../outside-skills");
+    git(r, &["commit", "-qm", "base with non-source symlinks"]);
+    let base = git(r, &["rev-parse", "HEAD"]);
+
+    git(r, &["switch", "-qc", "topic", &base]);
+    fs::write(
+        r.join("packages/core/src/index.ts"),
+        "import { service } from '@acme/service';\nexport const core = service;\n",
+    )
+    .unwrap();
+    git(r, &["add", "packages/core/src/index.ts"]);
+    git(r, &["commit", "-qm", "introduce cross-package cycle"]);
+
+    let pr = report(run(r, "pr", "main", "topic", &["--json"]), 0);
+    assert_eq!(pr["status"], "regression");
+    assert_eq!(
+        pr["cycles"]["added"],
+        json!([[
+            "packages/core/src/index.ts",
+            "packages/service/src/index.ts"
+        ]])
+    );
+    assert!(
+        pr["head"]["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "skipped_non_source_symlinks")
+    );
+    assert!(!pr.to_string().contains("outside-untrusted"));
+
+    let direct = diff(r, "main", "topic");
+    assert_eq!(direct["status"], "regression");
+    assert_eq!(direct["cycles"]["added"], pr["cycles"]["added"]);
+}

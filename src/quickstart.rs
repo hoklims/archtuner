@@ -276,6 +276,11 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
         }
         if report["strict"] == true && report["check_passed"] == true {
             println!("Strict check passed.");
+        } else if op == "scan"
+            && report["check_status"] == "indeterminate"
+            && let Some(why) = report["reason"].as_str()
+        {
+            println!("Warning: {why}");
         }
         if let Some(out) = args.path("--out") {
             println!("Open {}", out.join("architecture.html").display())
@@ -343,12 +348,17 @@ pub(super) fn capture(args: &Args, max: usize, at: u64) -> R<(J, J)> {
     let opts = args.options()?;
     let cfg = opts.config()?;
     let raw = if args.0.contains_key("--portable") {
-        arch_capture::portable::capture(&opts.root)
+        arch_capture::portable::capture_with_excludes(&opts.root, &cfg.p.exclude_paths)
     } else {
-        arch_capture::capture(&opts.root)
-    }.map_err(|e| if e == "PORTABLE_NO_SUPPORTED_SOURCE" {
-        format!("{e}: no supported production sources. Try a subdirectory or import a module graph with 'simulate --graph FILE'.")
-    } else { e })?;
+        arch_capture::capture_with_excludes(&opts.root, &cfg.p.exclude_paths)
+    }
+    .map_err(|e| {
+        if e == "PORTABLE_NO_SUPPORTED_SOURCE" {
+            format!("{e}: no supported production sources. Try a subdirectory or import a module graph with 'simulate --graph FILE'.")
+        } else {
+            e
+        }
+    })?;
     let mut report = summarize(&raw, &cfg, max, args.0.contains_key("--strict"), at)?;
     report["settings"] = opts.settings_info(&cfg);
     report["engine"] = json!(arch_engine::build_id());
@@ -447,6 +457,11 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
     summary["metrics"] = eval.details["metrics"].clone();
     summary["rules"] = eval.details["rules"].clone();
     summary["score"] = eval.score;
+    let unresolved_imports = coverage["unresolved_imports"].as_u64().unwrap_or(0);
+    let empty_unresolved_portable = coverage["profile"] == "portable-static-v1"
+        && g.nodes.len() > 1
+        && g.edges.is_empty()
+        && unresolved_imports > 0;
     // Keep a certain violation visible even if other evidence is missing.
     let (status, reason) = if summary["score"]["hard"] == "fail" {
         ("fail", Some("failed or unknown hard rule"))
@@ -465,6 +480,11 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
         .is_none_or(|v| v > (max * 100) as u64)
     {
         ("fail", Some("drift exceeds threshold"))
+    } else if empty_unresolved_portable {
+        (
+            "indeterminate",
+            Some("no local imports resolved across multiple modules; drift=0 is unverified"),
+        )
     } else {
         ("pass", None)
     };

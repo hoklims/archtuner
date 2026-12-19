@@ -294,3 +294,93 @@ fn init_rejects_linked_settings() {
     run(local.path(), &["init"], false);
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn portable_zero_edge_unresolved_guard_prevents_false_green() {
+    let t = tempdir().unwrap();
+    let r = t.path();
+    fs::create_dir(r.join("src")).unwrap();
+    fs::write(
+        r.join("src/a.ts"),
+        "import { b } from '@unconfigured/b';\nexport const a = b;\n",
+    )
+    .unwrap();
+    fs::write(r.join("src/b.ts"), "export const b = 1;\n").unwrap();
+
+    // `scan` succeeds (exit 0) but must not claim check_passed=true on an empty unresolved graph.
+    let scan_out = run(r, &["scan", "--json"], true);
+    let s: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(s["modules"], 2);
+    assert_eq!(s["edges"], 0);
+    assert_eq!(s["unresolved_imports"], 1);
+    assert_eq!(s["check_status"], "indeterminate");
+    assert_eq!(s["check_passed"], false);
+    assert!(
+        s["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no local imports resolved")
+    );
+
+    // `check` must exit nonzero with indeterminate verdict instead of false green.
+    let check_out = run(r, &["check", "--json"], false);
+    let c: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(c["check_status"], "indeterminate");
+    assert_eq!(c["check_passed"], false);
+
+    // Adding tsconfig paths resolves the local edge and allows non-strict check to pass.
+    fs::write(
+        r.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"@unconfigured/*":["src/*"]}}}"#,
+    )
+    .unwrap();
+    let resolved_out = run(r, &["check", "--json"], true);
+    let ok: Value = serde_json::from_slice(&resolved_out.stdout).unwrap();
+    assert_eq!(ok["edges"], 1);
+    assert_eq!(ok["unresolved_imports"], 0);
+    assert_eq!(ok["check_status"], "pass");
+    assert_eq!(ok["check_passed"], true);
+}
+
+#[test]
+fn portable_token_limit_resilience_and_policy_exclude_paths() {
+    let t = tempdir().unwrap();
+    let r = t.path();
+    fs::create_dir(r.join("src")).unwrap();
+    fs::create_dir(r.join("docs")).unwrap();
+    fs::write(
+        r.join("src/a.ts"),
+        "import { b } from './b.js';\nexport const a = b;\n",
+    )
+    .unwrap();
+    fs::write(r.join("src/b.ts"), "export const b = 1;\n").unwrap();
+    fs::write(r.join("docs/bundle.js"), "x;".repeat(100_005)).unwrap();
+
+    // Scan succeeds gracefully even with an oversized token file, recording the limitation.
+    let scan_out = run(r, &["scan", "--json"], true);
+    let s: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(s["modules"], 2);
+    assert_eq!(s["edges"], 1);
+    assert_eq!(s["unresolved_imports"], 1);
+    assert_eq!(s["import_issues"][0]["reason"], "token_limit_exceeded");
+
+    // Strict check still fails closed because capture is incomplete.
+    let strict_out = run(r, &["check", "--strict", "--json"], false);
+    let st: Value = serde_json::from_slice(&strict_out.stdout).unwrap();
+    assert_eq!(st["check_status"], "indeterminate");
+    assert_eq!(st["check_passed"], false);
+
+    // Configuring exclude_paths in .archtuner/policy.json skips docs/ cleanly.
+    run(r, &["init"], true);
+    let mut policy: Value =
+        serde_json::from_str(&fs::read_to_string(r.join(".archtuner/policy.json")).unwrap())
+            .unwrap();
+    policy["exclude_paths"] = serde_json::json!(["docs/"]);
+    fs::write(r.join(".archtuner/policy.json"), policy.to_string()).unwrap();
+
+    let clean_out = run(r, &["scan", "--json"], true);
+    let clean: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(clean["modules"], 2);
+    assert_eq!(clean["edges"], 1);
+    assert_eq!(clean["unresolved_imports"], 0);
+}

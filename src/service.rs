@@ -164,7 +164,7 @@ impl Service {
         self.cache
             .lock()
             .map_err(|_| "CAPTURE_FAILURE")?
-            .capture(&self.opts.root)
+            .capture_with_excludes(&self.opts.root, &self.config.p.exclude_paths)
     }
     fn live(&self, sid: &J) -> R<J> {
         self.current_policy()?;
