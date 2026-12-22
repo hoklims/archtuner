@@ -686,3 +686,28 @@ fn portable_ts_extends_arbitrary_named_json_configs() {
     assert!(v["files"]["config/ts-base.json"].is_string());
     assert!(v["files"]["config/shared/defaults.json"].is_string());
 }
+
+#[test]
+fn portable_excluded_directory_glob_also_hides_referenced_configs() {
+    let tree = Tree::new(&[
+        ("tsconfig.json", r#"{"extends":"./config/base.json"}"#),
+        (
+            "config/base.json",
+            r#"{"compilerOptions":{"paths":{"@lib/*":["../src/lib/*"]}}}"#,
+        ),
+        ("src/lib/a.ts", "export const a = 1;"),
+        (
+            "src/main.ts",
+            "import { a } from '@lib/a';\nexport const b = a;",
+        ),
+    ]);
+    edge(&tree.read(), "src/main.ts", "src/lib/a.ts");
+
+    // The literal form and both globs name the directory, never the file itself.
+    for pattern in ["config", "**/config", "conf*"] {
+        let v = capture_with_excludes(&tree.0, &[pattern.into()]).unwrap();
+        assert!(v["files"]["config/base.json"].is_null(), "{pattern}");
+        assert_eq!(v["graph"]["edges"], serde_json::json!([]), "{pattern}");
+        assert_eq!(v["coverage"]["unresolved_imports"], 1, "{pattern}");
+    }
+}

@@ -815,3 +815,64 @@ fn pr_and_diff_tolerate_non_source_git_symlinks_without_following_them() {
     assert_eq!(direct["status"], "regression");
     assert_eq!(direct["cycles"]["added"], pr["cycles"]["added"]);
 }
+
+#[test]
+fn revisions_follow_referenced_configs_like_a_working_directory_scan() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "--template=", "-q", "-b", "main"]);
+    for part in ["config/shared", "src/one", "src/two", "data"] {
+        fs::create_dir_all(root.join(part)).unwrap();
+    }
+    let paths = |dir: &str| {
+        format!(r#"{{"compilerOptions":{{"paths":{{"@lib/*":["../../src/{dir}/*"]}}}}}}"#)
+    };
+    for (path, text) in [
+        ("tsconfig.json", r#"{"extends":"./config/base.json"}"#),
+        ("config/base.json", r#"{"extends":"./shared/defaults"}"#),
+        ("src/one/a.ts", "export const a = 1;\n"),
+        ("src/two/a.ts", "export const a = 2;\n"),
+        (
+            "src/main.ts",
+            "import { a } from '@lib/a';\nexport const b = a;\n",
+        ),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+    }
+    let defaults = root.join("config/shared/defaults.json");
+    fs::write(&defaults, paths("one")).unwrap();
+    // JSON that no config references must stay out, even above the per-file limit.
+    fs::write(root.join("data/large.json"), " ".repeat(5 * 1024 * 1024)).unwrap();
+    let base = commit(root, "base");
+    fs::write(&defaults, paths("two")).unwrap();
+    let head = commit(root, "only the inherited config changes");
+
+    let v = diff(root, &base, &head);
+    let scan = Command::new(env!("CARGO_BIN_EXE_archtuner"))
+        .args(["scan", root.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let scan = report(scan, 0);
+    assert_eq!(scan["edges"], 1);
+    for field in ["edges", "unresolved_imports", "source_id"] {
+        assert_eq!(v["head"][field], scan[field], "{field}");
+    }
+    assert_eq!(v["base"]["unresolved_imports"], 0);
+    let targets = |kind: &str| {
+        v["edges"][kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["from"].clone(), e["to"].clone()))
+            .collect::<Vec<_>>()
+    };
+    // The portable profile is advisory, so a vanished link is never a confirmed removal.
+    assert_eq!(
+        targets("uncertain"),
+        [(json!("src/main.ts"), json!("src/one/a.ts"))]
+    );
+    assert_eq!(
+        targets("added"),
+        [(json!("src/main.ts"), json!("src/two/a.ts"))]
+    );
+}
