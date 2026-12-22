@@ -3,7 +3,7 @@
 //! Never executes code or reads outside the inventoried tree.
 
 use super::lex::Lang;
-use super::resolve::{dir, join};
+use super::paths::{dir, join};
 use serde_json::Value;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
