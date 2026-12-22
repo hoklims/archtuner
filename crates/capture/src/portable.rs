@@ -13,6 +13,7 @@ use std::path::Path;
 mod extract;
 mod js_config;
 mod lex;
+mod paths;
 mod resolve;
 #[cfg(test)]
 mod tests;
@@ -140,11 +141,11 @@ pub fn extends_candidates<'a>(
     path: &'a str,
     text: &str,
 ) -> impl Iterator<Item = Vec<String>> + use<'a> {
-    let base = resolve::dir(path);
+    let base = paths::dir(path);
     js_config::extract_extends(text)
         .into_iter()
         .filter(|spec| spec.starts_with("./") || spec.starts_with("../"))
-        .filter_map(move |spec| resolve::join(base, &spec))
+        .filter_map(move |spec| paths::join(base, &spec))
         .map(|target| {
             if target.ends_with(".json") {
                 vec![target]
@@ -339,7 +340,7 @@ impl Inventory {
                         if words.next() == Some("module") {
                             if let Some(module) = words.next() {
                                 self.go_roots.insert(
-                                    resolve::dir(&relative).into(),
+                                    paths::dir(&relative).into(),
                                     module.trim_matches('"').into(),
                                 );
                             }
