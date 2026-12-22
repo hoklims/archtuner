@@ -22,6 +22,9 @@ IDENTITY = {
     for role in ("AUTHOR", "COMMITTER")
     for field, value in (("NAME", "test"), ("EMAIL", "test@example.invalid"))
 }
+# Under a Git hook these would redirect the fixtures to the real repository.
+for key in [key for key in os.environ if key.startswith("GIT_")]:
+    del os.environ[key]
 
 
 def load(root):
@@ -70,14 +73,19 @@ class CampaignTrust(unittest.TestCase):
         self.git(root, "add", "-A")
         self.git(root, "commit", "-q", "-m", "test: fixture")
 
-    def launch(self, root, *argv):
-        """Run main() with a stand-in for assertledger; return (exit code, output, verify calls)."""
+    def launch(self, root, *argv, verdict=0):
+        """Run main() with a stand-in for assertledger; return (exit code, output, verify calls).
+
+        A non-zero verdict stands for a refusal, which writes no manifest.
+        """
         module, real_run, calls = load(root), subprocess.run, []
 
         def run(cmd, *args, **kwargs):
             if cmd[0] != "assertledger":
                 return real_run(cmd, *args, **kwargs)
             calls.append(json.loads(pathlib.Path(cmd[2]).read_text(encoding="utf-8")))
+            if verdict:
+                return subprocess.CompletedProcess(cmd, verdict)
             pathlib.Path(cmd[cmd.index("--out") + 1]).write_text("{}", encoding="utf-8")
             pathlib.Path(cmd[cmd.index("--report-html") + 1]).write_text("", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0)
@@ -103,6 +111,14 @@ class CampaignTrust(unittest.TestCase):
         self.assertIn(expected, output)
         self.assertEqual(calls, [])
         self.assertFalse((root / ".assertledger/campaign-request.json").exists())
+
+    def test_a_refused_run_does_not_report_the_previous_manifest(self):
+        root = self.repo()
+        self.assertEqual(self.launch(root, "--target", "capture")[0], 0)
+        code, output, calls = self.launch(root, "--target", "search", verdict=5)
+        self.assertEqual((code, len(calls)), (5, 1), output)
+        self.assertNotIn("Manifest saved", output)
+        self.assertIn("did not write", output)
 
     def test_changes_that_head_does_not_contain_are_refused(self):
         source = "crates/search/src/assignment.rs"

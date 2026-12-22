@@ -783,6 +783,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     env = os.environ.copy()
     env["ASSERTLEDGER_CONCURRENCY"] = str(max(1, args.concurrency))
+    # A refused run writes nothing: never read back the result of an earlier one.
+    for stale in (manifest_path, report_path):
+        stale.unlink(missing_ok=True)
     started = time.monotonic()
     proc = subprocess.run(cmd, env=env, text=True, encoding="utf-8")
     elapsed = time.monotonic() - started
