@@ -1,4 +1,4 @@
-ArchTuner 0.18.0
+ArchTuner 0.19.0
 Third-party notices for the five native release targets
 
 The following notices cover normal and build dependencies in Cargo.lock.
