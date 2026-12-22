@@ -116,6 +116,42 @@ pub fn accepts_path(path: &str) -> bool {
     !path.split('/').any(skip) && (language(name).is_some() || manifest(name))
 }
 
+/// Longest chain of `extends` followed from a `tsconfig` or `jsconfig` file.
+pub const MAX_EXTENDS_DEPTH: usize = 4;
+
+/// Whether a config with an arbitrary name may be read once another one extends it.
+pub fn accepts_referenced_config(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    !path.split('/').any(skip)
+        && path.ends_with(".json")
+        && path.rsplit('/').next() != Some("package.json")
+}
+
+/// Whether capture starts following `extends` from this file.
+pub fn is_extends_root(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    name != "package.json" && is_js_config_manifest(&name)
+}
+
+/// Candidate files for each relative `extends` entry, in lookup order.
+pub fn extends_candidates(path: &str, text: &str) -> Vec<Vec<String>> {
+    let base = resolve::dir(path);
+    js_config::extract_extends(text)
+        .iter()
+        .filter(|spec| spec.starts_with("./") || spec.starts_with("../"))
+        .filter_map(|spec| resolve::join(base, spec))
+        .map(|target| {
+            if target.ends_with(".json") {
+                vec![target]
+            } else if target.is_empty() {
+                vec![".json".to_owned(), "tsconfig.json".to_owned()]
+            } else {
+                vec![format!("{target}.json"), format!("{target}/tsconfig.json")]
+            }
+        })
+        .collect()
+}
+
 fn test_file(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or("");
@@ -195,7 +231,10 @@ fn path_excluded(rel: &str, patterns: &[String]) -> bool {
             }
         } else {
             let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
-            if js_config::glob_match_segments(&pat_segs, &rel_segs) {
+            // As with a literal pattern, excluding a directory covers its contents.
+            if (1..=rel_segs.len())
+                .any(|n| js_config::glob_match_segments(&pat_segs, &rel_segs[..n]))
+            {
                 return true;
             }
         }
@@ -329,12 +368,8 @@ impl Inventory {
             return Ok(true);
         }
         let lower = rel.to_ascii_lowercase();
-        let file_name = lower.rsplit('/').next().unwrap_or("");
-        if !file_name.ends_with(".json") || file_name == "package.json" {
-            return Ok(false);
-        }
         if rel.split('/').count() > 97
-            || lower.split('/').any(skip)
+            || !accepts_referenced_config(rel)
             || path_excluded(rel, &self.excludes)
         {
             return Ok(false);
@@ -398,38 +433,19 @@ impl Inventory {
         let mut queue = std::collections::VecDeque::new();
         let mut visited = Set::new();
         for path in self.json_configs.keys() {
-            let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-            if name != "package.json" && visited.insert(path.clone()) {
+            if is_extends_root(path) && visited.insert(path.clone()) {
                 queue.push_back((path.clone(), 0usize));
             }
         }
         while let Some((cfg_path, depth)) = queue.pop_front() {
-            if depth >= js_config::MAX_EXTENDS_DEPTH {
+            if depth >= MAX_EXTENDS_DEPTH {
                 continue;
             }
             let Some(text) = self.json_configs.get(&cfg_path).cloned() else {
                 continue;
             };
-            let base_dir = resolve::dir(&cfg_path);
-            for spec in js_config::extract_extends(&text) {
-                if !spec.starts_with("./") && !spec.starts_with("../") {
-                    continue;
-                }
-                let Some(candidate) = resolve::join(base_dir, &spec) else {
-                    continue;
-                };
-                let mut tries = Vec::new();
-                if candidate.ends_with(".json") {
-                    tries.push(candidate);
-                } else {
-                    tries.push(format!("{candidate}.json"));
-                    tries.push(if candidate.is_empty() {
-                        "tsconfig.json".to_owned()
-                    } else {
-                        format!("{candidate}/tsconfig.json")
-                    });
-                }
-                for target in tries {
+            for candidates in extends_candidates(&cfg_path, &text) {
+                for target in candidates {
                     if self.load_referenced_json_config(root, &target)? {
                         if visited.insert(target.clone()) {
                             queue.push_back((target, depth + 1));

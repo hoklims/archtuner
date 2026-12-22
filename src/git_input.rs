@@ -1,4 +1,5 @@
 //! Read committed blobs directly. No checkout, filters, index updates or lazy fetch.
+use arch_capture::portable;
 use arch_engine::R;
 use std::{
     collections::BTreeMap,
@@ -179,22 +180,73 @@ fn input(path: &str) -> bool {
     ) || (!path.split('/').any(|part| part.starts_with('.'))
         && (path.ends_with(".rs")
             || matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))))
-        || arch_capture::portable::accepts_path(path)
+        || portable::accepts_path(path)
 }
 
 fn reject_symlink(path: &str) -> bool {
     path == ".archtuner" || path.starts_with(".archtuner/") || input(path)
 }
 
+#[derive(Default)]
 struct TreeEntries<'a> {
     files: Vec<(&'a str, &'a str)>,
+    // JSON files read only if a selected config extends them, as path -> blob.
+    configs: BTreeMap<&'a str, &'a str>,
+    seen: BTreeMap<(&'a str, String), &'a str>,
     skipped_symlinks: usize,
 }
 
+impl<'a> TreeEntries<'a> {
+    fn select(&mut self, id: &'a str, path: &'a str) -> R<()> {
+        if self.files.len() == MAX_FILES {
+            return Err("more than 50000 source files in Git revision".into());
+        }
+        // Check directory spelling too: Foo/a.rs and foo/b.rs would merge on Windows.
+        let mut start = 0;
+        for part in path.split('/') {
+            let key = (&path[..start], part.to_lowercase());
+            if self
+                .seen
+                .insert(key, part)
+                .is_some_and(|other| other != part)
+            {
+                return Err("Git paths differ only in case".into());
+            }
+            start += part.len() + 1;
+        }
+        self.files.push((id, path));
+        Ok(())
+    }
+
+    /// Select the configs extended by files already written from index `from`.
+    fn select_extended(&mut self, root: &Path, from: usize) -> R<()> {
+        let mut found = Vec::new();
+        for (_, path) in &self.files[from..] {
+            // After the first pass every new file is itself a referenced config.
+            if from == 0 && !portable::is_extends_root(path) {
+                continue;
+            }
+            let data = fs::read(root.join(path)).map_err(|e| e.to_string())?;
+            let Ok(text) = String::from_utf8(data) else {
+                continue;
+            };
+            found.extend(
+                portable::extends_candidates(path, &text)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        for path in found {
+            if let Some((path, id)) = self.configs.remove_entry(path.as_str()) {
+                self.select(id, path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn entries(tree: &str) -> R<TreeEntries<'_>> {
-    let mut files = Vec::new();
-    let mut seen = BTreeMap::new();
-    let mut skipped_symlinks = 0usize;
+    let mut parsed = TreeEntries::default();
     for record in tree.split_terminator('\0') {
         let (header, path) = record.split_once('\t').ok_or("invalid Git tree")?;
         validate_path(path)?;
@@ -206,39 +258,24 @@ fn entries(tree: &str) -> R<TreeEntries<'_>> {
                 if reject_symlink(path) {
                     return Err(format!("Git symlink not supported: {path}"));
                 }
-                skipped_symlinks += 1;
+                parsed.skipped_symlinks += 1;
                 continue;
             }
             Some(("160000", _)) => return Err(format!("Git submodule not supported: {path}")),
             _ => return Err("unsupported Git tree entry".into()),
         };
-        if !input(path) {
-            continue;
+        if input(path) {
+            parsed.select(id, path)?;
+        } else if !ignored(path) && portable::accepts_referenced_config(path) {
+            parsed.configs.insert(path, id);
         }
-        if files.len() == MAX_FILES {
-            return Err("more than 50000 source files in Git revision".into());
-        }
-        // Check directory spelling too: Foo/a.rs and foo/b.rs would merge on Windows.
-        let mut start = 0;
-        for part in path.split('/') {
-            let key = (&path[..start], part.to_lowercase());
-            if seen.insert(key, part).is_some_and(|other| other != part) {
-                return Err("Git paths differ only in case".into());
-            }
-            start += part.len() + 1;
-        }
-        files.push((id, path));
     }
-    Ok(TreeEntries {
-        files,
-        skipped_symlinks,
-    })
+    Ok(parsed)
 }
 
-fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)]) -> R<()> {
+fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)], total: &mut u64) -> R<()> {
     let mut writer = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let mut total = 0;
     for &(id, path) in files {
         writeln!(writer, "{id}").map_err(|e| e.to_string())?;
         let mut line = String::new();
@@ -249,10 +286,10 @@ fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)]) -> R<()>
             .and_then(|s| s.strip_prefix(" blob "))
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or("missing or malformed Git blob")?;
-        if size > MAX_FILE || total + size > MAX_INPUT {
+        if size > MAX_FILE || *total + size > MAX_INPUT {
             return Err("Git input exceeds 4 MiB per file or 256 MiB total".into());
         }
-        total += size;
+        *total += size;
         let dest = root.join(path);
         fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
         let mut file =
@@ -279,7 +316,7 @@ pub(crate) fn materialize(repo: &Path, sha: &str) -> R<Materialized> {
         &["ls-tree", "-rz", "--full-tree", oid(sha)?, "--"],
         "cannot list Git tree",
     )?;
-    let parsed = entries(&tree)?;
+    let mut parsed = entries(&tree)?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -287,13 +324,26 @@ pub(crate) fn materialize(repo: &Path, sha: &str) -> R<Materialized> {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     }
-    let mut child = git(repo)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("start git cat-file: {e}"))?;
-    let result = stream_blobs(&mut child, dir.path(), &parsed.files);
-    finish(child, result, "git cat-file failed")?;
+    let mut total = 0;
+    let mut written = 0;
+    // One pass for the inputs, then one per level of `extends`.
+    for depth in 0..=portable::MAX_EXTENDS_DEPTH {
+        let mut child = git(repo)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("start git cat-file: {e}"))?;
+        let result = stream_blobs(&mut child, dir.path(), &parsed.files[written..], &mut total);
+        finish(child, result, "git cat-file failed")?;
+        let from = written;
+        written = parsed.files.len();
+        if depth < portable::MAX_EXTENDS_DEPTH {
+            parsed.select_extended(dir.path(), from)?;
+        }
+        if parsed.files.len() == written {
+            break;
+        }
+    }
     Ok(Materialized {
         dir,
         skipped_symlinks: parsed.skipped_symlinks,
@@ -432,5 +482,29 @@ mod tests {
                 "expected symlink at {rejected} to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn git_tree_keeps_only_safe_configs_available_for_extends() {
+        let id = "c".repeat(40);
+        let tree: String = [
+            "config/base.json",
+            "node_modules/x/base.json",
+            "build/base.json",
+            ".private/base.json",
+            "config/secrets.json",
+            "config/notes.md",
+        ]
+        .iter()
+        .map(|path| format!("100644 blob {id}\t{path}\0"))
+        .chain([format!("120000 blob {id}\tconfig/linked.json\0")])
+        .collect();
+        let parsed = entries(&tree).unwrap();
+        assert!(parsed.files.is_empty());
+        assert_eq!(parsed.skipped_symlinks, 1);
+        assert_eq!(
+            parsed.configs.keys().collect::<Vec<_>>(),
+            [&"config/base.json"]
+        );
     }
 }
