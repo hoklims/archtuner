@@ -463,6 +463,8 @@ TARGET_SPECS: dict[str, TargetSpec] = {
     ),
 }
 
+# Names of local files only: AssertLedger refuses to bind the manifest to HEAD when an excluded
+# name leaves out a committed file.
 COMMON_EXCLUDES = [
     ".agents",
     ".archtuner",
@@ -470,13 +472,19 @@ COMMON_EXCLUDES = [
     ".claude",
     ".cursor",
     ".git",
-    ".github",
-    ".semctx",
     ".venv",
     ".vscode",
+    "__pycache__",
     "archtuner-report",
     "target",
-    "tools",
+    # Local Semctx state; the rest of .semctx is committed.
+    "context-packs",
+    "guard.json",
+    "semctx.db",
+    "semctx.db-shm",
+    "semctx.db-wal",
+    "verification-state.json",
+    "working",
 ]
 
 ENV_ALLOWLIST = [
@@ -522,11 +530,8 @@ def git(*args: str, failure: str) -> str:
 
 
 def affects_campaign(path: str) -> bool:
-    parts = path.rstrip("/").split("/")
-    if parts[0] == "tools":  # not snapshotted, but this script and what it imports live there
-        return "__pycache__" not in parts
     # AssertLedger skips an excluded name at any depth.
-    return not set(parts) & set(COMMON_EXCLUDES)
+    return not set(path.rstrip("/").split("/")) & set(COMMON_EXCLUDES)
 
 
 def require_committed_inputs() -> None:
@@ -567,9 +572,12 @@ def detect_target_from_git(base_ref: str) -> tuple[str, list[str]]:
     base = git(
         "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}", failure=failure
     ).strip()
-    changed = git("diff", "--name-only", f"{base}...HEAD", failure=failure).splitlines()
+    # -z keeps non-ASCII paths unquoted; --no-renames also lists the crate a file moved out of.
+    changed = git(
+        "diff", "--name-only", "-z", "--no-renames", f"{base}...HEAD", failure=failure
+    ).split("\0")
 
-    unique = sorted(set(changed))
+    unique = sorted({path for path in changed if path})
     if any(p.startswith("crates/capture/") for p in unique):
         return "capture", unique
     if any(p.startswith("crates/visual/") for p in unique):

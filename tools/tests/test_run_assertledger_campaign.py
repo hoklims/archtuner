@@ -135,6 +135,10 @@ class CampaignTrust(unittest.TestCase):
                 "crates/search/local.db",
                 lambda root: self.write(root, "crates/search/local.db", ""),
             ),
+            "committed file outside the crates": (
+                ".github/workflows/ci.yml",
+                lambda root: self.append(root, ".github/workflows/ci.yml"),
+            ),
             "campaign script": (SCRIPT, lambda root: self.append(root, SCRIPT)),
             "module shadowing the script's imports": (
                 "tools/argparse.py",
@@ -149,10 +153,9 @@ class CampaignTrust(unittest.TestCase):
 
     def test_own_outputs_and_excluded_files_do_not_block_a_second_run(self):
         root = self.repo()
-        self.append(root, ".github/workflows/ci.yml")
         self.write(root, "crates/search/target/debug/out.rs", "")
         self.write(root, "tools/__pycache__/run_assertledger_campaign.pyc", "")
-        self.write(root, ".semctx/index.sqlite", "")
+        self.write(root, ".semctx/semctx.db", "")
         for attempt in ("first", "second"):
             with self.subTest(attempt):
                 code, output, calls = self.launch(root, "--target", "search")
@@ -183,6 +186,36 @@ class CampaignTrust(unittest.TestCase):
         code, output, calls = self.launch(root)
         self.assertEqual(code, 0, output)
         self.assertEqual(calls[0]["adapter"]["package"], "arch-capture")
+
+    def test_auto_sees_non_ascii_paths_and_the_crate_a_file_left(self):
+        def move(root):
+            self.git(root, "mv", "crates/capture/src/graph.rs", "crates/search/src/graph.rs")
+
+        cases = {
+            "non-ASCII path": lambda root: self.write(root, "crates/capture/tests/données.rs", ""),
+            "moved to another crate": move,
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                root = self.repo()
+                change(root)
+                self.commit(root)
+                target, changed = load(root).detect_target_from_git("origin/main")
+                self.assertEqual(target, "capture", changed)
+
+    def test_the_snapshot_leaves_out_no_committed_file(self):
+        # AssertLedger 3.18 refuses such a request: VERIFY_DECLARED_COMMIT_UNVERIFIED.
+        module = load(REPO)
+        listed = subprocess.run(
+            ["git", "ls-files", "-z"], cwd=REPO, check=True, capture_output=True
+        ).stdout.decode("utf-8")
+        committed = [path for path in listed.split("\0") if path]
+        self.assertIn(SCRIPT, committed)
+        for spec in module.TARGET_SPECS.values():
+            with self.subTest(spec.name):
+                excluded = set(module.build_request(spec, "dev")["repository"]["exclude"])
+                left_out = [path for path in committed if excluded & set(path.split("/"))]
+                self.assertEqual(left_out, [])
 
     def test_every_anchor_matches_the_current_sources_once(self):
         for spec in load(REPO).TARGET_SPECS.values():
