@@ -40,7 +40,7 @@ archtuner pr 42 --repo owner/repo --out review
 archtuner diff --before scan-before --after scan-after --json
 ```
 
-`diff BASE [HEAD]` compares the two tips directly. `pr --base TARGET [--head HEAD]` starts at the unique common ancestor, isolating the proposed branch. Local comparisons require Git with `--no-lazy-fetch` and both revisions available. They read committed blobs in temporary directories, without changing branches, the index or uncommitted files. Use `--root DIR` to select the repository. Linked files, submodules, nonportable paths and ambiguous merge bases produce errors. The Git reader accepts UTF-8 paths, up to 50,000 input files, 4 MiB per file, 256 MiB in total and 16 MiB of tree or change metadata.
+`diff BASE [HEAD]` compares the two tips directly. `pr --base TARGET [--head HEAD]` starts at the unique common ancestor, isolating the proposed branch. Local comparisons require Git with `--no-lazy-fetch` and both revisions available. They read committed blobs in temporary directories, without changing branches, the index or uncommitted files. Use `--root DIR` to select the repository. Linked sources, manifests or settings, submodules, nonportable paths and ambiguous merge bases produce errors. Other symbolic links are skipped. The Git reader accepts UTF-8 paths, up to 50,000 input files, 4 MiB per file, 256 MiB in total and 16 MiB of tree or change metadata.
 
 Only a PR number or `https://github.com/owner/repo/pull/42` requests GitHub access. This requires the GitHub CLI (`gh`) and Git HTTPS access to the repository. Without `--repo`, a number uses the repository selected by `gh repo view`. The command pins the target and proposed commits, looks up their merge base and fetches missing revisions into a temporary bare repository. It never posts a comment. A review is a snapshot of those commits. It does not test the prospective merge.
 
@@ -127,6 +127,35 @@ For recognized forms of `vec!`, `assert!`, `matches!`, `format!`, `write!` and r
 | Macros | `macro_calls` | `analyzed_macro_calls` | `opaque_macro_calls` |
 
 The counters in `scan --json`, `check --json`, `coverage.json` and the `observed` section of `reconcile` count visited occurrences, including multiple calls on one line. Public diagnostics are grouped by file, line and reason. Calls hidden inside opaque macro arguments are not counted separately.
+
+## Following TypeScript and JavaScript monorepos in 0.19
+
+```jsonc
+// packages/core/package.json, whose source is src/index.ts
+{ "name": "@acme/core", "exports": { ".": "./dist/index.js" } }
+
+// apps/web/package.json
+{ "name": "web", "imports": { "#env": "./src/env.ts" } }
+
+// apps/web/tsconfig.json
+{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"] } } }
+```
+
+```ts
+// apps/web/src/main.ts
+import { load } from "@acme/core";
+import { button } from "@/ui/button";
+import { env } from "#env";
+```
+
+Running `archtuner scan .` at the workspace root links `main.ts` to `packages/core/src/index.ts`, `apps/web/src/ui/button.ts` and `apps/web/src/env.ts`. Capture reads `package.json`, `tsconfig.json` and `jsconfig.json` statically. It runs no package manager, compiler or bundler.
+
+- Capture applies `baseUrl` and `paths` from the nearest `tsconfig.json` or `jsconfig.json`, then local package names with `exports`, `main` and `module`. A `#` import uses `imports` from the nearest `package.json` first. A `package.json` target missing from a build directory such as `dist` is looked up in the package sources.
+- Relative `extends` are followed up to four levels, including in `diff` and `pr`. A package specifier such as `"extends": "@acme/tsconfig/base.json"` is not supported. Aliases defined only there stay unresolved.
+- A source above 200,000 tokens is skipped and reported as `token_limit_exceeded` instead of stopping the scan. When a scan of several modules finds unresolved imports but no link, `check` returns `indeterminate`.
+- The optional `exclude_paths` policy array, for example `["packages/legacy", "**/*.stories.ts"]`, removes files or directories from portable capture. The Rust profile ignores it, as do `inspect` and `reconcile`.
+
+The portable profile remains advisory. `check --strict` never passes with it, even when every import resolves. See the [language matrix and limits](crates/capture/PORTABLE.md).
 
 ## Following enum fields and iterator items in 0.18
 
@@ -293,7 +322,7 @@ For a generated port based on a single imported, self-contained type, the foreca
 
 The `coverage_evidence.relocated` counter separates unresolved calls moved with their implementation from added and removed occurrences. Up to 30 pairs appear in `relocation_examples`. The changed context remains a blocker. Replaying a legacy 0.5 decision preserves the original projection.
 
-## Check a refactoring forecast against a copy (0.18)
+## Check a refactoring forecast against a copy (0.19)
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
 
