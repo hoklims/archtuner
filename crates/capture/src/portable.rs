@@ -18,7 +18,8 @@ mod resolve;
 mod tests;
 
 const MAX_FILE: u64 = 4 * 1024 * 1024;
-const MAX_CONFIG_FILE: usize = 512 * 1024;
+/// Larger `tsconfig`, `jsconfig` and extended files are never parsed.
+pub const MAX_CONFIG_FILE: usize = 512 * 1024;
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 const MAX_EVIDENCE: usize = 5;
@@ -117,7 +118,7 @@ pub fn accepts_path(path: &str) -> bool {
 }
 
 /// Longest chain of `extends` followed from a `tsconfig` or `jsconfig` file.
-pub const MAX_EXTENDS_DEPTH: usize = 4;
+pub const MAX_EXTENDS_DEPTH: usize = js_config::MAX_EXTENDS_DEPTH;
 
 /// Whether a config with an arbitrary name may be read once another one extends it.
 pub fn accepts_referenced_config(path: &str) -> bool {
@@ -134,12 +135,16 @@ pub fn is_extends_root(path: &str) -> bool {
 }
 
 /// Candidate files for each relative `extends` entry, in lookup order.
-pub fn extends_candidates(path: &str, text: &str) -> Vec<Vec<String>> {
+/// Lazy because joined paths can be far larger than the config that lists them.
+pub fn extends_candidates<'a>(
+    path: &'a str,
+    text: &str,
+) -> impl Iterator<Item = Vec<String>> + use<'a> {
     let base = resolve::dir(path);
     js_config::extract_extends(text)
-        .iter()
+        .into_iter()
         .filter(|spec| spec.starts_with("./") || spec.starts_with("../"))
-        .filter_map(|spec| resolve::join(base, spec))
+        .filter_map(move |spec| resolve::join(base, &spec))
         .map(|target| {
             if target.ends_with(".json") {
                 vec![target]
@@ -149,7 +154,6 @@ pub fn extends_candidates(path: &str, text: &str) -> Vec<Vec<String>> {
                 vec![format!("{target}.json"), format!("{target}/tsconfig.json")]
             }
         })
-        .collect()
 }
 
 fn test_file(path: &str) -> bool {

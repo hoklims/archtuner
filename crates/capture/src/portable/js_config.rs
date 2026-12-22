@@ -4,10 +4,10 @@
 
 use super::lex::Lang;
 use super::resolve::{dir, join};
-use super::MAX_EXTENDS_DEPTH;
 use serde_json::Value;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
+pub(super) const MAX_EXTENDS_DEPTH: usize = 4;
 const MAX_CONDITION_DEPTH: usize = 8;
 
 const ESM_CONDITIONS: &[&str] = &[

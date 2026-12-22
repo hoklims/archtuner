@@ -2,7 +2,7 @@
 use arch_capture::portable;
 use arch_engine::R;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
@@ -220,24 +220,30 @@ impl<'a> TreeEntries<'a> {
 
     /// Select the configs extended by files already written from index `from`.
     fn select_extended(&mut self, root: &Path, from: usize) -> R<()> {
-        let mut found = Vec::new();
+        let mut found = BTreeSet::new();
         for (_, path) in &self.files[from..] {
             // After the first pass every new file is itself a referenced config.
             if from == 0 && !portable::is_extends_root(path) {
                 continue;
             }
-            let data = fs::read(root.join(path)).map_err(|e| e.to_string())?;
+            let file = root.join(path);
+            // Capture never parses these, so their `extends` cannot matter.
+            let size = fs::metadata(&file).map_err(|e| e.to_string())?.len();
+            if size > portable::MAX_CONFIG_FILE as u64 {
+                continue;
+            }
+            let data = fs::read(&file).map_err(|e| e.to_string())?;
             let Ok(text) = String::from_utf8(data) else {
                 continue;
             };
-            found.extend(
-                portable::extends_candidates(path, &text)
-                    .into_iter()
-                    .flatten(),
-            );
+            for target in portable::extends_candidates(path, &text).flatten() {
+                if let Some((&known, _)) = self.configs.get_key_value(target.as_str()) {
+                    found.insert(known);
+                }
+            }
         }
         for path in found {
-            if let Some((path, id)) = self.configs.remove_entry(path.as_str()) {
+            if let Some(id) = self.configs.remove(path) {
                 self.select(id, path)?;
             }
         }
@@ -506,5 +512,21 @@ mod tests {
             parsed.configs.keys().collect::<Vec<_>>(),
             [&"config/base.json"]
         );
+    }
+
+    #[test]
+    fn oversized_configs_are_not_followed() {
+        let id = "d".repeat(40);
+        let tree =
+            format!("100644 blob {id}\ttsconfig.json\x00100644 blob {id}\tconfig/base.json\0");
+        let dir = tempfile::tempdir().unwrap();
+        let config = r#"{"extends":["./config/base.json","./config/base"]}"#;
+        for (padding, expected) in [(0, 2), (portable::MAX_CONFIG_FILE, 1)] {
+            let text = format!("{config}{}", " ".repeat(padding));
+            fs::write(dir.path().join("tsconfig.json"), text).unwrap();
+            let mut parsed = entries(&tree).unwrap();
+            parsed.select_extended(dir.path(), 0).unwrap();
+            assert_eq!(parsed.files.len(), expected);
+        }
     }
 }
