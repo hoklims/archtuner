@@ -1,5 +1,21 @@
 # Running ArchTuner on ArchTuner
 
+## Remeasurement with 0.3.0
+
+The table below compares the same [initial tree](https://github.com/hoklims/archtuner/tree/1b3fbe23f7f852d0c1aef0ca49d533b37bdd8ba2) and [v0.2.0 tree](https://github.com/hoklims/archtuner/tree/1bfe0c39074c7e02d560b77d7461ee72b7b40418) using the 0.3.0 Rust extractor and default policy. These are fresh scans only. The original prediction and saved graphs below belong to 0.2.0.
+
+| Measurement with 0.3.0 | Before | After |
+| --- | ---: | ---: |
+| Modules | 31 | 32 |
+| Directed dependency pairs | 67 | 68 |
+| Modules in cycles | 17 | 12 |
+| Drift, upper bound | 72.16 | 71.36 |
+| Unresolved imports | 1 | 1 |
+
+On the v0.2.0 tree all 52 previous directed pairs remain and 16 more are visible. All 19 earlier unresolved imports now resolve, including 11 wildcard imports. The remaining diagnostic concerns a different import, `use Side::*` inside a function in `docs/reference/archify_port.rs`. With the default threshold of 100, `check --strict` returns `indeterminate` on this tree. Use the same binary on both sides when setting a new threshold.
+
+## Original experiment with 0.2.0
+
 The [initial release sources](https://github.com/hoklims/archtuner/tree/1b3fbe23f7f852d0c1aef0ca49d533b37bdd8ba2) contained dependencies from low-level parsing code back into its callers. We tested the [eight-file change](https://github.com/hoklims/archtuner/commit/a8a65ee89f1cc37e2df8ff9c1a9796b9c67b2861) against a forecast made before editing. The same executable captured both trees. A rebuild from the changed sources reproduced the second graph byte for byte.
 
 | Observed measurement | Before | Predicted | After |
@@ -24,7 +40,7 @@ All 32 identifiers and 52 directed pairs match the proposed graph. File location
 
 ## Reproduce the comparison
 
-From the repository root, using the release binary, run the commands below. The two graph files contain source-relative evidence from these public commits.
+From the v0.2.0 repository root, using the v0.2.0 binary, run the commands below. The two graph files contain source-relative evidence from these public commits.
 
 ```sh
 archtuner simulate --graph docs/self/before.json --catalog examples/self-catalog.json --out prediction

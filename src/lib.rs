@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod evaluate;
+pub mod forecast;
 pub mod model;
 pub mod plan;
 pub type J = serde_json::Value;

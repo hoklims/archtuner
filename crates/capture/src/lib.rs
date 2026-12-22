@@ -4,10 +4,14 @@
 mod cargo;
 mod fingerprint;
 mod graph;
+mod macro_args;
 pub mod portable;
+mod receivers;
+mod standard;
 mod syntax;
 
 use fingerprint::digest;
+pub use graph::rust_module_id;
 use serde_json::Value;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs;
@@ -88,10 +92,36 @@ pub fn capture(root: &Path) -> Result<Value, String> {
     CaptureCache::default().capture(root)
 }
 
+pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Value, String> {
+    CaptureCache::default().capture_with_excludes(root, exclude_paths)
+}
+
+/// Independent syntax projection. Never reuse neutral cache entries here.
+pub fn capture_for_target_os(root: &Path, target_os: &str) -> Result<Value, String> {
+    CaptureCache::default().capture_profile(root, Some(target_os), &[])
+}
+
 impl CaptureCache {
     /// Le cache garde les faits locaux indexés par empreinte et options.
     /// La résolution globale est reconstruite pour chaque instantané.
     pub fn capture(&mut self, root: &Path) -> Result<Value, String> {
+        self.capture_profile(root, None, &[])
+    }
+
+    pub fn capture_with_excludes(
+        &mut self,
+        root: &Path,
+        exclude_paths: &[String],
+    ) -> Result<Value, String> {
+        self.capture_profile(root, None, exclude_paths)
+    }
+
+    fn capture_profile(
+        &mut self,
+        root: &Path,
+        target_os: Option<&str>,
+        exclude_paths: &[String],
+    ) -> Result<Value, String> {
         if !root
             .join("Cargo.toml")
             .try_exists()
@@ -99,7 +129,7 @@ impl CaptureCache {
         {
             self.parsed_files = 0;
             self.reused_files = 0;
-            return portable::capture(root);
+            return portable::capture_with_excludes(root, exclude_paths);
         }
         let mut inv = Inventory::default();
         inv.walk(root, root)?;
@@ -110,6 +140,7 @@ impl CaptureCache {
         self.reused_files = 0;
         self.parsed_files = 0;
         self.parsed.retain(|file, _| inv.rust.contains_key(file));
+        let mut reused = Set::new();
         for (file, bytes) in &inv.rust {
             let f = packages
                 .iter()
@@ -123,9 +154,10 @@ impl CaptureCache {
                 .is_some_and(|(hash, features, _)| hash == &inv.files[file] && *features == f)
             {
                 self.reused_files += 1;
+                reused.insert(file.clone());
             } else {
                 let parsed = match std::str::from_utf8(bytes) {
-                    Ok(src) => syntax::parse(src, &f),
+                    Ok(src) => syntax::parse(src, &f, None, target_os),
                     Err(_) => Parsed {
                         gaps: vec![(1, "parse_error")],
                         ..Parsed::default()
@@ -134,6 +166,28 @@ impl CaptureCache {
                 self.parsed
                     .insert(file.clone(), (inv.files[file].clone(), f, parsed));
                 self.parsed_files += 1;
+            }
+        }
+        // A parent can introduce a macro that masks the prelude without
+        // changing any bytes in the file that contains the invocation.
+        let masks = graph::macro_policies(
+            &self
+                .parsed
+                .iter()
+                .map(|(f, (_, _, v))| (f.clone(), v))
+                .collect(),
+            &packages,
+        );
+        for (file, policy) in masks {
+            let (_, features, parsed) = self.parsed.get_mut(&file).unwrap();
+            if parsed.macro_policy.as_ref() != Some(&policy) {
+                let src =
+                    std::str::from_utf8(&inv.rust[&file]).map_err(|_| "Invalid Rust input")?;
+                *parsed = syntax::parse(src, features, Some(policy), target_os);
+                if reused.contains(&file) {
+                    self.reused_files -= 1;
+                    self.parsed_files += 1;
+                }
             }
         }
         let facts = self

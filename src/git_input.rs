@@ -1,0 +1,436 @@
+//! Read committed blobs directly. No checkout, filters, index updates or lazy fetch.
+use arch_engine::R;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+use tempfile::TempDir;
+
+const MAX_METADATA: u64 = 16 * 1024 * 1024;
+const MAX_FILES: usize = 50_000;
+const MAX_FILE: u64 = 4 * 1024 * 1024;
+const MAX_INPUT: u64 = 256 * 1024 * 1024;
+
+fn git(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    // A caller can be running in a Git hook for a completely different repo.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.current_dir(repo)
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "--no-replace-objects",
+            "--no-optional-locks",
+            "--no-lazy-fetch",
+            "--no-pager",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn finish<T>(mut child: Child, result: R<T>, failure: &str) -> R<T> {
+    drop(child.stdin.take());
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let value = result?;
+    if !status.success() {
+        return Err(failure.into());
+    }
+    Ok(value)
+}
+
+fn output(repo: &Path, args: &[&str], failure: &str) -> R<String> {
+    let mut child = git(repo)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("start git: {e}"))?;
+    let mut data = String::new();
+    let result = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX_METADATA + 1)
+        .read_to_string(&mut data)
+        .map_err(|e| format!("git requires UTF-8 paths: {e}"))
+        .and_then(|n| {
+            if n as u64 > MAX_METADATA {
+                Err("git metadata exceeds 16 MiB".into())
+            } else {
+                Ok(data)
+            }
+        });
+    finish(child, result, failure)
+}
+
+fn oid(value: &str) -> R<&str> {
+    if matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(value)
+    } else {
+        Err("expected one full Git object ID".into())
+    }
+}
+
+pub(crate) fn resolve(repo: &Path, rev: &str) -> R<String> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.contains([':', '\\'])
+        || rev.contains("..")
+        || rev.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("expected a single Git revision".into());
+    }
+    let commit = output(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+        &format!("cannot resolve commit {rev} locally. Check repository and fetched history"),
+    )?;
+    Ok(oid(commit.trim())?.to_owned())
+}
+
+pub(crate) fn merge_base(repo: &Path, base: &str, head: &str) -> R<String> {
+    let bases = output(
+        repo,
+        &["merge-base", "--all", oid(base)?, oid(head)?],
+        "no common ancestor available. Fetch the complete history of both branches",
+    )?;
+    if bases.lines().count() != 1 {
+        return Err("ambiguous merge base. Choose a commit explicitly with diff".into());
+    }
+    Ok(oid(bases.trim())?.to_owned())
+}
+
+// Use the same portable relative path rules on Unix and Windows.
+fn validate_path(path: &str) -> R<()> {
+    if path.len() > 4096
+        || path.split('/').count() > 97
+        || path.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        || path.chars().any(char::is_control)
+    {
+        return Err("unsupported Git path or depth".into());
+    }
+    for part in path.split('/') {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap()
+            .trim_end()
+            .to_ascii_uppercase();
+        let device = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        if part.is_empty()
+            || part.ends_with(['.', ' '])
+            || part.eq_ignore_ascii_case(".git")
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || device.is_some_and(|s| {
+                matches!(
+                    s,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        {
+            return Err("unsafe or non-portable Git path".into());
+        }
+    }
+    Ok(())
+}
+
+fn ignored(path: &str) -> bool {
+    path.split('/').any(|p| {
+        let p = p.to_ascii_lowercase();
+        p.starts_with(".env")
+            || p.ends_with(".env")
+            || matches!(p.as_str(), "node_modules" | "target" | "vendor")
+    })
+}
+
+fn input(path: &str) -> bool {
+    if ignored(path) {
+        return false;
+    }
+    matches!(
+        path,
+        ".archtuner/policy.json" | ".archtuner/forecast.json" | ".archtuner/catalog.json"
+    ) || (!path.split('/').any(|part| part.starts_with('.'))
+        && (path.ends_with(".rs")
+            || matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))))
+        || arch_capture::portable::accepts_path(path)
+}
+
+fn reject_symlink(path: &str) -> bool {
+    path == ".archtuner" || path.starts_with(".archtuner/") || input(path)
+}
+
+struct TreeEntries<'a> {
+    files: Vec<(&'a str, &'a str)>,
+    skipped_symlinks: usize,
+}
+
+fn entries(tree: &str) -> R<TreeEntries<'_>> {
+    let mut files = Vec::new();
+    let mut seen = BTreeMap::new();
+    let mut skipped_symlinks = 0usize;
+    for record in tree.split_terminator('\0') {
+        let (header, path) = record.split_once('\t').ok_or("invalid Git tree")?;
+        validate_path(path)?;
+        let id = match header.split_once(' ') {
+            Some(("100644" | "100755", rest)) => {
+                oid(rest.strip_prefix("blob ").ok_or("expected Git blob")?)?
+            }
+            Some(("120000", _)) => {
+                if reject_symlink(path) {
+                    return Err(format!("Git symlink not supported: {path}"));
+                }
+                skipped_symlinks += 1;
+                continue;
+            }
+            Some(("160000", _)) => return Err(format!("Git submodule not supported: {path}")),
+            _ => return Err("unsupported Git tree entry".into()),
+        };
+        if !input(path) {
+            continue;
+        }
+        if files.len() == MAX_FILES {
+            return Err("more than 50000 source files in Git revision".into());
+        }
+        // Check directory spelling too: Foo/a.rs and foo/b.rs would merge on Windows.
+        let mut start = 0;
+        for part in path.split('/') {
+            let key = (&path[..start], part.to_lowercase());
+            if seen.insert(key, part).is_some_and(|other| other != part) {
+                return Err("Git paths differ only in case".into());
+            }
+            start += part.len() + 1;
+        }
+        files.push((id, path));
+    }
+    Ok(TreeEntries {
+        files,
+        skipped_symlinks,
+    })
+}
+
+fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)]) -> R<()> {
+    let mut writer = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut total = 0;
+    for &(id, path) in files {
+        writeln!(writer, "{id}").map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let size = line
+            .trim_end()
+            .strip_prefix(id)
+            .and_then(|s| s.strip_prefix(" blob "))
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("missing or malformed Git blob")?;
+        if size > MAX_FILE || total + size > MAX_INPUT {
+            return Err("Git input exceeds 4 MiB per file or 256 MiB total".into());
+        }
+        total += size;
+        let dest = root.join(path);
+        fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+        let mut file =
+            File::create_new(&dest).map_err(|e| format!("cannot materialize {path}: {e}"))?;
+        let mut end = [0];
+        if io::copy(&mut reader.by_ref().take(size), &mut file).map_err(|e| e.to_string())? != size
+            || reader.read_exact(&mut end).is_err()
+            || end[0] != b'\n'
+        {
+            return Err("incomplete Git blob".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Materialized {
+    pub(crate) dir: TempDir,
+    pub(crate) skipped_symlinks: usize,
+}
+
+pub(crate) fn materialize(repo: &Path, sha: &str) -> R<Materialized> {
+    let tree = output(
+        repo,
+        &["ls-tree", "-rz", "--full-tree", oid(sha)?, "--"],
+        "cannot list Git tree",
+    )?;
+    let parsed = entries(&tree)?;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let mut child = git(repo)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start git cat-file: {e}"))?;
+    let result = stream_blobs(&mut child, dir.path(), &parsed.files);
+    finish(child, result, "git cat-file failed")?;
+    Ok(Materialized {
+        dir,
+        skipped_symlinks: parsed.skipped_symlinks,
+    })
+}
+
+pub(crate) type Change = (String, Option<String>, String);
+
+pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
+    let diff = output(
+        repo,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--name-status",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "--find-renames=50%",
+            "-l500",
+            oid(base)?,
+            oid(head)?,
+            "--",
+        ],
+        "cannot compare Git trees",
+    )?;
+    let mut fields = diff.split_terminator('\0');
+    let mut result = Vec::new();
+    while let Some(status) = fields.next() {
+        let old = if status.starts_with('R') {
+            let path = fields.next().ok_or("missing old Git path")?;
+            validate_path(path)?;
+            Some(path)
+        } else {
+            None
+        };
+        let path = fields.next().ok_or("missing Git path")?;
+        validate_path(path)?;
+        let entry = match (old.filter(|p| !ignored(p)), ignored(path)) {
+            (Some(from), true) => ("D", None, from),
+            (Some(from), false) => ("R", Some(from.to_owned()), path),
+            (None, true) => continue,
+            (None, false) if old.is_some() => ("A", None, path),
+            (None, false) if matches!(status, "A" | "D" | "M") => (status, None, path),
+            (None, false) if status == "T" && !reject_symlink(path) => continue,
+            _ => return Err(format!("unsupported Git change {status}: {path}")),
+        };
+        if result.len() == MAX_FILES {
+            return Err("too many changed files".into());
+        }
+        result.push((entry.0.to_owned(), entry.1, entry.2.to_owned()));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_tree_rejects_non_portable_paths_and_special_entries() {
+        for name in [
+            "..",
+            "a/../b",
+            "/src/a.rs",
+            "D:/a.rs",
+            "foo\\bar",
+            "a//b",
+            "LPT2.rs",
+            "x/nul .rs",
+            "x/.git/HEAD",
+            "a\nb",
+        ] {
+            assert!(validate_path(name).is_err(), "{name:?}");
+        }
+        let id = "a".repeat(40);
+        for mode in ["120000", "160000"] {
+            assert!(entries(&format!("{mode} blob {id}\ta.rs\0")).is_err());
+        }
+        assert!(
+            entries(&format!(
+                "100644 blob {id}\tSRC/x.rs\x00100644 blob {id}\tsrc/y.rs\0"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn git_tree_only_exports_analyzer_inputs() {
+        for file in [
+            "src/a.rs",
+            "tests/b.rs",
+            "Cargo.toml",
+            "tools/Cargo.lock",
+            "src/my file.ts",
+            "école/lib.py",
+            ".archtuner/policy.json",
+        ] {
+            assert!(input(file), "{file}");
+        }
+        for file in [
+            ".env",
+            ".env.ts",
+            "target/x.rs",
+            "node_modules/demo/a.js",
+            "tool.exe",
+            ".archtuner/data.json",
+            "photo.jpg",
+        ] {
+            assert!(!input(file), "{file}");
+        }
+    }
+
+    #[test]
+    fn git_tree_skips_non_source_symlinks_and_rejects_source_or_config_symlinks() {
+        let id = "b".repeat(40);
+        let tree = format!(
+            "120000 blob {id}\t.claude/rules\x00120000 blob {id}\t.claude/skills\x00120000 blob {id}\tdocs/README.md\x00100644 blob {id}\tsrc/app.ts\0"
+        );
+        let parsed = entries(&tree).unwrap();
+        assert_eq!(parsed.skipped_symlinks, 3);
+        assert_eq!(parsed.files, vec![(id.as_str(), "src/app.ts")]);
+
+        for rejected in [
+            "a.rs",
+            "src/app.ts",
+            "package.json",
+            "tsconfig.json",
+            ".archtuner",
+            ".archtuner/policy.json",
+        ] {
+            assert!(
+                entries(&format!("120000 blob {id}\t{rejected}\0")).is_err(),
+                "expected symlink at {rejected} to fail closed"
+            );
+        }
+    }
+}

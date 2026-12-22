@@ -274,6 +274,17 @@ fn extra(root: &Path) -> R<Map<String, String>> {
 pub fn fingerprint(root: &Path) -> R<String> {
     Ok(hash("tree", &extra(root)?))
 }
+/// Static comparisons include changes outside the source capture as well.
+pub fn changed_files(root: &Path, candidate: &Path) -> R<Set<String>> {
+    let left = extra(root)?;
+    let right = extra(candidate)?;
+    Ok(left
+        .keys()
+        .chain(right.keys())
+        .filter(|k| left.get(*k) != right.get(*k))
+        .cloned()
+        .collect())
+}
 pub struct Verifier<'a> {
     pub cfg: &'a Config,
     pub root: &'a Path,
@@ -386,7 +397,8 @@ impl Verifier<'_> {
         } else {
             "pass"
         };
-        let proof = json!({"project":self.cfg.p.project,"plan_id":plan["search"]["best"]["plan_id"],"base":Config::source_id(base),"base_tree":hash("tree",&xa),"candidate_tree":hash("tree",&xb),"candidate_id":id,"changes":changed,"checks":test_evidence,"failures":fail,"actual_metrics":eval.details,"verified_gain_milli_min":gain,"evaluator":crate::build_id(),"verdict":verdict});
+        let mut proof = json!({"project":self.cfg.p.project,"plan_id":plan["search"]["best"]["plan_id"],"base":Config::source_id(base),"base_tree":hash("tree",&xa),"candidate_tree":hash("tree",&xb),"candidate_id":id,"changes":changed,"checks":test_evidence,"failures":fail,"actual_metrics":eval.details,"verified_gain_milli_min":gain,"evaluator":crate::build_id(),"verdict":verdict});
+        proof["graph_delta"] = crate::forecast::difference(&expected, &actual, &raw);
         receipts.push(hash("proof", &proof));
         let artifact = json!({"plan_id":plan["search"]["best"]["plan_id"],"candidate_id":id,"result":verdict,"actual":eval.score,"evidence_ids":receipts,"failures":fail});
         Ok(json!({"artifact":artifact,"proof":proof}))

@@ -223,6 +223,15 @@
         "advisory",
         "isolated_patch"
       ]
+    },
+    "exclude_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 180
+      },
+      "maxItems": 256
     }
   },
   "required": [

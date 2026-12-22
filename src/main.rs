@@ -1,20 +1,38 @@
 #![forbid(unsafe_code)]
+mod cli;
+mod compare;
+mod git_input;
+mod markdown;
+mod pull;
 mod quickstart;
+mod reconcile;
 use arch_engine::{service::*, *};
+use cli::{Args, output, print};
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const HELP: &str = "ArchTuner • local architecture diagnostics and planning
   archtuner [scan] [DIR] [--json] [--portable] [--out NEW_DIR]
-  archtuner check [DIR] [--max-drift 0..100] [--json] [--portable]
+  archtuner check [DIR] [--max-drift 0..100] [--strict] [--json] [--portable]
+  --strict requires complete imports. Portable scans are always advisory.
+  archtuner diff BASE [HEAD] | diff --before SCAN_DIR --after SCAN_DIR
+  archtuner pr --base TARGET [--head HEAD]  (local merge base)
+  archtuner pr NUMBER [--repo OWNER/REPO] | pr https://github.com/OWNER/REPO/pull/NUMBER
+  Comparison flags: --root DIR --base REV --head REV --json | --markdown
+    --out NEW_DIR --fail-on-regression --portable --policy FILE --forecast FILE --catalog FILE
+  Only numbered or URL pull requests contact GitHub. No comment is posted.
+  archtuner reconcile --root BASE --candidate COPY --decision DIR/decision.json
+    [--option N | --action ID] [--full-plan] [--json] [--out NEW_DIR] [--fail-on-mismatch]
+    Compare the first step by default. Use --legacy-v05 for an archived 0.5 report.
+    --fail-on-mismatch accepts only match. Stable partial evidence yields observed_match (exit 1).
   archtuner init [DIR]
   archtuner mcp-config [DIR] [--client codex|vscode|cursor|claude]
   archtuner mcp --stdio [--root DIR] [--state DIR]
   Quick scans run without executing project code. Lower drift is better.
 Advanced commands
   archtuner analyze|optimize|watch --root DIR --state DIR [--out DIR]
+  With --out, optimize and simulate include recommendations.md and decision.json.
   archtuner validate [--policy FILE --forecast FILE --catalog FILE]
   archtuner explain --plan ID | replay --decision ID | events --after N
   archtuner mcp --stdio --root DIR --state DIR [--candidate DIR --runner rustc|cargo]
@@ -28,123 +46,6 @@ Advanced commands
 Options: --mode maintenance|ticket|bootstrap, --max-nodes N, --actor NAME, --interval N, --once.
 Paths supplied by the host. A test runner must be explicitly enabled on trusted code.
 All service commands must use the same policy, forecast and catalogue.";
-struct Args(BTreeMap<String, String>);
-impl Args {
-    fn parse(it: impl Iterator<Item = String>) -> R<Self> {
-        let mut i = it.peekable();
-        let mut opts = BTreeMap::new();
-        while let Some(k) = i.next() {
-            if !matches!(
-                k.as_str(),
-                "--root"
-                    | "--state"
-                    | "--policy"
-                    | "--forecast"
-                    | "--catalog"
-                    | "--actor"
-                    | "--candidate"
-                    | "--runner"
-                    | "--mode"
-                    | "--max-nodes"
-                    | "--interval"
-                    | "--out"
-                    | "--snapshot"
-                    | "--plan"
-                    | "--decision"
-                    | "--job"
-                    | "--after"
-                    | "--input"
-                    | "--graph"
-                    | "--target"
-                    | "--stdio"
-                    | "--once"
-                    | "--json"
-                    | "--portable"
-                    | "--max-drift"
-                    | "--client"
-                    | "--source"
-                    | "--intent"
-            ) {
-                return Err(format!("unknown option {k}"));
-            }
-            let v = if matches!(k.as_str(), "--stdio" | "--once" | "--json" | "--portable") {
-                String::from("yes")
-            } else {
-                i.next()
-                    .filter(|v| !v.starts_with("--"))
-                    .ok_or_else(|| format!("value required for {k}"))?
-            };
-            if opts.insert(k.clone(), v).is_some() {
-                return Err(format!("duplicate option {k}"));
-            }
-        }
-        Ok(Self(opts))
-    }
-    fn get<'a>(&'a self, k: &str, d: &'a str) -> &'a str {
-        self.0.get(k).map(String::as_str).unwrap_or(d)
-    }
-    fn req(&self, k: &str) -> R<&str> {
-        self.0
-            .get(k)
-            .map(String::as_str)
-            .ok_or_else(|| format!("missing {k}"))
-    }
-    fn path(&self, k: &str) -> Option<PathBuf> {
-        self.0.get(k).map(PathBuf::from)
-    }
-    fn num(&self, k: &str, d: usize) -> R<usize> {
-        self.get(k, &d.to_string())
-            .parse()
-            .map_err(|_| format!("invalid {k}"))
-    }
-    fn options(&self) -> R<Options> {
-        let root = PathBuf::from(self.get("--root", "."))
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        let state = self
-            .path("--state")
-            .unwrap_or_else(|| quickstart::state_dir(&root));
-        Ok(Options {
-            root,
-            state,
-            candidate: self.path("--candidate"),
-            actor: self.get("--actor", "local").into(),
-            runner: self.get("--runner", "off").into(),
-            policy: self.path("--policy"),
-            forecast: self.path("--forecast"),
-            catalog: self.path("--catalog"),
-        })
-    }
-}
-fn print(v: &J) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap())
-}
-fn output(args: &Args, raw: &J, report: Option<&J>) -> R<()> {
-    let Some(out) = args.path("--out") else {
-        return Ok(());
-    };
-    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let graph = &raw["graph"];
-    save(&out.join("module-graph.json"), graph)?;
-    if !raw["coverage"].is_null() {
-        save(&out.join("coverage.json"), &raw["coverage"])?;
-    }
-    let target = report.map(|r| &r["target_graph"]).filter(|v| v.is_object());
-    if let Some(r) = report {
-        save(&out.join("decision.json"), r)?;
-    }
-    let (ir, html) = if let Some(t) = target {
-        save(&out.join("target-graph.json"), t)?;
-        let (base, target, html) = arch_visual::render_pair(graph, t)?;
-        save(&out.join("target.architecture.json"), &target)?;
-        (base, html)
-    } else {
-        arch_visual::render(graph, None)?
-    };
-    save(&out.join("observed.architecture.json"), &ir)?;
-    fs::write(out.join("architecture.html"), html).map_err(|e| e.to_string())?;
-    Ok(())
-}
 fn simulate(args: &Args, mode: &str) -> R<()> {
     let cfg = args.options()?.config()?;
     let g: J = read(Path::new(args.req("--graph")?))?;
@@ -164,6 +65,17 @@ fn simulate(args: &Args, mode: &str) -> R<()> {
 fn run() -> R<()> {
     let mut cli = std::env::args().skip(1);
     let cmd = cli.next().unwrap_or_default();
+    if matches!(cmd.as_str(), "diff" | "pr" | "reconcile") {
+        let input: Vec<_> = cli.collect();
+        if input == ["--help"] {
+            println!("{HELP}");
+            return Ok(());
+        }
+        if cmd == "reconcile" {
+            return reconcile::run(input);
+        }
+        return compare::run(&cmd, input);
+    }
     if matches!(cmd.as_str(), "" | "scan" | "init" | "check" | "mcp-config")
         || Path::new(&cmd).is_dir()
             && !matches!(
@@ -194,7 +106,7 @@ fn run() -> R<()> {
     if let Some(k) = args.0.keys().find(|k| {
         matches!(
             k.as_str(),
-            "--json" | "--portable" | "--max-drift" | "--client"
+            "--json" | "--portable" | "--strict" | "--max-drift" | "--client"
         )
     }) {
         return Err(format!("invalid option {k} for {cmd}"));
@@ -329,7 +241,7 @@ fn run() -> R<()> {
             let mut last = String::new();
             loop {
                 let snapshot = if let Some(id) = args.path("--snapshot") {
-                    db.require("snapshot", &id.to_string_lossy())?
+                    service.snapshot(&db, &id.to_string_lossy())?
                 } else {
                     service.cli_job("arch_analyze",json!({"source_id":args.get("--source","current"),"policy_id":"current","forecast_id":"current"}))?.1
                 };
@@ -345,7 +257,7 @@ fn run() -> R<()> {
                     let report = db.require("report", &id)?;
                     output(&args, &raw, Some(&report))?;
                     print(
-                        &json!({"job_id":id,"snapshot":snapshot,"decision_id":report["decision_id"],"search":search}),
+                        &json!({"job_id":id,"snapshot":snapshot,"decision_id":report["decision_id"],"search":search,"recommendations":report["recommendations"]}),
                     );
                     last = sid.into();
                 }

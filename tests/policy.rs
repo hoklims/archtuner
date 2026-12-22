@@ -269,3 +269,22 @@ fn external_measure_expiry_makes_obligation_unknown() {
     assert_eq!(measure(41)["hard"], "unknown");
     assert_ne!(c.snapshot_at(&raw, 40), c.snapshot_at(&raw, 41))
 }
+
+#[test]
+fn exclude_paths_optional_preserves_fingerprint_and_validates() {
+    let (base, _) = demo();
+    let serialized = serde_json::to_value(&base.p).unwrap();
+    assert!(serialized.get("exclude_paths").is_none());
+    let base_id = base.policy_id();
+
+    let mut with_excludes = base.clone();
+    with_excludes.p.exclude_paths = vec!["docs/".into(), "generated/**/*.js".into()];
+    with_excludes.validate().unwrap();
+    assert_ne!(with_excludes.policy_id(), base_id);
+
+    for bad in ["", "../escape", "/abs/path", "bad\\slash", "docs//sub"] {
+        let mut invalid = base.clone();
+        invalid.p.exclude_paths = vec![bad.into()];
+        assert!(invalid.validate().is_err(), "expected {bad:?} to fail");
+    }
+}

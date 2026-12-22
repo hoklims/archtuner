@@ -1,17 +1,18 @@
 //! First run and project-local defaults. Never invoke a compiler or write into the source tree on scan.
-use super::{Args, output, print};
+use crate::cli::{Args, output, print};
 use arch_engine::{
     J, R,
     evaluate::EvaluationContext,
     hash,
-    model::{Config, Graph},
+    model::{B, Config, Graph},
     now, save,
 };
 use serde_json::json;
 use std::{
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     env, fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const DEFAULTS: [(&str, &str); 3] = [
@@ -25,23 +26,6 @@ const DEFAULTS: [(&str, &str); 3] = [
         "{\n  \"discover\": true,\n  \"discovery_cost_min\": 120\n}\n",
     ),
 ];
-
-pub fn state_dir(root: &Path) -> PathBuf {
-    let dir = ["LOCALAPPDATA", "XDG_STATE_HOME"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .map(PathBuf::from)
-        .find(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/state"))
-        })
-        .unwrap_or_else(|| root.parent().unwrap_or(root).join(".archtuner-state"));
-    dir.join("archtuner")
-        .join(hash("root", &root.to_string_lossy()))
-}
 
 fn plain(path: &Path, dir: bool) -> R<bool> {
     let meta = match fs::symlink_metadata(path) {
@@ -62,7 +46,7 @@ fn plain(path: &Path, dir: bool) -> R<bool> {
     Ok(true)
 }
 
-fn settings(root: &Path, init: bool, args: &mut Args) -> R<()> {
+pub(super) fn settings(root: &Path, init: bool, args: &mut Args) -> R<()> {
     let dir = root.join(".archtuner");
     if !plain(&dir, true)? {
         if !init {
@@ -153,7 +137,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
                     "scan" | "check",
                     "--json" | "--portable" | "--policy" | "--forecast" | "--catalog"
                 ) | ("scan", "--out")
-                    | ("check", "--max-drift")
+                    | ("check", "--max-drift" | "--strict")
                     | ("mcp-config", "--client")
             )
         {
@@ -177,10 +161,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
     if max > 100 {
         return Err("--max-drift expects an integer from 0 to 100".into());
     }
-    let cfg = args.options()?.config()?;
-    let raw=if args.0.contains_key("--portable"){arch_capture::portable::capture(&root)}else{arch_capture::capture(&root)}
-        .map_err(|e|if e=="PORTABLE_NO_SUPPORTED_SOURCE"{format!("{e}: no supported production sources. Try a subdirectory or import a module graph with 'simulate --graph FILE'.")}else{e})?;
-    let report = summarize(&raw, &cfg, max)?;
+    let (raw, report) = capture(&args, max, now())?;
     if let Some(out) = args.path("--out") {
         fs::create_dir_all(
             out.parent()
@@ -192,6 +173,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
             .map_err(|e| format!("choose a new report directory ({}): {e}", out.display()))?;
         output(&args, &raw, None)?;
         save(&out.join("summary.json"), &report)?;
+        save(&out.join("file-digests.json"), &raw["files"])?;
     }
     if args.0.contains_key("--json") {
         print(&report)
@@ -215,6 +197,19 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
                 report["cycle_modules"],
                 report["score"]["hard"].as_str().unwrap_or_default()
             );
+            if let Some(cycle) = report["cycle_witness"].as_array()
+                && let Some(first) = cycle.first()
+            {
+                print!("Cycle: ");
+                for step in cycle {
+                    let file = step["file"].as_str().unwrap_or_default().escape_debug();
+                    print!("{file}:{} → ", step["line"]);
+                }
+                println!(
+                    "{}",
+                    first["file"].as_str().unwrap_or_default().escape_debug()
+                );
+            }
             for item in report["review"].as_array().into_iter().flatten() {
                 println!(
                     "  {}   {} consumers, {} outgoing{}",
@@ -232,9 +227,61 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
             println!("Map only. Scan a smaller directory to compute drift.")
         }
         println!(
-            "Advisory · {} unresolved imports · observed graph only",
-            report["unresolved_imports"]
+            "Advisory · {} unresolved imports · imports complete: {} · observed graph only",
+            report["unresolved_imports"], report["imports_complete"]
         );
+        if let Some(limits) = report["import_coverage"]["limitations"].as_array() {
+            let c = &report["import_coverage"];
+            println!(
+                "Imports · {} local · {} external · {} total",
+                c["local"], c["external"], c["total"]
+            );
+            if !limits.is_empty() {
+                println!(
+                    "Import coverage limited by {}",
+                    limits
+                        .iter()
+                        .filter_map(J::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        if report["qualified_paths"].is_number() {
+            println!(
+                "Rust calls · {} of {} methods resolved · {} of {} macro invocations analyzed",
+                report["resolved_method_calls"],
+                report["method_calls"],
+                report["analyzed_macro_calls"],
+                report["macro_calls"]
+            );
+            println!(
+                "Rust · {} of {} block imports unresolved · {} of {} qualified paths unresolved",
+                report["unresolved_block_imports"],
+                report["block_imports"],
+                report["unresolved_paths"],
+                report["qualified_paths"]
+            );
+        }
+        for issue in ["import_issues", "path_issues"]
+            .iter()
+            .flat_map(|key| report[*key].as_array().into_iter().flatten())
+        {
+            println!(
+                "  {}:{}   {}",
+                issue["file"].as_str().unwrap_or_default().escape_debug(),
+                issue["line"],
+                issue["reason"].as_str().unwrap_or_default().escape_debug()
+            );
+        }
+        if report["strict"] == true && report["check_passed"] == true {
+            println!("Strict check passed.");
+        } else if op == "scan"
+            && report["check_status"] == "indeterminate"
+            && let Some(why) = report["reason"].as_str()
+        {
+            println!("Warning: {why}");
+        }
         if let Some(out) = args.path("--out") {
             println!("Open {}", out.join("architecture.html").display())
         } else if op == "scan" {
@@ -242,21 +289,139 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
         }
     }
     if op == "check" && report["check_passed"] != true {
-        return Err(format!("check failed: {}", report["reason"]));
+        let verdict = if report["check_status"] == "indeterminate" {
+            "indeterminate"
+        } else {
+            "failed"
+        };
+        return Err(format!(
+            "check {verdict}: {}",
+            report["reason"].as_str().unwrap_or_default()
+        ));
     }
     Ok(())
 }
 
-fn summarize(raw: &J, cfg: &Config, max: usize) -> R<J> {
+// A single reverse BFS finds a shortest cycle through the first ranked cyclic
+// module. Captures emit edges in stable order, with evidence for each pair.
+fn cycle_witness(graph: &J, root: &str) -> Vec<J> {
+    let mut incoming = BTreeMap::<&str, Vec<&J>>::new();
+    for edge in graph["edges"].as_array().unwrap() {
+        incoming
+            .entry(edge["to"].as_str().unwrap())
+            .or_default()
+            .push(edge);
+    }
+    let mut next = BTreeMap::<&str, &J>::new();
+    let mut queue = VecDeque::from([root]);
+    'search: while let Some(node) = queue.pop_front() {
+        for &edge in incoming.get(node).into_iter().flatten() {
+            let from = edge["from"].as_str().unwrap();
+            if let Entry::Vacant(slot) = next.entry(from) {
+                slot.insert(edge);
+                if from == root {
+                    break 'search;
+                }
+                queue.push_back(from);
+            }
+        }
+    }
+    let mut steps = Vec::new();
+    let mut at = root;
+    while let Some(arc) = next.get(at) {
+        let evidence = &arc["evidence"][0];
+        steps.push(json!({"from":at,"to":arc["to"],
+            "file":evidence["file"],"line":evidence["line"]}));
+        at = arc["to"].as_str().unwrap();
+        if at == root {
+            break;
+        }
+    }
+    steps
+}
+
+pub(super) fn scan_id(graph: &J, coverage: &J, summary: &J) -> String {
+    hash("scan", &(graph, coverage, summary))
+}
+
+pub(super) fn capture(args: &Args, max: usize, at: u64) -> R<(J, J)> {
+    let opts = args.options()?;
+    let cfg = opts.config()?;
+    let raw = if args.0.contains_key("--portable") {
+        arch_capture::portable::capture_with_excludes(&opts.root, &cfg.p.exclude_paths)
+    } else {
+        arch_capture::capture_with_excludes(&opts.root, &cfg.p.exclude_paths)
+    }
+    .map_err(|e| {
+        if e == "PORTABLE_NO_SUPPORTED_SOURCE" {
+            format!("{e}: no supported production sources. Try a subdirectory or import a module graph with 'simulate --graph FILE'.")
+        } else {
+            e
+        }
+    })?;
+    let mut report = summarize(&raw, &cfg, max, args.0.contains_key("--strict"), at)?;
+    report["settings"] = opts.settings_info(&cfg);
+    report["engine"] = json!(arch_engine::build_id());
+    report["scan_id"] = json!(scan_id(&raw["graph"], &raw["coverage"], &report));
+    Ok((raw, report))
+}
+
+fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
     let g = Graph::from_snapshot(raw)?;
     if g.nodes.is_empty() {
         return Err("no modules captured".into());
     }
     let coverage = &raw["coverage"];
+    let unresolved = &raw["graph"]["unresolved"];
+    let issues: Vec<_> = unresolved["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["kind"] == "import" || unresolved["advisory"] == true)
+        .take(5)
+        .map(|i| json!({"file":i["file"],"line":i["line"],"reason":i["reason"]}))
+        .collect();
     let mut summary = json!({"version":1,"profile":coverage["profile"],"languages":coverage["languages"],
         "source_id":Config::source_id(raw),"policy_id":cfg.policy_id(),"modules":g.nodes.len(),"edges":g.edges.len(),
-        "unresolved_imports":coverage["unresolved_imports"],"imports_complete":g.complete,
-        "max_drift_bp":max*100,"advisory":true,"check_passed":false,"score":null});
+        "unresolved_imports":coverage["unresolved_imports"],"imports_complete":g.complete,"import_issues":issues,
+        "max_drift_bp":max*100,"advisory":true,"strict":strict,"check_passed":false,
+        "check_status":"indeterminate","cycle_witness":null,"score":null});
+    if coverage["import_limitations"].is_array() {
+        summary["import_coverage"] = json!({"total":coverage["imports"], "local":coverage["confirmed_imports"],
+            "external":coverage["external_imports"], "unresolved":coverage["unresolved_imports"],
+            "limitations":coverage["import_limitations"]});
+    }
+    if coverage["qualified_paths"].is_number() {
+        for field in [
+            "method_calls",
+            "resolved_method_calls",
+            "standard_method_calls",
+            "local_method_calls",
+            "unresolved_method_calls",
+            "macro_calls",
+            "analyzed_macro_calls",
+            "forwarded_macro_calls",
+            "opaque_macro_calls",
+            "block_imports",
+            "unresolved_block_imports",
+            "qualified_paths",
+            "unresolved_paths",
+        ] {
+            summary[field] = coverage[field].clone();
+        }
+        summary["path_issues"] = J::Array(
+            unresolved["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["kind"] == "path")
+                .take(5)
+                .map(
+                    |item| json!({"file":item["file"],"line":item["line"],"reason":item["reason"]}),
+                )
+                .collect(),
+        );
+    }
     // Transitive impact traverses the reverse graph once for every node.
     if g.nodes.len().saturating_mul(g.nodes.len() + g.edges.len()) > 30_000_000 {
         summary["reason"] = json!("graph too large for full scoring");
@@ -266,11 +431,18 @@ fn summarize(raw: &J, cfg: &Config, max: usize) -> R<J> {
         cfg,
         raw,
         base: &g,
-        at: now(),
+        at,
     }
     .evaluate(&g, &[])?;
     let mut stats = g.stats();
     stats.sort_by_key(|s| std::cmp::Reverse((s.cycle, s.consumers, s.fan_out)));
+    summary["cycle_witness"] = J::Array(
+        stats
+            .first()
+            .filter(|s| s.cycle)
+            .map(|s| cycle_witness(&raw["graph"], &s.id))
+            .unwrap_or_default(),
+    );
     let paths = raw["graph"]["modules"]
         .as_array()
         .unwrap()
@@ -285,20 +457,38 @@ fn summarize(raw: &J, cfg: &Config, max: usize) -> R<J> {
     summary["metrics"] = eval.details["metrics"].clone();
     summary["rules"] = eval.details["rules"].clone();
     summary["score"] = eval.score;
-    let reason = if summary["score"]["hard"] != "pass" {
-        Some("failed or unknown hard rule")
+    let unresolved_imports = coverage["unresolved_imports"].as_u64().unwrap_or(0);
+    let empty_unresolved_portable = coverage["profile"] == "portable-static-v1"
+        && g.nodes.len() > 1
+        && g.edges.is_empty()
+        && unresolved_imports > 0;
+    // Keep a certain violation visible even if other evidence is missing.
+    let (status, reason) = if summary["score"]["hard"] == "fail" {
+        ("fail", Some("failed or unknown hard rule"))
+    } else if strict && eval.low > (max * 100) as i128 * B {
+        ("fail", Some("drift exceeds threshold"))
+    } else if summary["score"]["hard"] != "pass" {
+        ("indeterminate", Some("failed or unknown hard rule"))
     } else if summary["score"]["coverage_bp"].as_u64().unwrap_or(0)
         < u64::from(cfg.p.min_coverage_bp)
     {
-        Some("insufficient metric coverage")
+        ("indeterminate", Some("insufficient metric coverage"))
+    } else if strict && !g.complete {
+        ("indeterminate", Some("incomplete import coverage"))
     } else if summary["score"]["drift_high_bp"]
         .as_u64()
         .is_none_or(|v| v > (max * 100) as u64)
     {
-        Some("drift exceeds threshold")
+        ("fail", Some("drift exceeds threshold"))
+    } else if empty_unresolved_portable {
+        (
+            "indeterminate",
+            Some("no local imports resolved across multiple modules; drift=0 is unverified"),
+        )
     } else {
-        None
+        ("pass", None)
     };
+    summary["check_status"] = json!(status);
     summary["reason"] = json!(reason);
     summary["check_passed"] = json!(reason.is_none());
     Ok(summary)

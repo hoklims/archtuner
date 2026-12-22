@@ -70,6 +70,153 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 180
+    },
+    "settings": {
+      "type": "object",
+      "properties": {
+        "policy": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 180,
+              "pattern": "^[a-zA-Z0-9._-]+$"
+            },
+            "origin": {
+              "type": "string",
+              "enum": [
+                "built-in",
+                "project",
+                "explicit"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "origin"
+          ],
+          "additionalProperties": false
+        },
+        "forecast": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 180,
+              "pattern": "^[a-zA-Z0-9._-]+$"
+            },
+            "origin": {
+              "type": "string",
+              "enum": [
+                "built-in",
+                "project",
+                "explicit"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "origin"
+          ],
+          "additionalProperties": false
+        },
+        "catalog": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 180,
+              "pattern": "^[a-zA-Z0-9._-]+$"
+            },
+            "origin": {
+              "type": "string",
+              "enum": [
+                "built-in",
+                "project",
+                "explicit"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "origin"
+          ],
+          "additionalProperties": false
+        },
+        "ignored_project_files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              ".archtuner/policy.json",
+              ".archtuner/forecast.json",
+              ".archtuner/catalog.json"
+            ]
+          },
+          "maxItems": 3
+        }
+      },
+      "required": [
+        "policy",
+        "forecast",
+        "catalog",
+        "ignored_project_files"
+      ],
+      "additionalProperties": false
+    },
+    "observation": {
+      "type": "object",
+      "properties": {
+        "open_bp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "streak": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "armed": {
+          "type": "boolean"
+        },
+        "cooldown_until": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "cooldown",
+            "disarmed",
+            "below_open_threshold",
+            "waiting_for_distinct_source"
+          ]
+        }
+      },
+      "required": [
+        "open_bp",
+        "required",
+        "streak",
+        "armed",
+        "cooldown_until",
+        "ready",
+        "reason"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [

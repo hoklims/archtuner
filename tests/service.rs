@@ -165,6 +165,122 @@ fn same_source_never_counts_twice() {
     assert_eq!(first, db.require("zone", "semver-error").unwrap());
 }
 
+fn stateful(t: &TempDir, policy: Option<PathBuf>) -> Arc<Service> {
+    Service::open(Options {
+        root: t.path().join("base"),
+        state: t.path().join("state"),
+        candidate: None,
+        runner: "off".into(),
+        policy,
+        forecast: None,
+        catalog: None,
+        actor: "observer".into(),
+    })
+    .unwrap()
+}
+
+#[test]
+fn snapshot_reports_effective_settings_without_loading_local_overrides() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("base");
+    project(&root);
+    let dir = root.join(".archtuner");
+    fs::create_dir(&dir).unwrap();
+    for key in ["policy", "forecast", "catalog"] {
+        write(&dir.join(format!("{key}.json")), "invalid if loaded");
+    }
+    let host = stateful(&t, None);
+    let first = analyze(&host);
+    let settings = &first["settings"];
+    assert_eq!(settings["policy"]["origin"], "built-in");
+    assert_eq!(settings["policy"]["id"], first["policy_id"]);
+    assert_eq!(settings["forecast"]["id"], hash("forecast", &host.config.f));
+    assert_eq!(settings["catalog"]["id"], hash("catalog", &host.config.cat));
+    assert_eq!(
+        settings["ignored_project_files"],
+        json!([
+            ".archtuner/policy.json",
+            ".archtuner/forecast.json",
+            ".archtuner/catalog.json"
+        ])
+    );
+    let mut policy = host.config.p.clone();
+    policy.open_bp = 5100;
+    let path = dir.join("policy.json");
+    save(&path, &json!(policy)).unwrap();
+    let selected = stateful(&t, Some(path));
+    let second = analyze(&selected);
+    assert_eq!(second["settings"]["policy"]["origin"], "project");
+    assert_ne!(second["policy_id"], first["policy_id"]);
+    assert_eq!(
+        second["settings"]["ignored_project_files"],
+        json!([".archtuner/forecast.json", ".archtuner/catalog.json"])
+    );
+    let uri = format!(
+        "arch://local/snapshot/{}",
+        first["snapshot_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        selected.invoke("arch_read", json!({"uri":uri})).unwrap()["artifact"],
+        first
+    );
+
+    let external = t.path().join("host.json");
+    save(&external, &json!(policy)).unwrap();
+    let third = analyze(&stateful(&t, Some(external)));
+    assert_eq!(third["snapshot_id"], second["snapshot_id"]);
+    assert_eq!(third["settings"]["policy"]["id"], second["policy_id"]);
+    assert_eq!(third["settings"]["policy"]["origin"], "explicit");
+    assert!(!third["settings"].to_string().contains("host.json"));
+}
+
+#[test]
+fn observation_explains_waiting_for_a_distinct_revision() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("base");
+    project(&root);
+    let host = stateful(&t, None);
+    let first = analyze(&host);
+    let status = &first["observation"];
+    assert_eq!(status["open_bp"], 5000);
+    assert_eq!(status["required"], 2);
+    assert_eq!(status["streak"], 1);
+    assert_eq!(status["ready"], false);
+    assert_eq!(status["reason"], "waiting_for_distinct_source");
+    assert_eq!(analyze(&host)["observation"], *status);
+    let uri = format!(
+        "arch://local/snapshot/{}",
+        first["snapshot_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        host.invoke("arch_read", json!({"uri":uri})).unwrap()["artifact"],
+        first
+    );
+    write(
+        &root.join("src/lib.rs"),
+        "pub mod error; pub mod parse; // revision 2",
+    );
+    let second = analyze(&host);
+    assert_eq!(second["observation"]["streak"], 2);
+    assert_eq!(second["observation"]["ready"], true);
+    assert_eq!(second["observation"]["reason"], "ready");
+    write(&root.join("src/lib.rs"), "pub mod error; pub mod parse;");
+    let third = analyze(&host);
+    assert_eq!(third["snapshot_id"], first["snapshot_id"]);
+    assert_eq!(third["observation"]["streak"], 3);
+    assert_eq!(
+        host.db()
+            .unwrap()
+            .require("snapshot", first["snapshot_id"].as_str().unwrap())
+            .unwrap(),
+        first
+    );
+    write(&root.join("src/lib.rs"), "pub fn hello() {}");
+    let low = analyze(&host);
+    assert_eq!(low["observation"]["streak"], 0);
+    assert_eq!(low["observation"]["reason"], "below_open_threshold");
+}
+
 #[test]
 fn actual_passing_candidate_changed_after_verification_cannot_be_submitted() {
     let (t, first) = fixture();

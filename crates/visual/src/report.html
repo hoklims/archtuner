@@ -48,6 +48,10 @@ aside button small{display:block;font-size:11px;color:var(--muted);margin-top:4p
 footer{margin-top:12px;padding-top:12px;border-top:1px solid var(--grid)}
 @media(max-width:850px){.board{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid var(--grid);max-height:none}.toolbar input{width:100%}.toolbar>div:first-child{width:100%}#stage{height:clamp(300px,50vh,580px)}.summary{gap:10px;font-size:12px}.summary b{font-size:16px}button{padding:6px 10px}body{padding-top:16px}}
 @media print{button,select,input,.toolbar,#help{display:none}.board{display:block}aside{max-height:none}.canvas{break-inside:avoid}}
+#review{padding:14px 18px;margin:0 0 18px;border:1px solid var(--stroke);border-left:4px solid var(--accent);border-radius:8px;background:var(--mask);overflow-wrap:anywhere}
+#review[data-status="regression"],#review[data-status="indeterminate"]{border-left-color:var(--cycle)}
+#review h2{font-size:18px}#review p{margin-top:5px}#review button{margin-top:8px;text-align:left;overflow-wrap:anywhere}
+#review .mono{color:var(--muted)}
 </style>
 </head>
 <body>
@@ -57,6 +61,7 @@ footer{margin-top:12px;padding-top:12px;border-top:1px solid var(--grid)}
 <button id="theme">Thème clair</button>
 <button id="saveSvg">Exporter en SVG</button><button id="saveJson">JSON Archify</button>
 </nav></header>
+<section id="review" aria-label="Bilan de la comparaison" hidden></section>
 <div class="row"><nav id="switcher" aria-label="Version"><button id="base">Observé</button><button id="next">Cible</button></nav><span id="revision"></span></div>
 <div class="summary" id="summary"></div>
 <p id="delta"></p>
@@ -85,7 +90,7 @@ footer{margin-top:12px;padding-top:12px;border-top:1px solid var(--grid)}
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
-const {views,comparable}=JSON.parse($('facts').textContent);
+const {views,comparable,review}=JSON.parse($('facts').textContent);
 const names={added:'ajout',removed:'retrait',moved:'déplacement',changed:'modification'};
 let side=0,focusId='',box,drag;
 const current=()=>views[side],canvas=()=>$('map'+side);
@@ -208,7 +213,55 @@ $('saveSvg').onclick=()=>{
   label.setAttribute('x','12');label.setAttribute('y','19');label.setAttribute('class','numbers');svg.append(label);
   save(new XMLSerializer().serializeToString(svg),'svg','image/svg+xml')
 };
-theme();select(0);
+function reviewSummary(r){
+  const panel=$('review'),c=r.cycles;
+  const id=s=>(s.commit||s.scan_id).slice(0,12);
+  const title=r.pull_request?.number?'PR #'+r.pull_request.number:r.pull_request?'Revue de branche':'Comparaison';
+  document.querySelector('h1').textContent=title+' · Dépendances';
+  $('base').textContent='Base · '+id(r.base);
+  $('next').textContent='Après · '+id(r.head);
+  panel.hidden=false;panel.dataset.status=r.status;
+  const verdict=r.status==='regression'?'Régression détectée':r.status==='indeterminate'?'Revue nécessaire':
+    r.unchanged_inputs?'Sources analysées identiques':'Aucune nouvelle régression observée';
+  add(panel,'h2',verdict);
+  const count=(n,one,many)=>n+' '+(n===1?one:many);
+  const groups=[[c.added,'nouveau','nouveaux'],[c.grown,'élargi','élargis'],[c.changed,'réorganisé','réorganisés'],
+    [c.removed,'résolu','résolus'],[c.shrunk,'réduit','réduits'],[c.unchanged,'existant','existants'],
+    [c.uncertain,'incertain','incertains'],[c.newly_observed,'nouvellement visible','nouvellement visibles']]
+    .filter(([items])=>items.length).map(([items,one,many])=>count(items.length,one,many));
+  add(panel,'p',count(r.files.length,'fichier modifié','fichiers modifiés')+', dont '+r.files.filter(f=>f.module).length+' dans le graphe. '+
+    (groups.length?'Groupes cycliques · '+groups.join(' · ')+'.':'Aucun cycle observé.'));
+  const drift=s=>(s.score.drift_high_bp/100).toFixed(2).replace('.',',');
+  const reasons={'incomplete import coverage':'imports incomplets','new unresolved imports':'nouveaux imports non résolus',
+    'different policies':'politiques différentes','different forecasts':'prévisions différentes','different catalogs':'catalogues différents',
+    'different capture profiles':'profils différents','different analyzer builds':'versions du moteur différentes',
+    'new unresolved qualified paths':'nouveaux chemins non résolus',
+    'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués'};
+  add(panel,'p',r.score.comparable?'Dérive · '+drift(r.base)+' → '+drift(r.head):
+    'Dérive non comparée · '+r.score.reasons.map(x=>reasons[x]||x).join(', ')+'.');
+  if(c.newly_observed.length)add(panel,'p','La résolution de certains imports a changé. Un cycle nouvellement visible peut être antérieur à cette révision.');
+  for(const edge of (r.edges.newly_observed||[]).slice(0,4))
+    add(panel,'p','Lien potentiellement antérieur · '+edge.file+':'+edge.line+' → '+edge.to,'mono');
+  for(const name of r.new_rule_failures.slice(0,5))add(panel,'p','Nouvelle violation · '+name);
+  for(const i of [...r.imports.added,...r.qualified_paths.added].slice(0,4))add(panel,'p',i.file+':'+i.line+' · '+i.reason,'mono');
+  function cyclePath(container,steps,index){
+    const text=steps.slice(0,10).map(s=>s.file+':'+s.line).concat(steps.length>10?'…':steps[0].from).join(' → ');
+    const node=views[index].nodes.find(n=>n.path===steps[0].file);
+    if(node)button(container,text,()=>{select(index);$('mode').value='cycles';choose(node.id)});
+    else add(container,'p',text,'mono');
+  }
+  for(const steps of c.witnesses.slice(0,4))cyclePath(panel,steps,1);
+  if(c.evidence.base.length){
+    const detail=add(panel,'details','');
+    add(detail,'summary','Localiser les cycles par révision');
+    for(const [index,groups] of [c.evidence.base,c.evidence.head].entries()){
+      if(groups.length)add(detail,'p',index?'Après':'Base','eyebrow');
+      for(const entry of groups.slice(0,12))cyclePath(detail,entry.path,index);
+    }
+  }
+  if(r.files.some(f=>f.status==='R'))add(panel,'p','Le bilan rapproche les chemins renommés. La carte conserve les identifiants propres à chaque version.','mono');
+}
+theme();if(review)reviewSummary(review);select(review?1:0);
 </script>
 </body>
 </html>

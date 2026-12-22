@@ -1,0 +1,1184 @@
+//! Pure static resolution of JavaScript/TypeScript `tsconfig.json`, `jsconfig.json`,
+//! and `package.json` manifests inside the scanned root.
+//! Never executes code or reads outside the inventoried tree.
+
+use super::lex::Lang;
+use super::resolve::{dir, join};
+use serde_json::Value;
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+
+pub(super) const MAX_EXTENDS_DEPTH: usize = 4;
+const MAX_CONDITION_DEPTH: usize = 8;
+
+const ESM_CONDITIONS: &[&str] = &[
+    "source",
+    "development",
+    "bun",
+    "typescript",
+    "import",
+    "module",
+    "default",
+    "node",
+    "browser",
+    "require",
+    "types",
+];
+
+const CJS_CONDITIONS: &[&str] = &[
+    "source",
+    "development",
+    "bun",
+    "typescript",
+    "require",
+    "default",
+    "node",
+    "browser",
+    "import",
+    "module",
+    "types",
+];
+
+fn export_conditions(import_kind: &str) -> &'static [&'static str] {
+    if import_kind == "require" {
+        CJS_CONDITIONS
+    } else {
+        ESM_CONDITIONS
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PathRule {
+    prefix: String,
+    suffix: String,
+    wildcard: bool,
+    targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RawTsConfig {
+    extends: Vec<String>,
+    base_url: Option<String>,
+    paths: Option<Vec<PathRule>>,
+    out_dir: Option<String>,
+    root_dir: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct EffectiveTsConfig {
+    base_url: Option<String>,
+    paths_base: String,
+    paths: Vec<PathRule>,
+    out_dir: Option<String>,
+    root_dir: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PackageInfo {
+    dir: String,
+    name: Option<String>,
+    exports: Option<Value>,
+    imports: Option<Value>,
+    main: Option<String>,
+    module: Option<String>,
+    types: Option<String>,
+    in_workspace: bool,
+}
+
+#[derive(Default)]
+pub(super) struct JsResolver {
+    tsconfigs: Map<String, EffectiveTsConfig>,
+    packages_by_dir: Map<String, PackageInfo>,
+    packages_by_name: Map<String, Vec<String>>,
+    tsconfig_dirs: Map<String, (Option<String>, Option<String>)>,
+}
+
+/// Strip JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`.
+pub(super) fn strip_jsonc(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        if in_str {
+            no_comments.push(b[i]);
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 1;
+                no_comments.push(b[i]);
+            } else if b[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            in_str = true;
+            no_comments.push(b[i]);
+            i += 1;
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                if b[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            no_comments.push(b[i]);
+            i += 1;
+        }
+    }
+
+    // Second pass: remove trailing commas before `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut in_str = false;
+    while j < no_comments.len() {
+        let c = no_comments[j];
+        if in_str {
+            out.push(c);
+            if c == b'\\' && j + 1 < no_comments.len() {
+                j += 1;
+                out.push(no_comments[j]);
+            } else if c == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            out.push(c);
+            j += 1;
+            continue;
+        }
+        if c == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        j += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn parse_jsonc(text: &str) -> Option<Value> {
+    serde_json::from_str(&strip_jsonc(text)).ok()
+}
+
+pub(super) fn extract_extends(text: &str) -> Vec<String> {
+    let Some(val) = parse_jsonc(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(ext) = val.get("extends") {
+        if let Some(s) = ext.as_str() {
+            out.push(s.to_owned());
+        } else if let Some(arr) = ext.as_array() {
+            for item in arr.iter().filter_map(Value::as_str) {
+                out.push(item.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_path_rule(pattern: &str, targets: &Value) -> Option<PathRule> {
+    let list: Vec<String> = targets
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 512)
+        .map(ToOwned::to_owned)
+        .collect();
+    if list.is_empty() {
+        return None;
+    }
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        if suffix.contains('*') {
+            return None;
+        }
+        Some(PathRule {
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
+            wildcard: true,
+            targets: list,
+        })
+    } else {
+        Some(PathRule {
+            prefix: pattern.to_owned(),
+            suffix: String::new(),
+            wildcard: false,
+            targets: list,
+        })
+    }
+}
+
+fn parse_raw_tsconfig(val: &Value) -> RawTsConfig {
+    let mut cfg = RawTsConfig::default();
+    if let Some(ext) = val.get("extends") {
+        if let Some(s) = ext.as_str() {
+            cfg.extends.push(s.to_owned());
+        } else if let Some(arr) = ext.as_array() {
+            for item in arr.iter().filter_map(Value::as_str) {
+                cfg.extends.push(item.to_owned());
+            }
+        }
+    }
+    if let Some(co) = val.get("compilerOptions").and_then(Value::as_object) {
+        cfg.base_url = co
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        cfg.out_dir = co
+            .get("outDir")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        cfg.root_dir = co
+            .get("rootDir")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(paths_obj) = co.get("paths").and_then(Value::as_object) {
+            let mut rules = Vec::new();
+            for (pat, targets) in paths_obj {
+                if let Some(rule) = parse_path_rule(pat, targets) {
+                    rules.push(rule);
+                }
+            }
+            cfg.paths = Some(rules);
+        }
+    }
+    cfg
+}
+
+fn is_test_or_fixture_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.split('/').any(|s| {
+        matches!(
+            s,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "benches"
+                | "fixtures"
+                | "__fixtures__"
+        )
+    })
+}
+
+fn matches_workspace_glob(pattern: &str, pkg_dir: &str) -> bool {
+    let pat = pattern
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    if pat.is_empty() || pat.starts_with('!') {
+        return false;
+    }
+    glob_match_segments(
+        &pat.split('/').collect::<Vec<_>>(),
+        &pkg_dir
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(super) fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            glob_match_segments(&pat[1..], path)
+                || (!path.is_empty() && glob_match_segments(pat, &path[1..]))
+        }
+        (Some(p), Some(s)) => glob_match_part(p, s) && glob_match_segments(&pat[1..], &path[1..]),
+        _ => false,
+    }
+}
+
+fn glob_match_part(pat: &str, text: &str) -> bool {
+    if pat == "*" {
+        return true;
+    }
+    if !pat.contains('*') {
+        return pat == text;
+    }
+    let parts: Vec<&str> = pat.split('*').collect();
+    let mut rest = text;
+    if !parts[0].is_empty() {
+        let Some(after) = rest.strip_prefix(parts[0]) else {
+            return false;
+        };
+        rest = after;
+    }
+    let last = *parts.last().unwrap();
+    if !last.is_empty() {
+        let Some(before) = rest.strip_suffix(last) else {
+            return false;
+        };
+        rest = before;
+    }
+    for mid in &parts[1..parts.len() - 1] {
+        if mid.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(mid) else {
+            return false;
+        };
+        rest = &rest[pos + mid.len()..];
+    }
+    true
+}
+
+fn resolve_extends_target(
+    base_file: &str,
+    spec: &str,
+    raw_configs: &Map<String, RawTsConfig>,
+) -> Option<String> {
+    if !spec.starts_with("./") && !spec.starts_with("../") {
+        return None;
+    }
+    let base_dir = dir(base_file);
+    let candidate = join(base_dir, spec)?;
+    if raw_configs.contains_key(&candidate) {
+        return Some(candidate);
+    }
+    if !candidate.ends_with(".json") {
+        let with_ext = format!("{candidate}.json");
+        if raw_configs.contains_key(&with_ext) {
+            return Some(with_ext);
+        }
+        let nested = if candidate.is_empty() {
+            "tsconfig.json".to_owned()
+        } else {
+            format!("{candidate}/tsconfig.json")
+        };
+        if raw_configs.contains_key(&nested) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn resolve_effective_tsconfig(
+    path: &str,
+    raw_configs: &Map<String, RawTsConfig>,
+    depth: usize,
+    visited: &mut Set<String>,
+) -> EffectiveTsConfig {
+    let Some(raw) = raw_configs.get(path) else {
+        return EffectiveTsConfig::default();
+    };
+    if depth > MAX_EXTENDS_DEPTH || !visited.insert(path.to_owned()) {
+        return EffectiveTsConfig::default();
+    }
+    let cfg_dir = dir(path);
+    let mut effective = EffectiveTsConfig {
+        paths_base: cfg_dir.to_owned(),
+        ..Default::default()
+    };
+
+    // In TS 5+, extends can be a list; earlier entries have lower precedence than later entries.
+    for ext in &raw.extends {
+        if let Some(parent_path) = resolve_extends_target(path, ext, raw_configs) {
+            let parent = resolve_effective_tsconfig(&parent_path, raw_configs, depth + 1, visited);
+            if parent.base_url.is_some() {
+                effective.base_url = parent.base_url;
+            }
+            if !parent.paths.is_empty() {
+                effective.paths = parent.paths;
+                effective.paths_base = parent.paths_base;
+            }
+            if parent.out_dir.is_some() {
+                effective.out_dir = parent.out_dir;
+            }
+            if parent.root_dir.is_some() {
+                effective.root_dir = parent.root_dir;
+            }
+        }
+    }
+
+    if let Some(base_url) = &raw.base_url {
+        if let Some(joined) = join(cfg_dir, base_url) {
+            effective.base_url = Some(joined);
+        }
+    }
+    if let Some(out_dir) = &raw.out_dir {
+        if let Some(joined) = join(cfg_dir, out_dir) {
+            effective.out_dir = Some(joined);
+        }
+    }
+    if let Some(root_dir) = &raw.root_dir {
+        if let Some(joined) = join(cfg_dir, root_dir) {
+            effective.root_dir = Some(joined);
+        }
+    }
+    if let Some(paths) = &raw.paths {
+        effective.paths = paths.clone();
+        effective.paths_base = effective
+            .base_url
+            .clone()
+            .unwrap_or_else(|| cfg_dir.to_owned());
+    } else if raw.base_url.is_some() {
+        if let Some(b) = &effective.base_url {
+            effective.paths_base = b.clone();
+        }
+    }
+
+    visited.remove(path);
+    effective
+}
+
+impl JsResolver {
+    pub fn build(manifests: &Map<String, String>) -> Self {
+        let mut raw_tsconfigs = Map::new();
+        let mut raw_packages = Vec::new();
+        let mut workspace_globs = Vec::new();
+
+        for (path, text) in manifests {
+            let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if name == "package.json" {
+                if is_test_or_fixture_path(path) {
+                    continue;
+                }
+                let Some(val) = serde_json::from_str::<Value>(text).ok() else {
+                    continue;
+                };
+                if path == "package.json" {
+                    if let Some(ws) = val.get("workspaces") {
+                        if let Some(arr) = ws.as_array() {
+                            workspace_globs
+                                .extend(arr.iter().filter_map(Value::as_str).map(String::from));
+                        } else if let Some(arr) = ws.get("packages").and_then(Value::as_array) {
+                            workspace_globs
+                                .extend(arr.iter().filter_map(Value::as_str).map(String::from));
+                        }
+                    }
+                }
+                let pkg_dir = dir(path).to_owned();
+                let pkg_name = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 214)
+                    .map(ToOwned::to_owned);
+                raw_packages.push(PackageInfo {
+                    dir: pkg_dir,
+                    name: pkg_name,
+                    exports: val.get("exports").cloned(),
+                    imports: val.get("imports").cloned(),
+                    main: val
+                        .get("main")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    module: val
+                        .get("module")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    types: val
+                        .get("types")
+                        .or_else(|| val.get("typings"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    in_workspace: false,
+                });
+            } else if name.ends_with(".json") {
+                if let Some(val) = parse_jsonc(text) {
+                    raw_tsconfigs.insert(path.clone(), parse_raw_tsconfig(&val));
+                }
+            }
+        }
+
+        let mut resolver = Self::default();
+
+        // Resolve primary tsconfig.json / jsconfig.json per directory (prefer tsconfig.json).
+        let mut primary_by_dir: Map<String, String> = Map::new();
+        for path in raw_tsconfigs.keys() {
+            let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if name == "tsconfig.json" {
+                primary_by_dir.insert(dir(path).to_owned(), path.clone());
+            } else if name == "jsconfig.json" {
+                primary_by_dir
+                    .entry(dir(path).to_owned())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+        for (cfg_dir, path) in primary_by_dir {
+            let mut visited = Set::new();
+            let eff = resolve_effective_tsconfig(&path, &raw_tsconfigs, 0, &mut visited);
+            resolver
+                .tsconfig_dirs
+                .insert(cfg_dir.clone(), (eff.out_dir.clone(), eff.root_dir.clone()));
+            resolver.tsconfigs.insert(cfg_dir, eff);
+        }
+
+        for mut pkg in raw_packages {
+            pkg.in_workspace = workspace_globs
+                .iter()
+                .any(|glob| matches_workspace_glob(glob, &pkg.dir));
+            if let Some(name) = &pkg.name {
+                resolver
+                    .packages_by_name
+                    .entry(name.clone())
+                    .or_default()
+                    .push(pkg.dir.clone());
+            }
+            resolver.packages_by_dir.insert(pkg.dir.clone(), pkg);
+        }
+
+        resolver
+    }
+
+    pub fn resolve<'a>(
+        &self,
+        file: &str,
+        spec: &str,
+        import_kind: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) -> Result<(), &'static str> {
+        if spec.starts_with('#') {
+            if let Some(pkg) = self.nearest_package(file) {
+                if let Some(imports) = &pkg.imports {
+                    if self.resolve_subpath_map(
+                        file,
+                        pkg,
+                        imports,
+                        spec,
+                        import_kind,
+                        true,
+                        sources,
+                        candidates,
+                    ) {
+                        return Ok(());
+                    }
+                }
+            }
+            // Fallback: some repos alias `#*` in tsconfig paths.
+            if let Some(ts) = self.nearest_tsconfig(file) {
+                if self.resolve_ts_paths(ts, spec, sources, candidates) {
+                    return Ok(());
+                }
+            }
+            return Err("package_or_alias");
+        }
+
+        // 1. Check nearest tsconfig.json / jsconfig.json `paths`.
+        if let Some(ts) = self.nearest_tsconfig(file) {
+            if self.resolve_ts_paths(ts, spec, sources, candidates) {
+                return Ok(());
+            }
+        }
+
+        // 2. Check nearest tsconfig.json / jsconfig.json `baseUrl` before workspace packages.
+        if let Some(ts) = self.nearest_tsconfig(file) {
+            if let Some(base_url) = &ts.base_url {
+                if let Some(target) = join(base_url, spec) {
+                    resolve_ts_target(&target, sources, candidates);
+                    if !candidates.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // 3. Check workspace and self `package.json` definitions.
+        if self.resolve_package_spec(file, spec, import_kind, sources, candidates) {
+            return Ok(());
+        }
+
+        Err("package_or_alias")
+    }
+
+    fn nearest_tsconfig(&self, file: &str) -> Option<&EffectiveTsConfig> {
+        let mut cur = dir(file);
+        loop {
+            if let Some(ts) = self.tsconfigs.get(cur) {
+                return Some(ts);
+            }
+            if cur.is_empty() {
+                return None;
+            }
+            cur = dir(cur);
+        }
+    }
+
+    fn nearest_package(&self, file: &str) -> Option<&PackageInfo> {
+        let mut cur = dir(file);
+        loop {
+            if let Some(pkg) = self.packages_by_dir.get(cur) {
+                return Some(pkg);
+            }
+            if cur.is_empty() {
+                return None;
+            }
+            cur = dir(cur);
+        }
+    }
+
+    fn resolve_ts_paths<'a>(
+        &self,
+        ts: &EffectiveTsConfig,
+        spec: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) -> bool {
+        let mut best: Option<(&PathRule, &str)> = None;
+        for rule in &ts.paths {
+            if !rule.wildcard {
+                if spec == rule.prefix {
+                    best = Some((rule, ""));
+                    break;
+                }
+            } else if spec.len() >= rule.prefix.len() + rule.suffix.len()
+                && spec.starts_with(&rule.prefix)
+                && spec.ends_with(&rule.suffix)
+            {
+                let stem = &spec[rule.prefix.len()..spec.len() - rule.suffix.len()];
+                let better = match best {
+                    None => true,
+                    Some((prev, _)) => {
+                        (rule.prefix.len(), rule.suffix.len())
+                            > (prev.prefix.len(), prev.suffix.len())
+                    }
+                };
+                if better {
+                    best = Some((rule, stem));
+                }
+            }
+        }
+
+        let Some((rule, stem)) = best else {
+            return false;
+        };
+
+        for raw_target in &rule.targets {
+            let expanded = if rule.wildcard {
+                raw_target.replacen('*', stem, 1)
+            } else {
+                raw_target.clone()
+            };
+            if let Some(target) = join(&ts.paths_base, &expanded) {
+                resolve_ts_target(&target, sources, candidates);
+                if !candidates.is_empty() {
+                    return true;
+                }
+                // Handle wildcard `*.ts` target when specifier carried `.js`/`.mjs`/`.cjs`/`.jsx`.
+                if rule.wildcard {
+                    if let Some(alt_stem) = strip_js_extension(stem) {
+                        let alt_expanded = raw_target.replacen('*', alt_stem, 1);
+                        if let Some(alt_target) = join(&ts.paths_base, &alt_expanded) {
+                            resolve_ts_target(&alt_target, sources, candidates);
+                            if !candidates.is_empty() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn resolve_package_spec<'a>(
+        &self,
+        file: &str,
+        spec: &str,
+        import_kind: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) -> bool {
+        let (pkg_name, subpath) = split_package_spec(spec);
+        let Some(dirs) = self.packages_by_name.get(pkg_name) else {
+            return false;
+        };
+
+        let enclosing_dir = self.nearest_package(file).map(|p| p.dir.as_str());
+        let selected_dirs: Vec<&String> = if dirs.len() == 1 {
+            dirs.iter().collect()
+        } else if enclosing_dir.is_some_and(|enc| dirs.iter().any(|d| d == enc)) {
+            let enc = enclosing_dir.unwrap();
+            dirs.iter().filter(|d| d.as_str() == enc).collect()
+        } else {
+            let ws: Vec<&String> = dirs
+                .iter()
+                .filter(|d| self.packages_by_dir.get(*d).is_some_and(|p| p.in_workspace))
+                .collect();
+            if ws.is_empty() {
+                dirs.iter().collect()
+            } else {
+                ws
+            }
+        };
+
+        for pkg_dir in selected_dirs {
+            let Some(pkg) = self.packages_by_dir.get(pkg_dir) else {
+                continue;
+            };
+            self.resolve_in_package(file, pkg, &subpath, import_kind, sources, candidates);
+        }
+        !candidates.is_empty()
+    }
+
+    fn resolve_in_package<'a>(
+        &self,
+        file: &str,
+        pkg: &PackageInfo,
+        subpath: &str,
+        import_kind: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) {
+        if let Some(exports) = &pkg.exports {
+            self.resolve_exports(
+                file,
+                pkg,
+                exports,
+                subpath,
+                import_kind,
+                sources,
+                candidates,
+            );
+            return;
+        }
+        if subpath == "." {
+            let fields = if import_kind == "require" {
+                [&pkg.main, &pkg.module, &pkg.types]
+            } else {
+                [&pkg.module, &pkg.main, &pkg.types]
+            };
+            for field in fields.into_iter().flatten() {
+                self.resolve_pkg_target(pkg, field, sources, candidates);
+                if !candidates.is_empty() {
+                    return;
+                }
+            }
+            for fallback in ["src/index", "index"] {
+                self.resolve_pkg_target(pkg, fallback, sources, candidates);
+                if !candidates.is_empty() {
+                    return;
+                }
+            }
+        } else {
+            self.resolve_pkg_target(pkg, subpath, sources, candidates);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_exports<'a>(
+        &self,
+        file: &str,
+        pkg: &PackageInfo,
+        exports: &Value,
+        subpath: &str,
+        import_kind: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) {
+        match exports {
+            Value::String(_) | Value::Array(_) => {
+                if subpath == "." {
+                    self.resolve_condition_value(
+                        file,
+                        pkg,
+                        exports,
+                        None,
+                        import_kind,
+                        false,
+                        sources,
+                        candidates,
+                        0,
+                    );
+                }
+            }
+            Value::Object(map) => {
+                let is_subpath_map = map.keys().any(|k| k.starts_with('.'));
+                if !is_subpath_map {
+                    if subpath == "." {
+                        self.resolve_condition_value(
+                            file,
+                            pkg,
+                            exports,
+                            None,
+                            import_kind,
+                            false,
+                            sources,
+                            candidates,
+                            0,
+                        );
+                    }
+                    return;
+                }
+                self.resolve_subpath_map(
+                    file,
+                    pkg,
+                    exports,
+                    subpath,
+                    import_kind,
+                    false,
+                    sources,
+                    candidates,
+                );
+            }
+            _ => (),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_subpath_map<'a>(
+        &self,
+        file: &str,
+        pkg: &PackageInfo,
+        map_val: &Value,
+        subpath: &str,
+        import_kind: &str,
+        allow_package_targets: bool,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) -> bool {
+        let Some(map) = map_val.as_object() else {
+            return false;
+        };
+        if let Some(exact) = map.get(subpath) {
+            if exact.is_null() {
+                return false;
+            }
+            self.resolve_condition_value(
+                file,
+                pkg,
+                exact,
+                None,
+                import_kind,
+                allow_package_targets,
+                sources,
+                candidates,
+                0,
+            );
+            return !candidates.is_empty();
+        }
+
+        // Pattern match: single `*` wildcard or legacy trailing `/` directory mapping.
+        let mut best: Option<(&Value, String, usize, usize)> = None;
+        for (key, val) in map {
+            if let Some((prefix, suffix)) = key.split_once('*') {
+                if suffix.contains('*') {
+                    continue;
+                }
+                if subpath.len() >= prefix.len() + suffix.len()
+                    && subpath.starts_with(prefix)
+                    && subpath.ends_with(suffix)
+                {
+                    let stem = &subpath[prefix.len()..subpath.len() - suffix.len()];
+                    let better = match &best {
+                        None => true,
+                        Some((_, _, p_len, s_len)) => {
+                            (prefix.len(), suffix.len()) > (*p_len, *s_len)
+                        }
+                    };
+                    if better {
+                        best = Some((val, stem.to_owned(), prefix.len(), suffix.len()));
+                    }
+                }
+            } else if key.ends_with('/') && subpath.starts_with(key) {
+                let tail = &subpath[key.len()..];
+                let better = match &best {
+                    None => true,
+                    Some((_, _, p_len, s_len)) => (key.len(), 0) > (*p_len, *s_len),
+                };
+                if better {
+                    best = Some((val, tail.to_owned(), key.len(), 0));
+                }
+            }
+        }
+
+        let Some((target_val, matched, _, _)) = best else {
+            return false;
+        };
+        if target_val.is_null() {
+            return false;
+        }
+        self.resolve_condition_value(
+            file,
+            pkg,
+            target_val,
+            Some(&matched),
+            import_kind,
+            allow_package_targets,
+            sources,
+            candidates,
+            0,
+        );
+        !candidates.is_empty()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_condition_value<'a>(
+        &self,
+        file: &str,
+        pkg: &PackageInfo,
+        val: &Value,
+        matched: Option<&str>,
+        import_kind: &str,
+        allow_package_targets: bool,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+        depth: usize,
+    ) {
+        if depth > MAX_CONDITION_DEPTH {
+            return;
+        }
+        match val {
+            Value::String(s) => {
+                let target = match matched {
+                    Some(stem) if s.contains('*') => s.replacen('*', stem, 1),
+                    Some(tail) if s.ends_with('/') => format!("{s}{tail}"),
+                    _ => s.clone(),
+                };
+                if allow_package_targets && !target.starts_with("./") {
+                    if !target.starts_with("../")
+                        && !target.starts_with('/')
+                        && !target.starts_with('#')
+                        && !target.is_empty()
+                    {
+                        self.resolve_package_spec(file, &target, import_kind, sources, candidates);
+                    }
+                    return;
+                }
+                self.resolve_pkg_target(pkg, &target, sources, candidates);
+                if candidates.is_empty() {
+                    if let Some(stem) = matched {
+                        if s.contains('*') {
+                            if let Some(alt_stem) = strip_js_extension(stem) {
+                                let alt = s.replacen('*', alt_stem, 1);
+                                self.resolve_pkg_target(pkg, &alt, sources, candidates);
+                            }
+                        }
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    self.resolve_condition_value(
+                        file,
+                        pkg,
+                        item,
+                        matched,
+                        import_kind,
+                        allow_package_targets,
+                        sources,
+                        candidates,
+                        depth + 1,
+                    );
+                    if !candidates.is_empty() {
+                        return;
+                    }
+                }
+            }
+            Value::Object(obj) => {
+                let conditions = export_conditions(import_kind);
+                for cond in conditions {
+                    if let Some(sub) = obj.get(*cond) {
+                        self.resolve_condition_value(
+                            file,
+                            pkg,
+                            sub,
+                            matched,
+                            import_kind,
+                            allow_package_targets,
+                            sources,
+                            candidates,
+                            depth + 1,
+                        );
+                        if !candidates.is_empty() {
+                            return;
+                        }
+                    }
+                }
+                for (k, sub) in obj {
+                    if !conditions.contains(&k.as_str()) {
+                        self.resolve_condition_value(
+                            file,
+                            pkg,
+                            sub,
+                            matched,
+                            import_kind,
+                            allow_package_targets,
+                            sources,
+                            candidates,
+                            depth + 1,
+                        );
+                        if !candidates.is_empty() {
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn resolve_pkg_target<'a>(
+        &self,
+        pkg: &PackageInfo,
+        rel_target: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) {
+        let Some(joined) = join(&pkg.dir, rel_target) else {
+            return;
+        };
+        resolve_ts_target(&joined, sources, candidates);
+        if !candidates.is_empty() {
+            return;
+        }
+
+        // If the target points into a compiled output directory (outDir or dist/build),
+        // map it back to rootDir or src when the compiled file is absent from sources.
+        let mut rewritten = None;
+        if let Some((Some(out_dir), root_dir)) = self.tsconfig_dirs.get(&pkg.dir) {
+            if let Some(tail) = strip_dir_prefix(&joined, out_dir) {
+                let src_base = root_dir
+                    .clone()
+                    .or_else(|| join(&pkg.dir, "src"))
+                    .unwrap_or_else(|| pkg.dir.clone());
+                rewritten = join(&src_base, tail);
+            }
+        }
+        if rewritten.is_none() {
+            for build_dir in ["dist", "build", "out"] {
+                if let Some(out_dir) = join(&pkg.dir, build_dir) {
+                    if let Some(tail) = strip_dir_prefix(&joined, &out_dir) {
+                        if let Some(src_dir) = join(&pkg.dir, "src") {
+                            rewritten = join(&src_dir, tail);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(alt) = rewritten {
+            resolve_ts_target(&alt, sources, candidates);
+        }
+    }
+}
+
+fn strip_dir_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    path.strip_prefix(prefix)?.strip_prefix('/')
+}
+
+fn split_package_spec(spec: &str) -> (&str, String) {
+    if spec.starts_with('@') {
+        let mut parts = spec.splitn(3, '/');
+        let scope = parts.next().unwrap_or("");
+        let name = parts.next();
+        let rest = parts.next();
+        if let Some(n) = name {
+            let pkg_len = scope.len() + 1 + n.len();
+            let pkg = &spec[..pkg_len];
+            let sub = match rest {
+                Some(r) if !r.is_empty() => format!("./{r}"),
+                _ => ".".to_owned(),
+            };
+            return (pkg, sub);
+        }
+    }
+    match spec.split_once('/') {
+        Some((pkg, rest)) if !rest.is_empty() => (pkg, format!("./{rest}")),
+        Some((pkg, _)) => (pkg, ".".to_owned()),
+        None => (spec, ".".to_owned()),
+    }
+}
+
+fn strip_js_extension(s: &str) -> Option<&str> {
+    for ext in [".js", ".mjs", ".cjs", ".jsx", ".d.ts", ".d.mts", ".d.cts"] {
+        if let Some(stripped) = s.strip_suffix(ext) {
+            return Some(stripped);
+        }
+    }
+    None
+}
+
+pub(super) fn resolve_ts_target<'a>(
+    target: &str,
+    sources: &'a Map<String, (Lang, String)>,
+    candidates: &mut Set<&'a str>,
+) {
+    fn check<'a>(
+        p: String,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) {
+        if let Some((name, _)) = sources.get_key_value(&p) {
+            candidates.insert(name.as_str());
+        }
+    }
+    if target.is_empty() {
+        for e in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"] {
+            check(format!("index.{e}"), sources, candidates);
+        }
+        return;
+    }
+    let file_name = target.rsplit('/').next().unwrap_or("");
+    for (decl_ext, src_exts) in [
+        (".d.ts", &["ts", "tsx"][..]),
+        (".d.mts", &["mts"][..]),
+        (".d.cts", &["cts"][..]),
+    ] {
+        if let Some(stem) = target.strip_suffix(decl_ext) {
+            for e in src_exts {
+                check(format!("{stem}.{e}"), sources, candidates);
+            }
+            if candidates.is_empty() {
+                check(target.to_owned(), sources, candidates);
+            }
+            return;
+        }
+    }
+    let ext = file_name.rsplit_once('.').map(|t| t.1);
+    match ext {
+        Some(ext @ ("js" | "mjs" | "cjs" | "jsx")) => {
+            check(target.to_owned(), sources, candidates);
+            let base = &target[..target.len() - ext.len()];
+            for e in match ext {
+                "mjs" => &["mts"][..],
+                "cjs" => &["cts"][..],
+                "jsx" => &["tsx"][..],
+                _ => &["ts", "tsx"][..],
+            } {
+                check(format!("{base}{e}"), sources, candidates);
+            }
+            if candidates.is_empty() {
+                let dir_base = base.trim_end_matches('.');
+                for e in match ext {
+                    "mjs" => &["mts"][..],
+                    "cjs" => &["cts"][..],
+                    "jsx" => &["tsx"][..],
+                    _ => &["ts", "tsx"][..],
+                } {
+                    check(format!("{dir_base}/index.{e}"), sources, candidates);
+                }
+            }
+        }
+        Some("ts" | "tsx" | "mts" | "cts") => check(target.to_owned(), sources, candidates),
+        _ => {
+            for e in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"] {
+                check(format!("{target}.{e}"), sources, candidates);
+                check(format!("{target}/index.{e}"), sources, candidates);
+            }
+        }
+    }
+}

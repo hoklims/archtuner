@@ -41,6 +41,10 @@ pub struct Assessment {
     /// Une fin de plan non admissible n'interdit pas de prolonger ce préfixe.
     pub terminal: Check,
     /// Majorant valide pour ce plan ET tous ses prolongements, sinon None.
+    /// En mode scalaire (`pareto = false`), si ce majorant `U` est strictement
+    /// inférieur au meilleur gain `B`, le moteur ne développe pas le sous-arbre.
+    /// Un descendant de gain `G > U` échappe alors au contrôle `INVALID_UPPER_BOUND`.
+    /// Le modèle [`Problem`] doit garantir la validité des majorants des branches élaguées.
     pub upper: Option<i128>,
     /// Valeur exacte du candidat, requise lorsque les deux contrôles passent.
     pub value: Option<Value>,
