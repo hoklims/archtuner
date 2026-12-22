@@ -1,0 +1,53 @@
+# Planning and checking a refactoring
+
+[README](../README.md) · [Français](fr/planning.md)
+
+## Comparing recommendations
+
+```sh
+archtuner optimize --root . --state ../archtuner-state --max-nodes 500 --out ../options
+archtuner simulate --graph docs/self/before.json --out ../discovery
+archtuner simulate --graph docs/self/before.json --catalog examples/self-catalog.json --out ../scenario
+```
+
+Read `recommendations.md` alongside `decision.json`. The French summary shows up to three distinct interventions plus keeping the current structure. The selected non-empty plan comes first, followed by distinct trade-offs and eligible single steps. Exploratory options can have negative value. The new `split_module` hypothesis redirects imports from multiple reciprocal consumers to a shared Rust module. Check that the consumers actually use a common responsibility. No source file is written by discovery.
+
+The `recommendations` object is also returned by `optimize`, `watch` and stored plan explanations. Each option records its actions, source evidence, blockers, full plan and first step. Only `search.decision` governs the existing service workflow. Alternatives have no claimable plan ID. `NODE_LIMIT` reports a partial search. The 512-action discovery cap preserves the existing families first. If `omitted_extractions` is positive, optimality refers only to the retained domain and the engine withholds automatic execution.
+
+On the historical graph with the supplied catalog, the model estimates 126.5 net minutes for the plan and 81.5 for the first step alone. Only the full plan clears the 120-minute threshold. Adding seven minutes of migration in every scenario would change that. `migration_max_min` and `risk_min` are minutes. `net_milli_min` is rounded down in thousandths of a minute, or null when an alternative exceeds the safe JSON integer range. The numerator and denominator strings preserve the exact gain in minutes. The threshold uses the exact value and requires positive gain. `extra_cost_to_miss_min` is zero for an option already below that criterion. Actual time saved requires separate measurement.
+
+Rust scans also recognize local enum wildcards backed by active, unshadowed variant uses, external aliases and named re-exports. `import_coverage` separates local, external and unresolved imports. Check `limitations` even if all listed imports resolve. Build scripts and block-local bindings can still prevent a strict pass.
+
+## Checking a forecast against a copy
+
+Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.
+
+```sh
+archtuner optimize --root before --state state --out forecast
+```
+
+Read `forecast/recommendations.md` and apply the first operation of an option to the copy. Then run
+
+```sh
+archtuner reconcile --root before --candidate after --decision forecast/decision.json --option 1 --out delta --json --fail-on-mismatch
+```
+
+The command reports the original, predicted and observed graphs in `delta/reconciliation.md` and `delta/reconciliation.json`. It locates unexpected links on the candidate and lists missing links, new or missing modules, changed file ownership, cycle membership and out-of-scope edits. Missing evidence can also mean lost coverage. The scope comparison includes non-source files with the same exclusions as verification (Git metadata, build outputs, node_modules and environment files).
+
+- Select a one-based `--option N` or the first operation’s `--action ID`. A projected but rejected extraction is inspectable by ID. With neither selector, the chosen intervention is used. If keeping wins, specify a selector.
+- The default compares just the first step. Pass `--full-plan` to apply the entire ordered sequence to the model. The candidate itself is only read.
+- A fresh report is bound to the engine build, source inventory and recorded decision. This detects accidental mixing of files. It does not authenticate the author. A saved 0.5 report requires `--legacy-v05` and matching original sources. Legacy reports cannot produce a conclusive match.
+- Regenerate forecasts from 0.6 through 0.9 with this build. `matches_topology` describes exact module IDs, directed edge pairs and file-to-module assignments. A produced report exits 0 by default. Invalid inputs fail before a report is issued.
+
+| Status | Meaning | Exit with `--fail-on-mismatch` |
+|---|---|---:|
+| `match` | Topology and scope agree with complete capture. | 0 |
+| `observed_match` | Topology and scope agree. The same syntactic uncertainties remain with identical multiplicity. | 1 |
+| `indeterminate` | Topology agrees but uncertainty changed or a blocker remains, such as an unknown import or code inclusion. | 1 |
+| `mismatch` | Topology differs or edits exceed the declared scope. This takes precedence. | 1 |
+
+`coverage_evidence` counts stable, added and removed comparable occurrences, lists blockers and shows up to 30 changes. Identification uses the file, module, syntactic context and tokens, allowing line shifts. Unresolved methods, some qualified paths and unexpanded macros remain uncertain. Item macro invocations additionally require an unchanged file. This comparison cannot determine runtime types or macro expansions.
+
+This static check does not run the project, prove behavioral equivalence, compare edge weights or grant a lease. Existing verification still enforces the full set of checks. Its stored receipt includes `proof.graph_delta` for the first step.
+
+With Rust sources, shared-module discovery traces dependencies of moved declarations, including local types used transitively. It retains dependencies still used by the provider. A proposed type parameter is an explicit assumption to review. Generated extractions with unsupported bindings or a cyclic new module appear in `recommendations.excluded` and stay out of the search. Imported graphs lack declaration data and carry the `graph_only` label.

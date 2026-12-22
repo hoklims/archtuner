@@ -1,0 +1,51 @@
+# Préparer et vérifier une refactorisation
+
+[README](../../README.fr.md) · [English](../planning.md)
+
+## Comparer les recommandations
+
+```sh
+archtuner optimize --root . --state ../etat-archtuner --max-nodes 500 --out ../options
+archtuner simulate --graph docs/self/before.json --out ../decouverte
+archtuner simulate --graph docs/self/before.json --catalog examples/self-catalog.json --out ../scenario
+```
+
+Ouvre `recommendations.md` dans chaque dossier. Le rapport compare le statu quo et jusqu’à trois interventions distinctes. Il sépare le coût maximal de migration, le risque et le gain net estimé du plan complet et de sa première étape. Chaque option indique les liens visés et leurs lignes lorsqu’elles sont disponibles. Dans `decision.json`, `recommendations.options[].selected` désigne le plan retenu par le calcul. Seule la décision `search.decision` peut déclencher le parcours de vérification habituel. Les alternatives ne délivrent aucun droit d’écriture.
+
+Sur le graphe historique, la découverte propose d’isoler une responsabilité partagée par plusieurs modules qui s’importent mutuellement. Vérifie dans le code que les imports désignent bien la même responsabilité. Avec le catalogue fourni, les deux étapes valent ensemble **126,5 minutes** estimées sur 90 jours, dont **81,5 minutes** pour le premier lot pris isolément. Le lot reste sous le seuil de 120 minutes. Un surcoût uniforme de 7 minutes suffirait à faire passer le plan entier sous ce seuil. Ces valeurs modélisent une hypothèse économique. Le temps réellement gagné reste à mesurer.
+
+Le plafond de 500 états n’augmente pas. `NODE_LIMIT` indique une recherche interrompue. `omitted_extractions` compte les extractions écartées lorsque le catalogue de découverte est plein. Dans les deux cas, aucune exécution automatique n’est proposée. Une option sous le seuil peut apparaître pour expliquer pourquoi conserver l’existant.
+
+## Vérifier une prévision sur une copie
+
+Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.
+
+```sh
+archtuner optimize --root ./avant --state ./etat --out ./prevision
+```
+
+Choisis une intervention dans `prevision/recommendations.md`. Applique sa première étape dans `./apres`, puis compare cette copie à la prévision d’origine.
+
+```sh
+archtuner reconcile --root ./avant --candidate ./apres --decision ./prevision/decision.json --option 1 --out ./ecarts
+```
+
+Ouvre `ecarts/reconciliation.md` pour voir les nombres de modules, de dépendances et de modules en cycle avant le changement, dans la prévision et dans la copie. Le rapport donne les fichiers et lignes des liens imprévus, les liens attendus non observés et les fichiers modifiés hors périmètre. `reconciliation.json` conserve le détail complet. Un lien non observé peut résulter d’une limite de capture.
+
+- `--option N` commence à 1. Sans sélecteur, la commande prend la proposition retenue. Si le statu quo est préféré, indique une option explicitement. `--action ID` permet aussi d’examiner une extraction écartée dont le graphe a pu être calculé.
+- `--full-plan` compare le résultat de toute la séquence dans son ordre prévu. Par défaut, seule la première opération est appliquée au modèle.
+- `--json` écrit le rapport sur la sortie standard. Par défaut, la production du rapport renvoie 0. Avec `--fail-on-mismatch`, seul `match` renvoie 0. Une erreur de lecture ou un rapport périmé provoque aussi une sortie non nulle.
+- Le rapport d’origine doit provenir d’un `optimize` sur les mêmes sources avec le même moteur. `--legacy-v05` autorise explicitement une comparaison indicative avec une décision 0.5 sans empreinte de prévision. Elle ne peut pas obtenir `match`.
+
+| Statut | Interprétation | Code avec `--fail-on-mismatch` |
+|---|---|---:|
+| `match` | Le graphe et le périmètre concordent avec une capture complète. | 0 |
+| `observed_match` | Le graphe et le périmètre concordent. Les mêmes incertitudes syntaxiques persistent, avec le même nombre d’occurrences. | 1 |
+| `indeterminate` | Le graphe concorde, mais une incertitude a changé ou un obstacle subsiste, par exemple un import inconnu ou une inclusion de code. | 1 |
+| `mismatch` | Le graphe diffère ou un fichier a changé hors du périmètre prévu. Ce constat est prioritaire. | 1 |
+
+Le champ `coverage_evidence` compte les occurrences comparables stables, ajoutées ou retirées. Il donne les motifs de blocage et jusqu’à 30 exemples d’écarts. L’identité d’une occurrence dépend du fichier, du module, du contexte syntaxique et des jetons concernés. Un décalage de lignes est toléré. Les appels de méthode non attribués, certaines références qualifiées et les macros opaques restent incertains. Une invocation de macro qui déclare des éléments exige en plus un fichier inchangé. Le calcul ne résout ni les types à l’exécution ni les expansions. Régénère les prévisions 0.6 à 0.9 avec ce moteur.
+
+La comparaison porte sur les modules, les paires orientées et l’association des fichiers aux modules. Les poids, la nature précise de chaque lien et l’équivalence fonctionnelle ne sont pas établis. La commande ne lance aucun code du projet et ne donne aucun droit d’exécution. Le parcours de vérification habituel conserve ses contrôles et joint les écarts au reçu dans `proof.graph_delta`.
+
+Pour une extraction automatique, le moteur suit les types locaux utilisés par les déclarations qui se déplacent. Il conserve les dépendances encore nécessaires aux implémentations du module d’origine. Une hypothèse de paramétrisation apparaît explicitement dans le rapport. Une extraction qui rend le nouveau module cyclique ou dont les déclarations restent incertaines apparaît dans `recommendations.excluded`. Les graphes importés sans sources ne permettent qu’une hypothèse structurelle.
