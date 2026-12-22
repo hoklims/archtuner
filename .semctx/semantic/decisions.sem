@@ -5,5 +5,5 @@ decision decision.archtuner.semctx-rust-scope
   status: declared
 
 decision decision.archtuner.assertledger-diff-aware-campaigns
-  statement: AssertLedger campaigns target the changed Rust crate (search, protocol, or engine) via tools/run_assertledger_campaign.py with dev (1 attempt) and release (2 attempts) modes sealed to committed HEAD for fail-closed pre-push replay.
+  statement: AssertLedger campaigns target the changed Rust crate (search, visual, or capture) via tools/run_assertledger_campaign.py with dev (1 attempt) and release (2 attempts) modes sealed to committed HEAD for fail-closed pre-push replay.
   status: declared

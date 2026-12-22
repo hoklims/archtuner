@@ -507,18 +507,67 @@ ENV_ALLOWLIST = [
 ]
 
 
-def detect_target_from_git(base_ref: str) -> tuple[str, list[str]]:
-    changed: list[str] = []
-    for args in (
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
-        ["git", "diff", "--name-only"],
-        ["git", "diff", "--name-only", "--cached"],
-    ):
-        proc = subprocess.run(
-            args, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8"
+def git(*args: str, failure: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="backslashreplace",
+    )
+    if proc.returncode != 0:
+        raise SystemExit(f"[assertledger-campaign] {failure}\n{proc.stderr.strip()}")
+    return proc.stdout
+
+
+def affects_campaign(path: str) -> bool:
+    parts = path.rstrip("/").split("/")
+    if parts[0] == "tools":  # not snapshotted, but this script and what it imports live there
+        return "__pycache__" not in parts
+    # AssertLedger skips an excluded name at any depth.
+    return not set(parts) & set(COMMON_EXCLUDES)
+
+
+def require_committed_inputs() -> None:
+    """Stop unless every file the campaign reads or snapshots is the one committed in HEAD."""
+    failure = "refused: cannot compare the working tree with HEAD."
+    # Ignored files count too: the snapshot does not follow .gitignore.
+    status = git(
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignored=matching",
+        failure=failure,
+    )
+    # `git status` is silent on assume-unchanged (lowercase tag) and skip-worktree (S) files.
+    tracked = git("ls-files", "-v", "-z", failure=failure)
+    entries = [entry for entry in status.split("\0") if entry]
+    entries += [
+        f"{entry[0]}  {entry[2:]}"
+        for entry in tracked.split("\0")
+        if entry and (entry[0].islower() or entry[0] == "S")
+    ]
+    dirty = [entry for entry in entries if affects_campaign(entry[3:])]
+    if dirty:
+        raise SystemExit(
+            "[assertledger-campaign] refused: the campaign certifies HEAD, but these files are "
+            "not known to match it (?? untracked, !! ignored, h/S hidden from git status). "
+            "Commit or remove them:\n  " + "\n  ".join(dirty)
         )
-        if proc.returncode == 0:
-            changed.extend(line.strip() for line in proc.stdout.splitlines() if line.strip())
+
+
+def detect_target_from_git(base_ref: str) -> tuple[str, list[str]]:
+    failure = (
+        f"refused: cannot compare HEAD with --base {base_ref!r}. "
+        "Fetch it, pass another --base, or choose an explicit --target."
+    )
+    base = git(
+        "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}", failure=failure
+    ).strip()
+    changed = git("diff", "--name-only", f"{base}...HEAD", failure=failure).splitlines()
 
     unique = sorted(set(changed))
     if any(p.startswith("crates/capture/") for p in unique):
@@ -685,6 +734,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    require_committed_inputs()
 
     if args.target == "auto":
         target_name, changed = detect_target_from_git(args.base)
