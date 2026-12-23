@@ -184,7 +184,8 @@ fn project(
             evidence.extend(e.evidence.iter().take(5 - evidence.len()));
         }
         links.push(json!({"from":p.0,"to":p.1,"weight":weight,"kinds":kinds,"evidence":evidence,"cycle":!acyclic,"state":state}));
-        connections.push(layout.connection(p, i, !acyclic, state));
+        let opposite = g.pairs.contains_key(&(p.1.clone(), p.0.clone()));
+        connections.push(layout.connection(p, i, !acyclic, opposite, state));
     }
     let repo = &g.doc.repository;
     let name = repo

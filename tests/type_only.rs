@@ -110,6 +110,9 @@ fn map_keeps_type_only_links_outside_cycles() {
     let page: Value = serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
     let view = &page["views"][0];
     assert_eq!(view["links"].as_array().unwrap().len(), 2);
+    // Opposite links keep separate tracks even when they form no cycle.
+    let tracks = view["diagram"]["connections"].as_array().unwrap();
+    assert_ne!(tracks[0]["via"], tracks[1]["via"]);
     for item in ["links", "nodes"] {
         for value in view[item].as_array().unwrap() {
             assert_eq!(value["cycle"], false, "{value}");
@@ -129,8 +132,13 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn diff(before: &str, after: &str) -> Value {
-    let dir = project(&[("a.ts", before), ("b.ts", "import './a';")]);
+    diff_with(&[("b.ts", "import './a';")], before, after)
+}
+
+fn diff_with(others: &[(&str, &str)], before: &str, after: &str) -> Value {
+    let dir = project(others);
     let root = dir.path();
+    write(root, "a.ts", before);
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "base"]);
@@ -153,6 +161,77 @@ fn diff_reports_a_type_link_that_becomes_runtime() {
     assert_ne!(v["status"], "regression");
     assert_eq!(v["cycles"]["added"], json!([]));
     assert_eq!(v["edges"]["added"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn diff_lists_only_links_that_appear_or_disappear() {
+    let v = diff("import { B } from './b';", "import type { B } from './b';");
+    assert_ne!(v["status"], "regression");
+    for list in ["added", "removed", "uncertain"] {
+        assert_eq!(v["edges"][list], json!([]), "{list}");
+    }
+    // The base shows its own closed path, starting at the link that changed.
+    let path = &v["cycles"]["evidence"]["base"][0];
+    assert_eq!(path["changed_edge"], true);
+    assert_eq!(path["path"][0]["from"], "a.ts");
+}
+
+#[test]
+fn diff_ignores_a_type_link_added_inside_a_cycle() {
+    let ring = [("b.ts", "import './c';"), ("c.ts", "import './a';")];
+    let v = diff_with(
+        &ring,
+        "import './b';",
+        "import './b';\nimport type { C } from './c';",
+    );
+    assert_ne!(v["status"], "regression");
+    assert_eq!(v["cycles"]["changed"], json!([]));
+    assert_eq!(v["cycles"]["unchanged"], json!([["a.ts", "b.ts", "c.ts"]]));
+    assert_eq!(v["cycles"]["witnesses"], json!([]));
+    assert_eq!(v["edges"]["added"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn diff_never_calls_a_known_link_newly_observed() {
+    // An unresolved import in the base can hide an earlier runtime link.
+    let v = diff(
+        "import 'react';\nimport type { B } from './b';",
+        "import 'react';\nimport { B } from './b';",
+    );
+    assert_eq!(v["cycles"]["newly_observed"], json!([["a.ts", "b.ts"]]));
+    assert_eq!(v["edges"]["newly_observed"], json!([]));
+}
+
+#[test]
+fn plans_target_only_runtime_cycles() {
+    let dir = project(&[
+        ("a.ts", "import type { B } from './b';"),
+        ("b.ts", "import './a';\nimport './c';"),
+        ("c.ts", "import './b';"),
+    ]);
+    let out = tempdir().unwrap();
+    let state = out.path().join("state");
+    let plan = out.path().join("plan");
+    let (state, target) = (state.to_str().unwrap(), plan.to_str().unwrap());
+    archtuner(
+        dir.path(),
+        &["optimize", "--root", ".", "--state", state, "--out", target],
+    );
+    let text = fs::read_to_string(plan.join("decision.json")).unwrap();
+    let decision: Value = serde_json::from_str(&text).unwrap();
+    let report = &decision["recommendations"];
+    assert_eq!(report["keep"]["cycle_modules"], 2);
+    let options = report["options"].as_array().unwrap();
+    assert!(!options.is_empty());
+    for action in options
+        .iter()
+        .flat_map(|o| o["actions"].as_array().unwrap())
+    {
+        if action["kind"] == "introduce_port" {
+            let files = action["files"].as_array().unwrap();
+            assert!(!files.contains(&json!("a.ts")), "{action}");
+        }
+    }
 }
 
 #[test]
