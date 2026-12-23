@@ -268,7 +268,15 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     let mut removed = Vec::new();
     let mut uncertain = Vec::new();
     let mut newly_observed = Vec::new();
-    let formerly_opaque: Set<_> = before.issues.keys().map(|k| &k.0).collect();
+    // Portable diagnostics identify each import. One that is still unresolved
+    // cannot be the link that became visible.
+    let identified = a.graph["unresolved"]["advisory"] == true;
+    let formerly_opaque: Set<_> = before
+        .issues
+        .iter()
+        .filter(|(k, list)| !identified || after.issues.get(k).map_or(0, Vec::len) < list.len())
+        .map(|(k, _)| &k.0)
+        .collect();
     // A module outside a base cycle may still have existed. Only file
     // additions, after rename matching, establish a new endpoint.
     let added_files: Set<_> = pair

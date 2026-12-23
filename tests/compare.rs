@@ -300,6 +300,75 @@ fn newly_visible_cycle_is_not_proven_new() {
 }
 
 #[test]
+fn a_new_cycle_is_a_regression_despite_a_known_external_import() {
+    let (dir, _) = repo(LEAF);
+    let r = dir.path();
+    fs::remove_file(r.join("Cargo.toml")).unwrap();
+    fs::write(r.join("a.ts"), "import 'react';\n").unwrap();
+    fs::write(r.join("b.ts"), "import './a';\n").unwrap();
+    let base = commit(r, "external import");
+    let scans = tempdir().unwrap();
+    let before = scans.path().join("before");
+    let after = scans.path().join("after");
+    export(r, &before);
+    fs::write(r.join("a.ts"), "\nimport 'react';\nimport './b';\n").unwrap();
+    let head = commit(r, "close a cycle");
+    export(r, &after);
+    for v in [
+        diff(r, &base, &head),
+        report(run(r, "pr", &base, &head, &["--json"]), 0),
+        archived(&before, &after),
+    ] {
+        assert_eq!(v["status"], "regression");
+        assert_eq!(v["cycles"]["added"], json!([["a.ts", "b.ts"]]));
+        assert_eq!(v["cycles"]["newly_observed"], json!([]));
+        assert_eq!(v["edges"]["newly_observed"], json!([]));
+    }
+}
+
+#[test]
+fn a_rust_file_with_an_unresolved_import_stays_uncertain() {
+    let (dir, _) = repo(LEAF);
+    let r = dir.path();
+    let opaque = "pub struct A;\nuse crate::missing::M;\n";
+    fs::write(r.join("src/a.rs"), opaque).unwrap();
+    let base = commit(r, "unresolved import");
+    fs::write(r.join("src/a.rs"), format!("{opaque}use crate::b::B;\n")).unwrap();
+    let head = commit(r, "close a cycle");
+    let v = diff(r, &base, &head);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(v["cycles"]["added"], json!([]));
+    assert_eq!(v["cycles"]["newly_observed"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_replaced_opaque_import_keeps_the_verdict_open() {
+    let (dir, _) = repo(LEAF);
+    let r = dir.path();
+    fs::remove_file(r.join("Cargo.toml")).unwrap();
+    fs::write(r.join("a.ts"), "import '@/b';\n").unwrap();
+    fs::write(r.join("b.ts"), "import './a';\n").unwrap();
+    let base = commit(r, "opaque alias");
+    // The number of unresolved imports is the same on both sides.
+    fs::write(r.join("a.ts"), "import './b';\nimport 'react';\n").unwrap();
+    let head = commit(r, "reveal the alias and use a package");
+    // The source is the same, only the settings make the link visible.
+    fs::write(r.join("a.ts"), "import '@/b';\n").unwrap();
+    fs::write(
+        r.join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./*"]}}}"#,
+    )
+    .unwrap();
+    let configured = commit(r, "configure the alias");
+    for new in [&head, &configured] {
+        let v = diff(r, &base, new);
+        assert_eq!(v["status"], "indeterminate");
+        assert_eq!(v["cycles"]["added"], json!([]));
+        assert_eq!(v["cycles"]["newly_observed"], json!([["a.ts", "b.ts"]]));
+    }
+}
+
+#[test]
 fn newly_visible_link_cannot_hide_growth_through_added_files() {
     let (dir, _) = repo(LEAF);
     let r = dir.path();
