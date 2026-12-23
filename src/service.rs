@@ -2,7 +2,7 @@
 use crate::{J, R, evaluate::*, hash, model::*, now, plan, store::Store, timestamp, verify};
 use arch_protocol::{Backend, Fault};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -166,6 +166,13 @@ impl Service {
             .map_err(|_| "CAPTURE_FAILURE")?
             .capture_with_excludes(&self.opts.root, &self.config.p.exclude_paths)
     }
+    /// Digest of a registered copy, within the perimeter of the captures.
+    fn tree(&self, dir: &Path) -> R<String> {
+        let mut roots = vec![self.opts.root.as_path()];
+        roots.extend(self.opts.candidate.as_deref());
+        let excludes = verify::perimeter(&self.config.p.exclude_paths, &roots);
+        verify::fingerprint(dir, excludes)
+    }
     fn live(&self, sid: &J) -> R<J> {
         self.current_policy()?;
         let raw = self.raw()?;
@@ -286,7 +293,7 @@ impl Service {
         }
         if let Some(review) = db.get("review_src", &src)?
             && review["integrated"] != true
-            && review["tree"] == verify::fingerprint(&self.opts.root)?
+            && review["tree"] == self.tree(&self.opts.root)?
         {
             let mut r = review;
             r["integrated"] = json!(true);
@@ -386,10 +393,13 @@ impl Service {
                         .candidate
                         .as_ref()
                         .ok_or("CANDIDATE_NOT_REGISTERED")?;
-                    let cid = Config::source_id(&arch_capture::capture(cand)?);
+                    let cid = Config::source_id(&arch_capture::capture_with_excludes(
+                        cand,
+                        &self.config.p.exclude_paths,
+                    )?);
                     alias(&a["candidate_id"], &cid).map_err(|_| "STALE_CANDIDATE")?;
                     args["candidate_id"] = json!(cid);
-                    args["tree"] = json!(verify::fingerprint(cand)?);
+                    args["tree"] = json!(self.tree(cand)?);
                     args["snapshot_id"] = l["snapshot_id"].clone();
                 }
                 let id = hash("j", &json!([key, a, self.host]));
@@ -465,9 +475,9 @@ impl Service {
                             .candidate
                             .as_ref()
                             .ok_or("CANDIDATE_NOT_REGISTERED")?;
-                        let tree = verify::fingerprint(candidate)?;
+                        let tree = self.tree(candidate)?;
                         if rec["proof"]["candidate_tree"] != tree
-                            || rec["proof"]["base_tree"] != verify::fingerprint(&self.opts.root)?
+                            || rec["proof"]["base_tree"] != self.tree(&self.opts.root)?
                         {
                             return Err("STALE_CANDIDATE".into());
                         }
@@ -575,7 +585,7 @@ impl Service {
                     .candidate
                     .as_ref()
                     .ok_or("CANDIDATE_NOT_REGISTERED")?;
-                if a["tree"] != verify::fingerprint(cand)? {
+                if a["tree"] != self.tree(cand)? {
                     return Err("STALE_CANDIDATE".into());
                 }
                 let plan = db.require("report", text(a, "plan_id")?)?;

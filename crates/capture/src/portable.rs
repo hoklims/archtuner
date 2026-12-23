@@ -318,7 +318,8 @@ struct Inventory {
     bytes: u64,
 }
 
-fn path_excluded(rel: &str, patterns: &[String]) -> bool {
+/// Whether a relative path, or a folder above it, matches an exclusion.
+pub fn path_excluded(rel: &str, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return false;
     }

@@ -32,7 +32,7 @@ Read `forecast/recommendations.md` and apply the first operation of an option to
 archtuner reconcile --root before --candidate after --decision forecast/decision.json --option 1 --out delta --json --fail-on-mismatch
 ```
 
-The command reports the original, predicted and observed graphs in `delta/reconciliation.md` and `delta/reconciliation.json`. It locates unexpected links on the candidate and lists missing links, new or missing modules, changed file ownership, cycle membership and out-of-scope edits. Missing evidence can also mean lost coverage. The scope comparison includes non-source files with the same exclusions as verification (Git metadata, build outputs, node_modules and environment files).
+The command reports the original, predicted and observed graphs in `delta/reconciliation.md` and `delta/reconciliation.json`. It locates unexpected links on the candidate and lists missing links, new or missing modules, changed file ownership, cycle membership and out-of-scope edits. Missing evidence can also mean lost coverage. The scope comparison includes non-source files with the same exclusions as verification (Git metadata, build outputs, node_modules and environment files). Outside Rust projects, it also leaves out the `exclude_paths` recorded in the plan.
 
 - Select a one-based `--option N` or the first operation’s `--action ID`. A projected but rejected extraction is inspectable by ID. With neither selector, the chosen intervention is used. If keeping wins, specify a selector.
 - The default compares just the first step. Pass `--full-plan` to apply the entire ordered sequence to the model. The candidate itself is only read.

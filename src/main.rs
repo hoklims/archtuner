@@ -7,7 +7,7 @@ mod pull;
 mod quickstart;
 mod reconcile;
 use arch_engine::{service::*, *};
-use cli::{Args, output, print};
+use cli::{Args, note_unused, output, print};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -51,6 +51,9 @@ fn simulate(args: &Args, mode: &str) -> R<()> {
     let g: J = read(Path::new(args.req("--graph")?))?;
     arch_visual::validate(&g)?;
     let raw = json!({"graph":g,"files":{},"coverage":{"profile":"imported-v1","syntax_complete":false,"imports_complete":false,"complete":false,"public_api_complete":false}});
+    if !cfg.p.exclude_paths.is_empty() {
+        eprintln!("note: exclude_paths has no effect on an imported graph");
+    }
     let report = plan::compute(
         &cfg,
         &raw,
@@ -61,6 +64,25 @@ fn simulate(args: &Args, mode: &str) -> R<()> {
     )?;
     print(&report["search"]);
     output(args, &raw, Some(&report))
+}
+/// These commands take their settings from the host, not from the project.
+fn note_perimeter(service: &Service) {
+    let (opts, cfg) = (&service.opts, &service.config);
+    if !cfg.p.exclude_paths.is_empty() && !arch_capture::honors_excludes(&opts.root) {
+        eprintln!("note: exclude_paths has no effect here, the Rust profile does not use it");
+    }
+    let ignored = opts.settings_info(cfg);
+    let ignored = ignored["ignored_project_files"].as_array().unwrap();
+    let local = ".archtuner/policy.json";
+    if ignored.iter().any(|f| f == local)
+        && read::<J>(&opts.root.join(local)).is_ok_and(|p| {
+            p["exclude_paths"]
+                .as_array()
+                .is_some_and(|l| !l.is_empty() && json!(l) != json!(cfg.p.exclude_paths))
+        })
+    {
+        eprintln!("note: exclude_paths of the project is not applied, use --policy {local}");
+    }
 }
 fn run() -> R<()> {
     let mut cli = std::env::args().skip(1);
@@ -168,7 +190,14 @@ fn run() -> R<()> {
             return Ok(());
         }
         "inspect" => {
-            let raw = arch_capture::capture(&args.options()?.root)?;
+            let opts = args.options()?;
+            let policy = match opts.policy {
+                None => quickstart::project_policy(&opts.root)?,
+                given => given,
+            };
+            let cfg = model::Config::load(policy.as_deref(), None, None)?;
+            let raw = arch_capture::capture_with_excludes(&opts.root, &cfg.p.exclude_paths)?;
+            note_unused(&cfg, &raw);
             output(&args, &raw, None)?;
             print(&raw);
             return Ok(());
@@ -181,6 +210,12 @@ fn run() -> R<()> {
         _ => return Err(format!("unknown command {cmd}\n{HELP}")),
     }
     let service = Service::open(args.options()?)?;
+    if matches!(
+        cmd.as_str(),
+        "mcp" | "verify" | "analyze" | "optimize" | "watch"
+    ) {
+        note_perimeter(&service);
+    }
     let db = service.db()?;
     match cmd.as_str() {
         "mcp" => {

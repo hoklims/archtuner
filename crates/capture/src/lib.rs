@@ -96,6 +96,11 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
     CaptureCache::default().capture_with_excludes(root, exclude_paths)
 }
 
+/// The Rust profile, chosen by a root `Cargo.toml`, has its own perimeter.
+pub fn honors_excludes(root: &Path) -> bool {
+    !root.join("Cargo.toml").exists()
+}
+
 /// Independent syntax projection. Never reuse neutral cache entries here.
 pub fn capture_for_target_os(root: &Path, target_os: &str) -> Result<Value, String> {
     CaptureCache::default().capture_profile(root, Some(target_os), &[])
