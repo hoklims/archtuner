@@ -414,10 +414,16 @@ impl<'a> Index<'a> {
     }
     fn taken(&self, file: &str) -> bool {
         let name = Self::name(file);
+        let folder = format!("{}/", name.trim_start_matches('/'));
         self.names.contains(&name)
-            || self
-                .names
-                .contains(&format!("{}/index", name.trim_start_matches('/')))
+            || self.names.contains(&format!("{folder}index"))
+            // A Python folder is a package, even without `__init__.py`.
+            || file.ends_with(".py")
+                && self
+                    .names
+                    .range(folder.clone()..)
+                    .next()
+                    .is_some_and(|name| name.starts_with(&folder))
     }
 }
 

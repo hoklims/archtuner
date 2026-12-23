@@ -348,6 +348,21 @@ fn shared_modules_avoid_generated_and_existing_files() {
         raw["files"] = json!({existing:"x"});
         assert!(created(&raw).1.contains("src/pricing_2.ts"), "{existing}");
     }
+    // Without an index, a folder does not answer to `./pricing`.
+    raw["files"] = json!({"src/pricing/rates.ts":"x"});
+    assert!(created(&raw).1.contains("src/pricing.ts"));
     raw["coverage"]["generated_files"] = json!(["src/m00.ts"]);
     assert_eq!(created(&raw).0, 0);
+
+    // In Python, a package and a module of the same name hide one another.
+    let mut raw = dense(&names("m", 3), "py");
+    assert!(created(&raw).1.contains("src/pricing.py"));
+    for existing in ["src/pricing/__init__.py", "src/pricing/rates.py"] {
+        raw["files"] = json!({existing:"x"});
+        let options = created(&raw).1;
+        assert!(
+            options.contains("src/pricing_2.py"),
+            "{existing}: {options}"
+        );
+    }
 }
