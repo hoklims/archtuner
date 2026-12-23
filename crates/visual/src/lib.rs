@@ -166,7 +166,7 @@ fn project(
         if !layout.selected.contains(&p.0) || !layout.selected.contains(&p.1) {
             continue;
         }
-        let cycle = g.component[g.ids[&p.0]] == g.component[g.ids[&p.1]];
+        let cycle = g.in_cycle(p);
         priority.push((state.is_empty(), !cycle, p, state));
     }
     priority.sort();

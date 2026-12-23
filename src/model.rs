@@ -527,10 +527,26 @@ impl Config {
     }
 }
 
+/// Every import behind this link is erased before the program runs.
+pub fn type_only(edge: &J) -> bool {
+    edge["kinds"]["typeOnly"]
+        .as_u64()
+        .is_some_and(|n| n > 0 && edge["weight"] == n)
+}
+/// The import to show for a link, preferably one that exists at runtime.
+pub fn site(edge: &J) -> &J {
+    edge["evidence"]
+        .as_array()
+        .and_then(|v| v.iter().find(|e| e["typeOnly"] != true))
+        .unwrap_or(&edge["evidence"][0])
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub nodes: Set<String>,
     pub edges: Set<(String, String)>,
+    /// Links that count for reach and degrees but cannot close a cycle.
+    pub type_only: Set<(String, String)>,
     pub owners: Map<String, String>,
     pub imports: Set<(String, String)>,
     pub complete: bool,
@@ -562,7 +578,14 @@ impl Graph {
             if e["kinds"]["import"].as_u64().unwrap_or(0) > 0 {
                 x.imports.insert((a.clone(), b.clone()));
             }
-            x.edges.insert((a, b));
+            // Several entries can describe one pair. A single runtime one is enough.
+            let pair = (a, b);
+            if !type_only(e) {
+                x.type_only.remove(&pair);
+            } else if !x.edges.contains(&pair) {
+                x.type_only.insert(pair.clone());
+            }
+            x.edges.insert(pair);
         }
         if let Some(o) = g["fileModules"].as_object() {
             for (k, v) in o {
@@ -572,14 +595,26 @@ impl Graph {
         }
         Ok(x)
     }
+    /// Links that exist when the program runs. Only these can close a cycle.
+    pub fn runtime(&self) -> Set<(String, String)> {
+        self.edges.difference(&self.type_only).cloned().collect()
+    }
     pub fn stats(&self) -> Vec<graph_core::Stats> {
         let nodes = self.nodes.iter().map(String::as_str).collect::<Vec<_>>();
-        let edges = self
-            .edges
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .collect::<Vec<_>>();
-        graph_core::analyze(&nodes, &edges).expect("internal graph closed over nodes")
+        let analyze = |edges: &Set<(String, String)>| {
+            let edges = edges
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect::<Vec<_>>();
+            graph_core::analyze(&nodes, &edges).expect("internal graph closed over nodes")
+        };
+        let mut stats = analyze(&self.edges);
+        if !self.type_only.is_empty() {
+            for (all, runtime) in stats.iter_mut().zip(analyze(&self.runtime())) {
+                all.cycle = runtime.cycle;
+            }
+        }
+        stats
     }
     pub fn neighborhood(&self, roots: &[String], radius: usize) -> Set<String> {
         if roots.is_empty() {
@@ -637,6 +672,7 @@ impl Graph {
                 return None;
             }
             n.imports.remove(e);
+            n.type_only.remove(e);
         }
         for e in &a.add_edges {
             if !n.nodes.contains(&e.0) || !n.nodes.contains(&e.1) || !n.edges.insert(e.clone()) {
@@ -646,6 +682,25 @@ impl Graph {
         }
         for edge in &a.method_edges {
             n.imports.remove(edge);
+        }
+        if a.kind == "merge_modules"
+            && let [target] = &a.targets[..]
+        {
+            // A redirected link keeps its nature, unless a runtime link joins it.
+            let moved = |id: &String| if a.retire.contains(id) { target } else { id }.clone();
+            let (types, runtime): (Vec<_>, Vec<_>) = a
+                .remove_edges
+                .iter()
+                .partition(|e| self.type_only.contains(*e));
+            for e in types {
+                let pair = (moved(&e.0), moved(&e.1));
+                if n.edges.contains(&pair) && !self.edges.contains(&pair) {
+                    n.type_only.insert(pair);
+                }
+            }
+            for e in runtime {
+                n.type_only.remove(&(moved(&e.0), moved(&e.1)));
+            }
         }
         for k in &a.retire {
             if n.edges.iter().any(|(i, j)| i == k || j == k) || !n.nodes.remove(k) {
@@ -688,13 +743,20 @@ impl Graph {
         g["edges"]=J::Array(self.edges.iter().map(|pair|{
             let (a,b)=pair;
             let imported=self.imports.contains(pair);
+            let types=self.type_only.contains(pair);
             if let Some(edge) = old.get(&(a.as_str(),b.as_str()))
-                && (edge["kinds"]["import"].as_u64().unwrap_or(0)>0)==imported {
+                && (edge["kinds"]["import"].as_u64().unwrap_or(0)>0)==imported
+                && type_only(edge)==types {
                 return (*edge).clone();
             }
             let kind=if imported {"import"} else {"projected"};
-            json!({"from":a,"to":b,"weight":1,"kinds":{(kind):1},
-                "evidence":[{"file":self.first_file(a),"line":1,"to":self.first_file(b),"contexts":["simulation"]}]})
+            let mut edge=json!({"from":a,"to":b,"weight":1,"kinds":{(kind):1},
+                "evidence":[{"file":self.first_file(a),"line":1,"to":self.first_file(b),"contexts":["simulation"]}]});
+            if types {
+                edge["kinds"]["typeOnly"]=json!(1);
+                edge["evidence"][0]["typeOnly"]=json!(true);
+            }
+            edge
         }).collect());
         g["repository"]["projection"] = json!("simulation");
         g

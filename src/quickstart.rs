@@ -4,7 +4,7 @@ use arch_engine::{
     J, R,
     evaluate::EvaluationContext,
     hash,
-    model::{B, Config, Graph},
+    model::{B, Config, Graph, site, type_only},
     now, save,
 };
 use serde_json::json;
@@ -307,6 +307,9 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
 fn cycle_witness(graph: &J, root: &str) -> Vec<J> {
     let mut incoming = BTreeMap::<&str, Vec<&J>>::new();
     for edge in graph["edges"].as_array().unwrap() {
+        if type_only(edge) {
+            continue;
+        }
         incoming
             .entry(edge["to"].as_str().unwrap())
             .or_default()
@@ -329,7 +332,7 @@ fn cycle_witness(graph: &J, root: &str) -> Vec<J> {
     let mut steps = Vec::new();
     let mut at = root;
     while let Some(arc) = next.get(at) {
-        let evidence = &arc["evidence"][0];
+        let evidence = site(arc);
         steps.push(json!({"from":at,"to":arc["to"],
             "file":evidence["file"],"line":evidence["line"]}));
         at = arc["to"].as_str().unwrap();
