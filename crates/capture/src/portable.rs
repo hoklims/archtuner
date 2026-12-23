@@ -467,6 +467,7 @@ impl Inventory {
 #[derive(Default)]
 struct Evidence {
     count: usize,
+    type_only: usize,
     examples: Vec<Value>,
 }
 
@@ -557,10 +558,19 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                     resolved += 1;
                     let edge = links.entry((file.as_str(), target)).or_default();
                     edge.count += 1;
+                    let type_only = import.kind == "type";
+                    // Always keep the line of one import that exists at runtime.
+                    if !type_only
+                        && edge.type_only >= MAX_EVIDENCE
+                        && edge.type_only + 1 == edge.count
+                    {
+                        edge.examples.pop();
+                    }
+                    edge.type_only += usize::from(type_only);
                     if edge.examples.len() < MAX_EVIDENCE {
                         let mut e = json!({"file":file,"line":import.line,"to":target,
                             "contexts":["portable",import.kind]});
-                        if import.kind == "type" {
+                        if type_only {
                             e["typeOnly"] = json!(true)
                         }
                         if import.kind == "dynamic" {
@@ -586,7 +596,11 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
     for ((a, b), e) in links {
         degree.entry(a).or_default().1 += 1;
         degree.entry(b).or_default().0 += 1;
-        edges.push(json!({"from":mapping[a],"to":mapping[b],"weight":e.count,"kinds":{"import":e.count},"evidence":e.examples}));
+        let mut kinds = json!({"import":e.count});
+        if e.type_only > 0 {
+            kinds["typeOnly"] = json!(e.type_only);
+        }
+        edges.push(json!({"from":mapping[a],"to":mapping[b],"weight":e.count,"kinds":kinds,"evidence":e.examples}));
     }
     let mut modules = Vec::new();
     for (file, (_, text)) in &analyzed_sources {

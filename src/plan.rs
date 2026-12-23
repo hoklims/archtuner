@@ -105,8 +105,9 @@ fn available(
     let f = &c.f;
     if c.cat.discover {
         // Une frontière potentielle est une hypothèse. Elle ne reçoit pas de bail d'écriture.
-        for (a, b) in &base.edges {
-            if !path(&base.edges, b, a) {
+        let runtime = base.runtime();
+        for (a, b) in &runtime {
+            if !path(&runtime, b, a) {
                 continue;
             }
             let suffix = hash("edge", &(a, b))[5..17].to_owned();
@@ -572,7 +573,8 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             return false;
         };
         let (from, to) = (&a.targets[0], &a.targets[1]);
-        if path(&predicted.edges, from, to) && path(&predicted.edges, to, from) {
+        let runtime = predicted.runtime();
+        if path(&runtime, from, to) && path(&runtime, to, from) {
             let n = predicted.stats().iter().filter(|s| s.cycle).count();
             projections.excluded.push(
                 json!({"id":a.id,"subject":a.subject,"reason":"port_cycle_remains",

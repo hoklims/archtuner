@@ -26,6 +26,7 @@ Running `archtuner scan .` at the workspace root links `main.ts` to `packages/co
 
 - Capture applies `baseUrl` and `paths` from the nearest `tsconfig.json` or `jsconfig.json`, then local package names with `exports`, `main` and `module`. A `#` import uses `imports` from the nearest `package.json` first. A `package.json` target missing from a build directory such as `dist` is looked up in the package sources.
 - Relative `extends` are followed up to four levels, including in `diff` and `pr`. A package specifier such as `"extends": "@acme/tsconfig/base.json"` is not supported. Aliases defined only there stay unresolved.
+- `import type` and `export type … from` stay on the map and count toward reach and degrees, but never close a cycle, because they disappear before the program runs. In `module-graph.json`, `kinds.typeOnly` gives their number for each link. A statement such as `import { type Props } from "./view"` can survive compilation depending on the settings, so it counts as a runtime import.
 - A source above 200,000 tokens is skipped and reported as `token_limit_exceeded` instead of stopping the scan. When a scan of several modules finds unresolved imports but no link, `check` returns `indeterminate`.
 - The optional `exclude_paths` policy array, for example `["packages/legacy", "**/*.stories.ts"]`, removes files or directories from portable capture. The Rust profile ignores it, as do `inspect` and `reconcile`.
 

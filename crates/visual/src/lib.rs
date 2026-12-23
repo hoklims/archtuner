@@ -166,7 +166,7 @@ fn project(
         if !layout.selected.contains(&p.0) || !layout.selected.contains(&p.1) {
             continue;
         }
-        let cycle = g.component[g.ids[&p.0]] == g.component[g.ids[&p.1]];
+        let cycle = g.in_cycle(p);
         priority.push((state.is_empty(), !cycle, p, state));
     }
     priority.sort();
@@ -184,7 +184,8 @@ fn project(
             evidence.extend(e.evidence.iter().take(5 - evidence.len()));
         }
         links.push(json!({"from":p.0,"to":p.1,"weight":weight,"kinds":kinds,"evidence":evidence,"cycle":!acyclic,"state":state}));
-        connections.push(layout.connection(p, i, !acyclic, state));
+        let opposite = g.pairs.contains_key(&(p.1.clone(), p.0.clone()));
+        connections.push(layout.connection(p, i, !acyclic, opposite, state));
     }
     let repo = &g.doc.repository;
     let name = repo

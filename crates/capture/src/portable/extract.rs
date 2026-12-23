@@ -25,6 +25,17 @@ fn ident(s: &str) -> bool {
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
+/// `import type X from`, `import type { X } from`, `export type * from`…
+/// A local name can also be `type`, as in `import type from` or `import type, {`.
+fn type_only(v: &[Token], i: usize) -> bool {
+    word(v, i + 1) == "type"
+        && match word(v, i + 2) {
+            "," => false,
+            "from" => word(v, i + 3) == "from",
+            _ => true,
+        }
+}
+
 fn javascript(v: &[Token], out: &mut Vec<Import>) {
     for (i, t) in v.iter().enumerate() {
         let w = t.word();
@@ -63,7 +74,7 @@ fn javascript(v: &[Token], out: &mut Vec<Import>) {
                 "{" => depth += 1,
                 "}" => depth = depth.saturating_sub(1),
                 "from" if depth == 0 && v.get(j + 1).is_some_and(|q| q.quoted) => {
-                    let kind = if next == "type" {
+                    let kind = if type_only(v, i) {
                         "type"
                     } else if w == "export" {
                         "reexport"

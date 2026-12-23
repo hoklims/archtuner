@@ -66,6 +66,12 @@ pub struct Edge {
     pub kinds: BTreeMap<String, u64>,
     pub evidence: Vec<Object>,
 }
+impl Edge {
+    /// Every import behind this link is erased before the program runs.
+    fn type_only(&self) -> bool {
+        self.kinds.get("typeOnly") == Some(&self.weight)
+    }
+}
 
 fn validate_site(site: &Object) -> bool {
     let strings = |key: &str| site.get(key).is_some_and(Value::is_string);
@@ -99,6 +105,7 @@ pub struct Graph {
     pub pairs: BTreeMap<Pair, Vec<usize>>,
     incoming: Vec<Vec<usize>>,
     pub component: Vec<usize>,
+    runtime: BTreeSet<(usize, usize)>,
     pub cycles: BTreeSet<String>,
 }
 
@@ -159,6 +166,8 @@ impl Graph {
         let mut incoming = vec![vec![]; n];
         let mut outgoing = vec![vec![]; n];
         let mut pairs = BTreeMap::<Pair, Vec<usize>>::new();
+        // Type-only links count for degrees and impact but cannot close a cycle.
+        let mut runtime = BTreeSet::new();
         let mut cycles = BTreeSet::new();
         for (i, e) in doc.edges.iter().enumerate() {
             let (Some(&u), Some(&v)) = (ids.get(&e.from), ids.get(&e.to)) else {
@@ -172,14 +181,16 @@ impl Graph {
             {
                 return Err(format!("edges[{i}] · poids, nature ou provenance invalide"));
             }
-            let entries = pairs.entry((e.from.clone(), e.to.clone())).or_default();
-            if entries.is_empty() {
+            if !e.type_only() {
+                runtime.insert((u, v));
                 if u == v {
                     cycles.insert(e.from.clone());
-                } else {
-                    incoming[v].push(u);
-                    outgoing[u].push(v);
                 }
+            }
+            let entries = pairs.entry((e.from.clone(), e.to.clone())).or_default();
+            if entries.is_empty() && u != v {
+                incoming[v].push(u);
+                outgoing[u].push(v);
             }
             entries.push(i);
         }
@@ -200,10 +211,16 @@ impl Graph {
                 return Err(format!("{} · instabilité incohérente", m.id));
             }
         }
-        let component = components(&outgoing, &incoming);
-        for (u, v) in pairs.keys() {
-            if component[ids[u]] == component[ids[v]] {
-                cycles.insert(u.clone());
+        let mut forward = vec![vec![]; n];
+        let mut backward = vec![vec![]; n];
+        for &(u, v) in runtime.iter().filter(|(u, v)| u != v) {
+            forward[u].push(v);
+            backward[v].push(u);
+        }
+        let component = components(&forward, &backward);
+        for &(u, v) in &runtime {
+            if component[u] == component[v] {
+                cycles.insert(doc.modules[u].id.clone());
             }
         }
         Ok(Self {
@@ -212,8 +229,15 @@ impl Graph {
             pairs,
             incoming,
             component,
+            runtime,
             cycles,
         })
+    }
+
+    /// Whether this link takes part in a cycle.
+    pub fn in_cycle(&self, (from, to): &Pair) -> bool {
+        let (u, v) = (self.ids[from], self.ids[to]);
+        self.component[u] == self.component[v] && self.runtime.contains(&(u, v))
     }
 
     pub fn module(&self, id: &str) -> &Module {
