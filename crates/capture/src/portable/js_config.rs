@@ -70,8 +70,7 @@ struct RawTsConfig {
     paths: Option<Vec<PathRule>>,
     out_dir: Option<String>,
     root_dir: Option<String>,
-    /// Declarations are written apart from `outDir`.
-    declaration_dir: bool,
+    declaration_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,8 +80,7 @@ struct EffectiveTsConfig {
     paths: Vec<PathRule>,
     out_dir: Option<String>,
     root_dir: Option<String>,
-    /// Declarations are written apart from `outDir`.
-    declaration_dir: bool,
+    declaration_dir: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +104,8 @@ struct Request<'r> {
     /// Look for the source of any published form. Tried only once the exact
     /// forms found nothing, so it never displaces them.
     published: bool,
+    /// The manifest names declarations and no code for this import.
+    types_only: bool,
     /// Set when an alias led to a package only through a published form.
     guessed: &'r Cell<bool>,
 }
@@ -283,7 +283,10 @@ fn parse_raw_tsconfig(val: &Value) -> RawTsConfig {
             .get("rootDir")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        cfg.declaration_dir = co.get("declarationDir").is_some_and(Value::is_string);
+        cfg.declaration_dir = co
+            .get("declarationDir")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         if let Some(paths_obj) = co.get("paths").and_then(Value::as_object) {
             let mut rules = Vec::new();
             for (pat, targets) in paths_obj {
@@ -442,7 +445,9 @@ fn resolve_effective_tsconfig(
             if parent.root_dir.is_some() {
                 effective.root_dir = parent.root_dir;
             }
-            effective.declaration_dir |= parent.declaration_dir;
+            if parent.declaration_dir.is_some() {
+                effective.declaration_dir = parent.declaration_dir;
+            }
         }
     }
 
@@ -461,7 +466,11 @@ fn resolve_effective_tsconfig(
             effective.root_dir = Some(joined);
         }
     }
-    effective.declaration_dir |= raw.declaration_dir;
+    if let Some(declaration_dir) = &raw.declaration_dir {
+        if let Some(joined) = join(cfg_dir, declaration_dir) {
+            effective.declaration_dir = Some(joined);
+        }
+    }
     if let Some(paths) = &raw.paths {
         effective.paths = paths.clone();
         effective.paths_base = effective
@@ -597,6 +606,7 @@ impl JsResolver {
                         subpath: spec,
                         kind: import_kind,
                         published,
+                        types_only: true,
                         guessed: &guessed,
                     };
                     if self.resolve_subpath_map(request, pkg, imports, true, sources, candidates)
@@ -645,6 +655,7 @@ impl JsResolver {
             subpath: spec,
             kind: import_kind,
             published: false,
+            types_only: true,
             guessed: &guessed,
         };
         if self.resolve_package_spec(request, spec, sources, candidates) {
@@ -785,6 +796,7 @@ impl JsResolver {
                 let request = Request {
                     subpath: &subpath,
                     published,
+                    types_only: true,
                     ..from
                 };
                 if found.is_empty() {
@@ -817,6 +829,10 @@ impl JsResolver {
             [&pkg.main, &pkg.module, &pkg.types]
         } else {
             [&pkg.module, &pkg.main, &pkg.types]
+        };
+        let request = Request {
+            types_only: pkg.main.is_none() && pkg.module.is_none(),
+            ..request
         };
         for field in fields.into_iter().flatten() {
             self.resolve_pkg_target(request, pkg, field, sources, candidates);
@@ -975,6 +991,10 @@ impl JsResolver {
         if depth > MAX_CONDITION_DEPTH {
             return;
         }
+        let request = Request {
+            types_only: request.types_only && (depth > 0 || only_declarations(val)),
+            ..request
+        };
         // An alias that can mean another package is not surely this file.
         if request.published && allow_package_targets && depth == 0 && names_package(val) {
             return;
@@ -1104,6 +1124,20 @@ impl JsResolver {
             return;
         }
 
+        // With `rootDir`, the compiler settings say where a declaration comes
+        // from. A bundler can ignore them, so code named beside it decides.
+        if let Some(ts) = self.tsconfigs.get(&pkg.dir).filter(|_| request.types_only) {
+            let out = ts.declaration_dir.as_ref().or(ts.out_dir.as_ref());
+            let tail = out.and_then(|out| strip_dir_prefix(&joined, out));
+            let root = ts.root_dir.as_ref().zip(tail.filter(|t| t.contains(".d.")));
+            if let Some(origin) = root.and_then(|(root, tail)| join(root, tail)) {
+                resolve_ts_target(&origin, sources, candidates);
+                if !candidates.is_empty() {
+                    return;
+                }
+            }
+        }
+
         // If the target points into a compiled output directory (outDir or dist/build),
         // map it back to rootDir or src when the compiled file is absent from sources.
         let mut rewritten = None;
@@ -1158,23 +1192,6 @@ impl JsResolver {
         let (Some(src), Some(stem)) = (join(&pkg.dir, "src"), strip_js_extension(target)) else {
             return;
         };
-        // A declaration set aside by the exact pass, when `outDir` and `rootDir`
-        // say which source the compiler writes it from.
-        if let Some(ts) = self
-            .tsconfigs
-            .get(&pkg.dir)
-            .filter(|ts| !ts.declaration_dir)
-        {
-            let dirs = ts.out_dir.as_deref().zip(ts.root_dir.as_deref());
-            let tail = dirs.and_then(|(out, root)| Some((root, strip_dir_prefix(target, out)?)));
-            let origin = tail.and_then(|(root, tail)| join(root, tail));
-            if let Some(origin) = origin.filter(|origin| origin.contains(".d.")) {
-                resolve_ts_target(&origin, sources, candidates);
-                if !candidates.is_empty() {
-                    return;
-                }
-            }
-        }
         let mut outputs = Vec::new();
         if let Some((Some(out_dir), root_dir)) = self.tsconfig_dirs.get(&pkg.dir) {
             // A `rootDir` above the package says nothing about this package.
@@ -1256,6 +1273,16 @@ fn source_files<'a>(
         }
     }
     found
+}
+
+/// Whether a manifest value leads to declarations and never to code.
+fn only_declarations(val: &Value) -> bool {
+    match val {
+        Value::String(target) => target.contains(".d."),
+        Value::Array(items) => items.iter().all(only_declarations),
+        Value::Object(conditions) => conditions.values().all(only_declarations),
+        _ => true,
+    }
 }
 
 /// Whether an `imports` value has a target outside its own package.

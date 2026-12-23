@@ -1076,15 +1076,22 @@ fn portable_tsconfig_paths_come_before_published_forms() {
 
 #[test]
 fn portable_compiler_folders_settle_a_declaration_target() {
-    let link = |options: &str, exports: &str, import: &str| {
+    let link = |options: &str, fields: &str, app: &str, import: &str| {
         let config = format!(r#"{{"compilerOptions":{{{options}}}}}"#);
-        let manifest = format!(r#"{{"name":"@acme/lib","exports":{exports}}}"#);
+        let manifest = format!(r##"{{"name":"@acme/lib",{fields}}}"##);
         let v = Tree::new(&[
             ("lib/package.json", manifest.as_str()),
             ("lib/tsconfig.json", config.as_str()),
             ("lib/src/index.ts", "export const a = 1;"),
             ("lib/src/types/index.ts", "export const a = 1;"),
-            ("app/main.ts", import),
+            ("lib/src/override.ts", "export const a = 1;"),
+            ("app/package.json", app),
+            (
+                "app/tsconfig.json",
+                r##"{"compilerOptions":{"paths":{"#dep":["./override.ts"]}}}"##,
+            ),
+            ("app/override.ts", "export const a = 1;"),
+            import.split_once('|').unwrap(),
         ])
         .read();
         let modules = v["graph"]["fileModules"].as_object().unwrap();
@@ -1095,19 +1102,58 @@ fn portable_compiler_folders_settle_a_declaration_target() {
         });
         to.collect::<Vec<_>>()
     };
-    let import = "import { a } from '@acme/lib';";
-    let types = r#""./dist/types/index.d.ts""#;
+    let app = r##"{"name":"app","imports":{"#dep":"@acme/lib"}}"##;
+    let import = "app/main.ts|import { a } from '@acme/lib';";
+    let alias = "app/main.ts|import { a } from '#dep';";
+    let types = r#""exports":"./dist/types/index.d.ts""#;
     let set = r#""outDir":"dist","rootDir":"src""#;
+    let (nested, index) = (["lib/src/types/index.ts"], ["lib/src/index.ts"]);
     // The compiler itself would write this file from `src/types`.
-    assert_eq!(link(set, types, import), ["lib/src/types/index.ts"]);
-    // Not when only part of the mapping is known, or declarations go elsewhere.
-    let none: [&str; 0] = [];
-    assert_eq!(link(r#""outDir":"dist""#, types, import), none);
+    assert_eq!(link(set, types, app, import), nested);
+    let field = r#""types":"./dist/types/index.d.ts""#;
+    assert_eq!(link(set, field, app, import), nested);
+    // That is no guess, so `paths` do not come first.
+    assert_eq!(link(set, types, app, alias), nested);
+    let own = r##""imports":{"#dep":"./dist/types/index.d.ts"}"##;
+    let paths = format!(r##"{set},"paths":{{"#dep":["./src/override.ts"]}}"##);
+    let inside = "lib/src/main.ts|import { a } from '#dep';";
+    assert_eq!(link(&paths, own, app, inside), nested);
+    // `declarationDir` replaces `outDir` for these files.
+    let same = format!(r#"{set},"declarationDir":"dist""#);
+    assert_eq!(link(&same, types, app, import), nested);
     let apart = format!(r#"{set},"declarationDir":"dist/types""#);
-    assert_eq!(link(&apart, types, import), none);
+    assert_eq!(link(&apart, types, app, import), index);
+    // Without `rootDir`, both sources remain possible.
+    let none: [&str; 0] = [];
+    assert_eq!(link(r#""outDir":"dist""#, types, app, import), none);
     // Code built by a bundler says more than its declarations.
-    let both = r#"{"types":"./dist/types/index.d.ts","import":"./dist/esm/index.mjs"}"#;
-    assert_eq!(link(set, both, import), ["lib/src/index.ts"]);
+    let both = r#""exports":{"types":"./dist/types/index.d.ts","import":"./dist/esm/index.mjs"}"#;
+    assert_eq!(link(set, both, app, import), index);
+    let both = r#""types":"./dist/types/index.d.ts","main":"./dist/esm/index.mjs""#;
+    assert_eq!(link(set, both, app, import), index);
+}
+
+#[test]
+fn portable_declaration_folder_is_inherited() {
+    let v = Tree::new(&[
+        (
+            "lib/package.json",
+            r#"{"name":"@acme/lib","types":"./dist/types/index.d.ts"}"#,
+        ),
+        (
+            "lib/tsconfig.json",
+            r#"{"extends":"./base.json","compilerOptions":{"outDir":"dist","rootDir":"src"}}"#,
+        ),
+        (
+            "lib/base.json",
+            r#"{"compilerOptions":{"declarationDir":"dist/types"}}"#,
+        ),
+        ("lib/src/index.ts", "export const a = 1;"),
+        ("lib/src/types/index.ts", "export const a = 1;"),
+        ("app/main.ts", "import { a } from '@acme/lib';"),
+    ])
+    .read();
+    edge(&v, "app/main.ts", "lib/src/index.ts");
 }
 
 #[test]
