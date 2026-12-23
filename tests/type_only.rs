@@ -193,10 +193,17 @@ fn diff_ignores_a_type_link_added_inside_a_cycle() {
 
 #[test]
 fn diff_never_calls_a_known_link_newly_observed() {
-    // An unresolved import in the base can hide an earlier runtime link.
+    // A package that stays unresolved cannot be the new runtime link.
     let v = diff(
         "import 'react';\nimport type { B } from './b';",
         "import 'react';\nimport { B } from './b';",
+    );
+    assert_eq!(v["status"], "regression");
+    assert_eq!(v["cycles"]["added"], json!([["a.ts", "b.ts"]]));
+    // An unresolved import that disappears can hide an earlier runtime link.
+    let v = diff(
+        "import '@/b';\nimport type { B } from './b';",
+        "import { B } from './b';",
     );
     assert_eq!(v["cycles"]["newly_observed"], json!([["a.ts", "b.ts"]]));
     assert_eq!(v["edges"]["newly_observed"], json!([]));
