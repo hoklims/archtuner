@@ -5,6 +5,7 @@
 use super::lex::Lang;
 use super::paths::{dir, join};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 pub(super) const MAX_EXTENDS_DEPTH: usize = 4;
@@ -69,6 +70,8 @@ struct RawTsConfig {
     paths: Option<Vec<PathRule>>,
     out_dir: Option<String>,
     root_dir: Option<String>,
+    /// Declarations are written apart from `outDir`.
+    declaration_dir: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,6 +81,8 @@ struct EffectiveTsConfig {
     paths: Vec<PathRule>,
     out_dir: Option<String>,
     root_dir: Option<String>,
+    /// Declarations are written apart from `outDir`.
+    declaration_dir: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +106,8 @@ struct Request<'r> {
     /// Look for the source of any published form. Tried only once the exact
     /// forms found nothing, so it never displaces them.
     published: bool,
+    /// Set when an alias led to a package only through a published form.
+    guessed: &'r Cell<bool>,
 }
 
 impl Request<'_> {
@@ -276,6 +283,7 @@ fn parse_raw_tsconfig(val: &Value) -> RawTsConfig {
             .get("rootDir")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        cfg.declaration_dir = co.get("declarationDir").is_some_and(Value::is_string);
         if let Some(paths_obj) = co.get("paths").and_then(Value::as_object) {
             let mut rules = Vec::new();
             for (pat, targets) in paths_obj {
@@ -434,6 +442,7 @@ fn resolve_effective_tsconfig(
             if parent.root_dir.is_some() {
                 effective.root_dir = parent.root_dir;
             }
+            effective.declaration_dir |= parent.declaration_dir;
         }
     }
 
@@ -452,6 +461,7 @@ fn resolve_effective_tsconfig(
             effective.root_dir = Some(joined);
         }
     }
+    effective.declaration_dir |= raw.declaration_dir;
     if let Some(paths) = &raw.paths {
         effective.paths = paths.clone();
         effective.paths_base = effective
@@ -579,6 +589,7 @@ impl JsResolver {
             // Some repos also alias `#*` in tsconfig paths. A published form is
             // only a guess and comes last.
             for published in [false, true] {
+                let guessed = Cell::new(false);
                 let pkg = self.nearest_package(file);
                 if let Some((pkg, imports)) = pkg.and_then(|p| Some((p, p.imports.as_ref()?))) {
                     let request = Request {
@@ -586,15 +597,23 @@ impl JsResolver {
                         subpath: spec,
                         kind: import_kind,
                         published,
+                        guessed: &guessed,
                     };
-                    if self.resolve_subpath_map(request, pkg, imports, true, sources, candidates) {
+                    if self.resolve_subpath_map(request, pkg, imports, true, sources, candidates)
+                        && !guessed.get()
+                    {
                         return Ok(());
                     }
                 }
+                let guess = std::mem::take(candidates);
                 if let Some(ts) = self.nearest_tsconfig(file).filter(|_| !published) {
                     if self.resolve_ts_paths(ts, spec, sources, candidates) {
                         return Ok(());
                     }
+                }
+                if !guess.is_empty() {
+                    *candidates = guess;
+                    return Ok(());
                 }
             }
             return Err("package_or_alias");
@@ -620,7 +639,15 @@ impl JsResolver {
         }
 
         // 3. Check workspace and self `package.json` definitions.
-        if self.resolve_package_spec(file, spec, import_kind, sources, candidates) {
+        let guessed = Cell::new(false);
+        let request = Request {
+            file,
+            subpath: spec,
+            kind: import_kind,
+            published: false,
+            guessed: &guessed,
+        };
+        if self.resolve_package_spec(request, spec, sources, candidates) {
             return Ok(());
         }
 
@@ -719,9 +746,8 @@ impl JsResolver {
 
     fn resolve_package_spec<'a>(
         &self,
-        file: &str,
+        from: Request,
         spec: &str,
-        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> bool {
@@ -730,7 +756,7 @@ impl JsResolver {
             return false;
         };
 
-        let enclosing_dir = self.nearest_package(file).map(|p| p.dir.as_str());
+        let enclosing_dir = self.nearest_package(from.file).map(|p| p.dir.as_str());
         let selected_dirs: Vec<&String> = if dirs.len() == 1 {
             dirs.iter().collect()
         } else if enclosing_dir.is_some_and(|enc| dirs.iter().any(|d| d == enc)) {
@@ -748,6 +774,7 @@ impl JsResolver {
             }
         };
 
+        let mut exact = false;
         for pkg_dir in selected_dirs {
             let Some(pkg) = self.packages_by_dir.get(pkg_dir) else {
                 continue;
@@ -756,17 +783,18 @@ impl JsResolver {
             let mut found = Set::new();
             for published in [false, true] {
                 let request = Request {
-                    file,
                     subpath: &subpath,
-                    kind: import_kind,
                     published,
+                    ..from
                 };
                 if found.is_empty() {
                     self.resolve_in_package(request, pkg, sources, &mut found);
+                    exact |= !published && !found.is_empty();
                 }
             }
             candidates.extend(found);
         }
+        from.guessed.set(!exact && !candidates.is_empty());
         !candidates.is_empty()
     }
 
@@ -964,13 +992,7 @@ impl JsResolver {
                         && !target.starts_with('#')
                         && !target.is_empty()
                     {
-                        self.resolve_package_spec(
-                            request.file,
-                            &target,
-                            request.kind,
-                            sources,
-                            candidates,
-                        );
+                        self.resolve_package_spec(request, &target, sources, candidates);
                     }
                     return;
                 }
@@ -1136,6 +1158,23 @@ impl JsResolver {
         let (Some(src), Some(stem)) = (join(&pkg.dir, "src"), strip_js_extension(target)) else {
             return;
         };
+        // A declaration set aside by the exact pass, when `outDir` and `rootDir`
+        // say which source the compiler writes it from.
+        if let Some(ts) = self
+            .tsconfigs
+            .get(&pkg.dir)
+            .filter(|ts| !ts.declaration_dir)
+        {
+            let dirs = ts.out_dir.as_deref().zip(ts.root_dir.as_deref());
+            let tail = dirs.and_then(|(out, root)| Some((root, strip_dir_prefix(target, out)?)));
+            let origin = tail.and_then(|(root, tail)| join(root, tail));
+            if let Some(origin) = origin.filter(|origin| origin.contains(".d.")) {
+                resolve_ts_target(&origin, sources, candidates);
+                if !candidates.is_empty() {
+                    return;
+                }
+            }
+        }
         let mut outputs = Vec::new();
         if let Some((Some(out_dir), root_dir)) = self.tsconfig_dirs.get(&pkg.dir) {
             // A `rootDir` above the package says nothing about this package.

@@ -1073,3 +1073,68 @@ fn portable_tsconfig_paths_come_before_published_forms() {
     .read();
     edge(&v, "src/main.ts", "src/shared/utils.ts");
 }
+
+#[test]
+fn portable_compiler_folders_settle_a_declaration_target() {
+    let link = |options: &str, exports: &str, import: &str| {
+        let config = format!(r#"{{"compilerOptions":{{{options}}}}}"#);
+        let manifest = format!(r#"{{"name":"@acme/lib","exports":{exports}}}"#);
+        let v = Tree::new(&[
+            ("lib/package.json", manifest.as_str()),
+            ("lib/tsconfig.json", config.as_str()),
+            ("lib/src/index.ts", "export const a = 1;"),
+            ("lib/src/types/index.ts", "export const a = 1;"),
+            ("app/main.ts", import),
+        ])
+        .read();
+        let modules = v["graph"]["fileModules"].as_object().unwrap();
+        let edges = v["graph"]["edges"].as_array().unwrap();
+        let to = edges.iter().map(|e| {
+            let found = modules.iter().find(|(_, id)| **id == e["to"]);
+            found.unwrap().0.clone()
+        });
+        to.collect::<Vec<_>>()
+    };
+    let import = "import { a } from '@acme/lib';";
+    let types = r#""./dist/types/index.d.ts""#;
+    let set = r#""outDir":"dist","rootDir":"src""#;
+    // The compiler itself would write this file from `src/types`.
+    assert_eq!(link(set, types, import), ["lib/src/types/index.ts"]);
+    // Not when only part of the mapping is known, or declarations go elsewhere.
+    let none: [&str; 0] = [];
+    assert_eq!(link(r#""outDir":"dist""#, types, import), none);
+    let apart = format!(r#"{set},"declarationDir":"dist/types""#);
+    assert_eq!(link(&apart, types, import), none);
+    // Code built by a bundler says more than its declarations.
+    let both = r#"{"types":"./dist/types/index.d.ts","import":"./dist/esm/index.mjs"}"#;
+    assert_eq!(link(set, both, import), ["lib/src/index.ts"]);
+}
+
+#[test]
+fn portable_alias_to_a_local_package_keeps_guesses_last() {
+    let link = |exports: &str, target: &str, paths: &str, lib: &str, to: &str| {
+        let app = format!(r##"{{"name":"app","imports":{{"#dep":{target}}}}}"##);
+        let config = format!(r#"{{"compilerOptions":{{"paths":{paths}}}}}"#);
+        let manifest = format!(r#"{{"name":"@acme/lib","exports":"{exports}"}}"#);
+        let v = Tree::new(&[
+            ("app/package.json", app.as_str()),
+            ("app/tsconfig.json", config.as_str()),
+            ("app/src/override.ts", "export const a = 1;"),
+            ("app/src/main.ts", "import { a } from '#dep';"),
+            ("lib/package.json", manifest.as_str()),
+            (lib, "export const a = 1;"),
+        ])
+        .read();
+        edge(&v, "app/src/main.ts", to);
+    };
+    let dep = r#""@acme/lib""#;
+    let paths = r##"{"#dep":["./src/override.ts"]}"##;
+    let (built, source) = ("./dist/index.mjs", "lib/src/index.ts");
+    link(built, dep, paths, source, "app/src/override.ts");
+    // An exact source still comes before `paths`, and a guess still counts
+    // without them, even next to a fallback for other conditions.
+    link("./src/index.ts", dep, paths, source, source);
+    link(built, dep, "{}", source, source);
+    let shim = r#"{"import":"@acme/lib","default":"./src/override.ts"}"#;
+    link(built, shim, "{}", source, source);
+}
