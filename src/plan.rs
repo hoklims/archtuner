@@ -98,13 +98,22 @@ const MAX_DISCOVERED: usize = 512;
 
 /// Steps allowed for the search once the catalogue is known to be partial.
 /// Below that size the policy alone sets the limit.
-const MAX_SEARCH_WORK: usize = 6_000_000_000;
+const MAX_SEARCH_WORK: usize = 3_000_000_000;
+
+/// Evaluations allowed on a graph that older versions refused. Each one walks
+/// the graph from every module.
+fn bounded(limit: usize, modules: usize, links: usize) -> usize {
+    let cost = modules.saturating_mul(modules + links).max(1);
+    limit.min((MAX_SEARCH_WORK / cost).max(4))
+}
 
 /// What discovery left out, so that a report never passes for exhaustive.
 #[derive(Default)]
 struct Omitted {
     actions: usize,
     links: usize,
+    /// The project has more cyclic links than the catalogue has places.
+    oversized: bool,
     /// The links kept may not be the most useful ones.
     unranked: bool,
     /// Generated files that a proposal would have edited.
@@ -182,6 +191,7 @@ fn discover(
         owned.entry(id).or_insert(file);
     }
     let runtime = base.runtime();
+    let index = Index::new(raw, base);
     let room = MAX_DISCOVERED.saturating_sub(c.cat.actions.len());
     let mut fill = |list: Vec<&links::Link>| {
         let mut out = Vec::new();
@@ -205,7 +215,7 @@ fn discover(
         for (i, link) in list.iter().enumerate() {
             let mut details = Map::new();
             let mut skipped = 0;
-            let mut batch = proposals(raw, base, c, link, &mut details, &mut skipped);
+            let mut batch = proposals(raw, base, c, &index, link, &mut details, &mut skipped);
             batch.retain(|a| filter.accepts(a));
             batch.retain(|a| spares(a, &generated, &mut seen.generated));
             if out.len() + batch.len() > room {
@@ -222,14 +232,18 @@ fn discover(
         *ports = found;
         (out, complete)
     };
-    let (out, complete) = fill(links::closing(&runtime));
+    let list = links::closing(&runtime);
+    let oversized = list.len() > MAX_DISCOVERED;
+    let (out, complete) = fill(list);
     if complete {
+        omitted.oversized = oversized;
         return out;
     }
     // Too many links for one catalogue: keep those that free the most modules.
     let (list, ranked) = links::ranked(&runtime, links::MAX_WORK);
     let (out, _) = fill(list);
     omitted.unranked = !ranked;
+    omitted.oversized = true;
     out
 }
 
@@ -238,6 +252,7 @@ fn proposals(
     raw: &J,
     base: &Graph,
     c: &Config,
+    index: &Index,
     (a, b): &links::Link,
     ports: &mut Map<String, J>,
     omitted: &mut usize,
@@ -249,13 +264,7 @@ fn proposals(
     let fa = base.first_file(a);
     let fb = base.first_file(b);
     if base.edges.contains(&(b.clone(), a.clone()))
-        && raw["graph"]["edges"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|e| {
-                e["from"] == *a && e["to"] == *b && e["weight"] == 1 && e["kinds"]["import"] == 1
-            })
+        && index.single.contains(&(a.as_str(), b.as_str()))
     {
         let names = raw["public_api"]
             .as_array()
@@ -300,6 +309,7 @@ fn proposals(
     if a != b
         && base.edges.contains(&(b.clone(), a.clone()))
         && c.p.operators.iter().any(|op| op == "merge_modules")
+        && index.degree[a.as_str()] <= 99
     {
         let mut lost = vec![];
         let mut replacement = Set::new();
@@ -338,7 +348,7 @@ fn proposals(
         return out;
     }
     let port = format!("port_{suffix}");
-    let file = new_file(&port, &fb, |f| taken(raw, base, f));
+    let file = new_file(&port, &fb, |f| index.taken(f));
     let mut action = Action {
         id: format!("invert_{port}"),
         kind: "introduce_port".into(),
@@ -363,8 +373,52 @@ fn proposals(
     out
 }
 
-fn taken(raw: &J, base: &Graph, file: &str) -> bool {
-    base.owners.contains_key(file) || raw["files"].get(file).is_some()
+/// Facts read once for all links.
+struct Index<'a> {
+    /// Pairs joined by exactly one import.
+    single: Set<(&'a str, &'a str)>,
+    degree: Map<&'a str, usize>,
+    /// Existing paths as an import sees them: no extension, no case.
+    names: Set<String>,
+}
+impl<'a> Index<'a> {
+    fn new(raw: &'a J, base: &'a Graph) -> Self {
+        let edges = raw["graph"]["edges"].as_array();
+        let single = edges
+            .into_iter()
+            .flatten()
+            .filter(|e| e["weight"] == 1 && e["kinds"]["import"] == 1)
+            .filter_map(|e| Some((e["from"].as_str()?, e["to"].as_str()?)))
+            .collect();
+        let mut degree = Map::new();
+        for id in base.edges.iter().flat_map(|(a, b)| [a, b]) {
+            *degree.entry(id.as_str()).or_default() += 1;
+        }
+        let listed = raw["files"].as_object();
+        let names = base
+            .owners
+            .keys()
+            .chain(listed.into_iter().flat_map(|files| files.keys()))
+            .map(|file| Self::name(file))
+            .collect();
+        Self {
+            single,
+            degree,
+            names,
+        }
+    }
+    fn name(file: &str) -> String {
+        let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        format!("{folder}/{stem}").to_lowercase()
+    }
+    fn taken(&self, file: &str) -> bool {
+        let name = Self::name(file);
+        self.names.contains(&name)
+            || self
+                .names
+                .contains(&format!("{}/index", name.trim_start_matches('/')))
+    }
 }
 
 fn available(
@@ -386,7 +440,12 @@ fn available(
         only_ticket,
     };
     if c.cat.discover {
-        out.extend(discover(raw, &filter, ports, &mut omitted));
+        if ["move_symbol", "merge_modules", "introduce_port"]
+            .iter()
+            .any(|kind| c.p.operators.iter().any(|op| op == kind))
+        {
+            out.extend(discover(raw, &filter, ports, &mut omitted));
+        }
         // Never displace the existing domain to make room for a new family.
         if c.p.operators.iter().any(|op| op == "split_module") {
             let mut candidates = shared::candidates(raw, base, c.cat.discovery_cost_min);
@@ -399,6 +458,7 @@ fn available(
     }
     let members = &f.module_bit_order;
     if !members.is_empty() {
+        let index = Index::new(raw, base);
         if members.len() < 2
             || members.iter().collect::<Set<_>>().len() != members.len()
             || members.iter().any(|m| !base.nodes.contains(m))
@@ -443,7 +503,7 @@ fn available(
                 let file = if base.nodes.contains(subject) {
                     base.first_file(subject)
                 } else {
-                    let file = new_file(subject, &files[0], |f| taken(raw, base, f));
+                    let file = new_file(subject, &files[0], |f| index.taken(f));
                     create.insert(subject.clone(), file.clone());
                     file
                 };
@@ -740,11 +800,8 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         singles: RefCell::new(Vec::new()),
     };
     let mut limit = budget.min(c.p.max_nodes);
-    if omitted.links > 0 {
-        // Each evaluation walks the graph from every module.
-        let (n, m) = (base.nodes.len(), base.edges.len());
-        let cost = n.saturating_mul(n + m).max(1);
-        limit = limit.min((MAX_SEARCH_WORK / cost).max(4));
+    if omitted.oversized {
+        limit = bounded(limit, base.nodes.len(), base.edges.len());
     }
     if limit == 0 {
         return Err("INVALID_BUDGET".into());
@@ -932,4 +989,17 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
     let mut report = json!({"search":search,"recommendations":recommendations,"decision_id":decision_id,"proof":proof,"first":first,"chosen":selected,"target_graph":target});
     report["forecast"] = crate::forecast::binding(&report, raw);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_very_large_graphs_get_fewer_evaluations() {
+        assert_eq!(bounded(500, 654, 3000), 500);
+        assert_eq!(bounded(500, 4000, 24_000), 26);
+        assert_eq!(bounded(500, 50_000, 300_000), 4);
+        assert_eq!(bounded(1, 50_000, 300_000), 1);
+    }
 }
