@@ -831,7 +831,10 @@ impl JsResolver {
             [&pkg.module, &pkg.main, &pkg.types]
         };
         let request = Request {
-            types_only: pkg.main.is_none() && pkg.module.is_none(),
+            types_only: ![&pkg.main, &pkg.module]
+                .into_iter()
+                .flatten()
+                .any(|target| names_code(target)),
             ..request
         };
         for field in fields.into_iter().flatten() {
@@ -1130,7 +1133,11 @@ impl JsResolver {
             let out = ts.declaration_dir.as_ref().or(ts.out_dir.as_ref());
             let tail = out.and_then(|out| strip_dir_prefix(&joined, out));
             let root = ts.root_dir.as_ref().zip(tail.filter(|t| t.contains(".d.")));
-            if let Some(origin) = root.and_then(|(root, tail)| join(root, tail)) {
+            // A `rootDir` shared by the repository can lead out of the package.
+            let origin = root
+                .and_then(|(root, tail)| join(root, tail))
+                .filter(|o| pkg.dir.is_empty() || strip_dir_prefix(o, &pkg.dir).is_some());
+            if let Some(origin) = origin {
                 resolve_ts_target(&origin, sources, candidates);
                 if !candidates.is_empty() {
                     return;
@@ -1275,10 +1282,16 @@ fn source_files<'a>(
     found
 }
 
+/// Whether a manifest target is code, unlike declarations, styles or data.
+fn names_code(target: &str) -> bool {
+    let other = [".css", ".scss", ".sass", ".less", ".json"];
+    !target.is_empty() && !target.contains(".d.") && !other.iter().any(|e| target.ends_with(e))
+}
+
 /// Whether a manifest value leads to declarations and never to code.
 fn only_declarations(val: &Value) -> bool {
     match val {
-        Value::String(target) => target.contains(".d."),
+        Value::String(target) => !names_code(target),
         Value::Array(items) => items.iter().all(only_declarations),
         Value::Object(conditions) => conditions.values().all(only_declarations),
         _ => true,

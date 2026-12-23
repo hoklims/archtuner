@@ -1134,6 +1134,84 @@ fn portable_compiler_folders_settle_a_declaration_target() {
 }
 
 #[test]
+fn portable_only_code_competes_with_declarations() {
+    let cases = [
+        (
+            r#""main":"","types":"./dist/types/index.d.ts""#,
+            "types/index",
+        ),
+        (
+            r#""main":"./dist/types/index.d.ts","types":"./dist/types/index.d.ts""#,
+            "types/index",
+        ),
+        (
+            r#""exports":{"types":"./dist/types/index.d.ts","style":"./dist/style.css"}"#,
+            "types/index",
+        ),
+        (
+            r#""main":"./dist/esm/index","types":"./dist/types/index.d.ts""#,
+            "index",
+        ),
+    ];
+    for (fields, expected) in cases {
+        let manifest = format!(r#"{{"name":"@acme/lib",{fields}}}"#);
+        let v = Tree::new(&[
+            ("lib/package.json", manifest.as_str()),
+            (
+                "lib/tsconfig.json",
+                r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#,
+            ),
+            ("lib/src/index.ts", "export const a = 1;"),
+            ("lib/src/types/index.ts", "export const a = 1;"),
+            ("app/main.ts", "import { a } from '@acme/lib';"),
+        ])
+        .read();
+        edge(&v, "app/main.ts", &format!("lib/src/{expected}.ts"));
+    }
+}
+
+#[test]
+fn portable_shared_root_dir_does_not_leave_the_package() {
+    for folder in ["types", "dist/types"] {
+        let manifest = format!(r#"{{"name":"@acme/lib","types":"./{folder}/index.d.ts"}}"#);
+        let config = format!(
+            r#"{{"extends":"../tsconfig.base.json","compilerOptions":{{"outDir":"dist","declarationDir":"{folder}"}}}}"#
+        );
+        let v = Tree::new(&[
+            (
+                "tsconfig.base.json",
+                r#"{"compilerOptions":{"rootDir":"."}}"#,
+            ),
+            ("index.ts", "export const a = 1;"),
+            ("lib/package.json", manifest.as_str()),
+            ("lib/tsconfig.json", config.as_str()),
+            ("lib/src/index.ts", "export const a = 1;"),
+            ("app/main.ts", "import { a } from '@acme/lib';"),
+        ])
+        .read();
+        edge(&v, "app/main.ts", "lib/src/index.ts");
+    }
+}
+
+#[test]
+fn portable_declaration_folder_holds_no_code() {
+    let v = Tree::new(&[
+        ("lib/package.json", r#"{"name":"@acme/lib"}"#),
+        (
+            "lib/tsconfig.json",
+            r#"{"compilerOptions":{"declarationDir":"types","rootDir":"src"}}"#,
+        ),
+        ("lib/src/index.ts", "export const a = 1;"),
+        (
+            "app/main.ts",
+            "import { a } from '@acme/lib/types/index.js';",
+        ),
+    ])
+    .read();
+    assert_eq!(v["graph"]["edges"], json!([]));
+}
+
+#[test]
 fn portable_declaration_folder_is_inherited() {
     let v = Tree::new(&[
         (
