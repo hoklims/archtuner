@@ -113,10 +113,12 @@ impl Args {
         })
     }
 }
+pub(crate) const RUST_NOTE: &str =
+    "note: exclude_paths has no effect here, the Rust profile does not use it";
 /// Exclusions the capture did not follow are announced, never dropped silently.
 pub(crate) fn note_unused(cfg: &Config, raw: &J) {
     if !cfg.p.exclude_paths.is_empty() && cfg.applied_excludes(raw).is_empty() {
-        eprintln!("note: exclude_paths has no effect here, the Rust profile does not use it");
+        eprintln!("{RUST_NOTE}");
     }
 }
 pub(crate) fn print(v: &J) {

@@ -198,8 +198,16 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
     // would turn an excluded area into added or removed modules.
     let head = Scan::revision(repo, head, args, time, None)?;
     let excludes = head.excludes();
-    let base = Scan::revision(repo, base, args, time, Some(&excludes))?;
-    let out = |path: &String| portable::path_excluded(path, &excludes);
+    let base = match Scan::revision(repo, base.clone(), args, time, Some(&excludes)) {
+        // Everything the base had is excluded now. Its own limits make a report
+        // possible, and the comparison says that the two sides differ.
+        Err(e) if !excludes.is_empty() && e.contains("PORTABLE_NO_SUPPORTED_SOURCE") => {
+            Scan::revision(repo, base, args, time, None)?
+        }
+        other => other?,
+    };
+    let same = base.excludes() == excludes;
+    let out = |path: &String| same && portable::path_excluded(path, &excludes);
     files.retain(|(_, old, new)| !out(new) || old.as_ref().is_some_and(|old| !out(old)));
     Ok(Pair {
         base,

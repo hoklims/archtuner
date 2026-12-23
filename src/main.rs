@@ -7,7 +7,7 @@ mod pull;
 mod quickstart;
 mod reconcile;
 use arch_engine::{service::*, *};
-use cli::{Args, note_unused, output, print};
+use cli::{Args, RUST_NOTE, note_unused, output, print};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -66,22 +66,23 @@ fn simulate(args: &Args, mode: &str) -> R<()> {
     output(args, &raw, Some(&report))
 }
 /// These commands take their settings from the host, not from the project.
-fn note_perimeter(service: &Service) {
+fn note_perimeter(service: &Service, root: &str) {
     let (opts, cfg) = (&service.opts, &service.config);
-    if !cfg.p.exclude_paths.is_empty() && !arch_capture::honors_excludes(&opts.root) {
-        eprintln!("note: exclude_paths has no effect here, the Rust profile does not use it");
-    }
-    let ignored = opts.settings_info(cfg);
-    let ignored = ignored["ignored_project_files"].as_array().unwrap();
-    let local = ".archtuner/policy.json";
-    if ignored.iter().any(|f| f == local)
-        && read::<J>(&opts.root.join(local)).is_ok_and(|p| {
-            p["exclude_paths"]
-                .as_array()
-                .is_some_and(|l| !l.is_empty() && json!(l) != json!(cfg.p.exclude_paths))
-        })
-    {
-        eprintln!("note: exclude_paths of the project is not applied, use --policy {local}");
+    let settings = opts.settings_info(cfg);
+    let ignored = settings["ignored_project_files"].as_array().unwrap();
+    let local = Path::new(root).join(".archtuner").join("policy.json");
+    let unread = ignored.iter().any(|f| f == ".archtuner/policy.json")
+        && read::<J>(&local).is_ok_and(|p| {
+            let list = p["exclude_paths"].as_array();
+            list.is_some_and(|l| !l.is_empty() && json!(l) != json!(cfg.p.exclude_paths))
+        });
+    if !arch_capture::honors_excludes(&opts.root) {
+        if unread || !cfg.p.exclude_paths.is_empty() {
+            eprintln!("{RUST_NOTE}");
+        }
+    } else if unread {
+        let path = local.display().to_string().replace('\\', "/");
+        eprintln!("note: exclude_paths of the project is not applied, use --policy {path}");
     }
 }
 fn run() -> R<()> {
@@ -214,7 +215,7 @@ fn run() -> R<()> {
         cmd.as_str(),
         "mcp" | "verify" | "analyze" | "optimize" | "watch"
     ) {
-        note_perimeter(&service);
+        note_perimeter(&service, args.get("--root", "."));
     }
     let db = service.db()?;
     match cmd.as_str() {
