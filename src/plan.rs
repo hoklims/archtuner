@@ -96,13 +96,19 @@ fn port_clients(raw: &J, a: &mut Action, port: &str) -> Option<J> {
 /// Largest catalogue explored when proposals are discovered automatically.
 const MAX_DISCOVERED: usize = 512;
 
+/// Steps allowed for the search once the catalogue is known to be partial.
+/// Below that size the policy alone sets the limit.
+const MAX_SEARCH_WORK: usize = 6_000_000_000;
+
 /// What discovery left out, so that a report never passes for exhaustive.
 #[derive(Default)]
 struct Omitted {
     actions: usize,
     links: usize,
-    /// Proposals that would edit a generated file.
-    generated: usize,
+    /// The links kept may not be the most useful ones.
+    unranked: bool,
+    /// Generated files that a proposal would have edited.
+    generated: Set<String>,
 }
 impl Omitted {
     fn partial(&self) -> bool {
@@ -114,36 +120,99 @@ fn generated_files(raw: &J) -> Set<&str> {
     let list = raw["coverage"]["generated_files"].as_array();
     list.into_iter().flatten().filter_map(J::as_str).collect()
 }
-fn edits(action: &Action, files: &Set<&str>) -> bool {
-    action.files.iter().any(|f| files.contains(f.as_str()))
+/// Whether an action leaves generated files alone. Records those it would edit.
+fn spares(action: &Action, generated: &Set<&str>, found: &mut Set<String>) -> bool {
+    let n = found.len();
+    let edited = || {
+        action
+            .files
+            .iter()
+            .filter(|f| generated.contains(f.as_str()))
+    };
+    found.extend(edited().cloned());
+    n == found.len() && edited().next().is_none()
+}
+
+/// Whether the policy, the focus and the ticket accept an action.
+struct Filter<'a> {
+    c: &'a Config,
+    base: &'a Graph,
+    scope: Set<String>,
+    only_ticket: bool,
+}
+impl Filter<'_> {
+    fn in_scope(&self, id: &String) -> bool {
+        self.c.cat.focus.is_empty() || self.scope.contains(id)
+    }
+    fn accepts(&self, a: &Action) -> bool {
+        let f = &self.c.f;
+        self.c.p.operators.contains(&a.kind)
+            && a.intent.as_ref().is_none_or(|x| x == &f.intent_id)
+            && (self.c.cat.focus.is_empty() || {
+                let changed = a
+                    .remove_edges
+                    .iter()
+                    .chain(&a.add_edges)
+                    .map(|(x, _)| x)
+                    .chain(&a.retire)
+                    .chain(a.files.iter().filter_map(|f| self.base.owners.get(f)))
+                    .filter(|m| self.base.nodes.contains(*m))
+                    .collect::<Vec<_>>();
+                (!changed.is_empty() || a.kind == "create_module")
+                    && changed.iter().all(|id| self.scope.contains(*id))
+            })
+            && (!self.only_ticket
+                || f.ticket_family
+                    .as_ref()
+                    .is_none_or(|s| &a.subject == s || a.touches().contains(s)))
+    }
 }
 
 /// Potential boundaries are hypotheses. They never receive a write lease.
 fn discover(
     raw: &J,
-    base: &Graph,
-    c: &Config,
+    filter: &Filter,
     ports: &mut Map<String, J>,
     omitted: &mut Omitted,
 ) -> Vec<Action> {
+    let (base, c) = (filter.base, filter.c);
     let generated = generated_files(raw);
+    let mut owned = Map::<&str, &str>::new();
+    for (file, id) in &base.owners {
+        owned.entry(id).or_insert(file);
+    }
     let runtime = base.runtime();
     let room = MAX_DISCOVERED.saturating_sub(c.cat.actions.len());
     let mut fill = |list: Vec<&links::Link>| {
         let mut out = Vec::new();
         let mut found = Map::new();
         let mut seen = Omitted::default();
+        // Settle most links here. Building a proposal reads the whole graph.
+        let list: Vec<_> = list
+            .into_iter()
+            .filter(|(a, b)| filter.in_scope(a) && filter.in_scope(b))
+            .filter(|(a, b)| {
+                let mut free = true;
+                for file in [a, b].into_iter().filter_map(|id| owned.get(id.as_str())) {
+                    if generated.contains(file) {
+                        seen.generated.insert(file.to_string());
+                        free = false;
+                    }
+                }
+                free
+            })
+            .collect();
         for (i, link) in list.iter().enumerate() {
             let mut details = Map::new();
-            let mut batch = proposals(raw, base, c, link, &mut details, &mut seen.actions);
-            let n = batch.len();
-            batch.retain(|a| !edits(a, &generated));
-            let n = n - batch.len();
+            let mut skipped = 0;
+            let mut batch = proposals(raw, base, c, link, &mut details, &mut skipped);
+            batch.retain(|a| filter.accepts(a));
+            batch.retain(|a| spares(a, &generated, &mut seen.generated));
             if out.len() + batch.len() > room {
                 seen.links = list.len() - i;
                 break;
             }
-            seen.generated += n;
+            seen.actions += skipped;
             details.retain(|id, _| batch.iter().any(|a| a.id == *id));
             found.append(&mut details);
             out.append(&mut batch);
@@ -158,7 +227,10 @@ fn discover(
         return out;
     }
     // Too many links for one catalogue: keep those that free the most modules.
-    fill(links::ranked(&runtime)).0
+    let (list, ranked) = links::ranked(&runtime, links::MAX_WORK);
+    let (out, _) = fill(list);
+    omitted.unranked = !ranked;
+    out
 }
 
 /// Hypotheses for one link that closes a cycle.
@@ -262,8 +334,11 @@ fn proposals(
             });
         }
     }
+    if !c.p.operators.iter().any(|op| op == "introduce_port") {
+        return out;
+    }
     let port = format!("port_{suffix}");
-    let file = new_file(&port, &fb);
+    let file = new_file(&port, &fb, |f| taken(raw, base, f));
     let mut action = Action {
         id: format!("invert_{port}"),
         kind: "introduce_port".into(),
@@ -288,6 +363,10 @@ fn proposals(
     out
 }
 
+fn taken(raw: &J, base: &Graph, file: &str) -> bool {
+    base.owners.contains_key(file) || raw["files"].get(file).is_some()
+}
+
 fn available(
     raw: &J,
     base: &Graph,
@@ -299,15 +378,19 @@ fn available(
     let mut out = c.cat.actions.clone();
     let mut omitted = Omitted::default();
     let f = &c.f;
+    let generated = generated_files(raw);
+    let filter = Filter {
+        c,
+        base,
+        scope: base.neighborhood(&c.cat.focus, c.p.radius),
+        only_ticket,
+    };
     if c.cat.discover {
-        out.extend(discover(raw, base, c, ports, &mut omitted));
+        out.extend(discover(raw, &filter, ports, &mut omitted));
         // Never displace the existing domain to make room for a new family.
         if c.p.operators.iter().any(|op| op == "split_module") {
             let mut candidates = shared::candidates(raw, base, c.cat.discovery_cost_min);
-            let n = candidates.len();
-            let generated = generated_files(raw);
-            candidates.retain(|a| !edits(a, &generated));
-            omitted.generated += n - candidates.len();
+            candidates.retain(|a| spares(a, &generated, &mut omitted.generated));
             let room = MAX_DISCOVERED.saturating_sub(out.len());
             omitted.actions += candidates.len().saturating_sub(room);
             candidates.truncate(room);
@@ -360,12 +443,12 @@ fn available(
                 let file = if base.nodes.contains(subject) {
                     base.first_file(subject)
                 } else {
-                    let file = new_file(subject, &files[0]);
+                    let file = new_file(subject, &files[0], |f| taken(raw, base, f));
                     create.insert(subject.clone(), file.clone());
                     file
                 };
                 files.push(file);
-                out.push(Action {
+                let action = Action {
                     id: format!("generated.share.{subject}.{mask}"),
                     kind: "share_rule".into(),
                     subject: subject.clone(),
@@ -377,38 +460,20 @@ fn available(
                     group: format!("share.{subject}"),
                     evidence: vec!["check_semantic_equivalence".into()],
                     ..Action::default()
-                });
+                };
+                if spares(&action, &generated, &mut omitted.generated) {
+                    out.push(action);
+                }
                 if out.len() > 4096 {
                     return Err("LIMIT_EXCEEDED: too many subsets".into());
                 }
             }
         }
     }
-    let scope = base.neighborhood(&c.cat.focus, c.p.radius);
     if mode != "bootstrap" && c.cat.focus.iter().any(|id| !base.nodes.contains(id)) {
         return Err("UNKNOWN_FOCUS".into());
     }
-    out.retain(|a| {
-        c.p.operators.contains(&a.kind)
-            && a.intent.as_ref().is_none_or(|x| x == &f.intent_id)
-            && (c.cat.focus.is_empty() || {
-                let changed = a
-                    .remove_edges
-                    .iter()
-                    .chain(&a.add_edges)
-                    .map(|(x, _)| x)
-                    .chain(&a.retire)
-                    .chain(a.files.iter().filter_map(|f| base.owners.get(f)))
-                    .filter(|m| base.nodes.contains(*m))
-                    .collect::<Vec<_>>();
-                (!changed.is_empty() || a.kind == "create_module")
-                    && changed.iter().all(|id| scope.contains(*id))
-            })
-            && (!only_ticket
-                || f.ticket_family
-                    .as_ref()
-                    .is_none_or(|s| &a.subject == s || a.touches().contains(s)))
-    });
+    out.retain(|a| filter.accepts(a));
     let mut seen = Set::new();
     out.retain(|a| {
         a.files.iter().all(|f| relative(f))
@@ -674,7 +739,13 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         rejected: RefCell::new(Map::new()),
         singles: RefCell::new(Vec::new()),
     };
-    let limit = budget.min(c.p.max_nodes);
+    let mut limit = budget.min(c.p.max_nodes);
+    if omitted.links > 0 {
+        // Each evaluation walks the graph from every module.
+        let (n, m) = (base.nodes.len(), base.edges.len());
+        let cost = n.saturating_mul(n + m).max(1);
+        limit = limit.min((MAX_SEARCH_WORK / cost).max(4));
+    }
     if limit == 0 {
         return Err("INVALID_BUDGET".into());
     }
@@ -824,7 +895,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
     let (pre, term, why) = d.gate(&d.start, &[]);
     let recommendations = json!({"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
         "cut_bp":c.p.cut_bp,"lambda_bp":c.p.lambda_bp,"tail_bp":c.p.tail_bp,
-        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"generated_targets":omitted.generated,
+        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"omitted_unranked":omitted.unranked,"generated_targets":omitted.generated.len(),
         "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
             "cycle_modules":d.start.details["geometry"]["cycle_modules"],"admissible":pre==Check::Pass&&term==Check::Pass,"blockers":why},
         "options":options,"excluded":projections.excluded});

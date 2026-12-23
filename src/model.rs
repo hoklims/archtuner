@@ -764,18 +764,31 @@ impl Graph {
 }
 /// Where to create a module. Rust keeps `src`, other languages the folder and
 /// the extension of a neighbour. A contract contains no JSX.
-pub fn new_file(id: &str, neighbour: &str) -> String {
-    let (folder, name) = neighbour.rsplit_once('/').unwrap_or(("", neighbour));
+pub fn new_file(id: &str, neighbour: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (mut folder, name) = neighbour.rsplit_once('/').unwrap_or(("", neighbour));
     let ext = match name.rsplit_once('.').map(|(_, ext)| ext) {
         Some("rs") | None => return format!("src/{id}.rs"),
         Some("tsx") => "ts",
         Some("jsx") => "js",
         Some(ext) => ext,
     };
-    if folder.is_empty() {
-        format!("{id}.{ext}")
-    } else {
-        format!("{folder}/{id}.{ext}")
+    let mut n = 1;
+    loop {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!("_{n}")
+        };
+        let slash = if folder.is_empty() { "" } else { "/" };
+        let file = format!("{folder}{slash}{id}{suffix}.{ext}");
+        if taken(&file) {
+            n += 1;
+        } else if relative(&file) || folder.is_empty() {
+            return file;
+        } else {
+            // Too long: move up, the contract can live closer to the root.
+            folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
     }
 }
 pub fn path(edges: &Set<(String, String)>, from: &str, to: &str) -> bool {
@@ -797,4 +810,23 @@ pub fn path(edges: &Set<(String, String)>, from: &str, to: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_files_are_free_and_keep_a_valid_path() {
+        let free = |_: &str| false;
+        assert_eq!(new_file("p", "lib/a.tsx", free), "lib/p.ts");
+        assert_eq!(new_file("p", "a.py", free), "p.py");
+        assert_eq!(new_file("p", "crates/x/src/a.rs", free), "src/p.rs");
+        let taken = |f: &str| f == "lib/p.ts" || f == "lib/p_2.ts";
+        assert_eq!(new_file("p", "lib/a.ts", taken), "lib/p_3.ts");
+        let deep = format!("{}/{}/a.ts", "x".repeat(80), "y".repeat(90));
+        let file = new_file("port_0123456789ab", &deep, free);
+        assert_eq!(file, format!("{}/port_0123456789ab.ts", "x".repeat(80)));
+        assert!(relative(&file));
+    }
 }
