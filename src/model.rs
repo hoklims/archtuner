@@ -762,6 +762,22 @@ impl Graph {
         g
     }
 }
+/// Where to create a module. Rust keeps `src`, other languages the folder and
+/// the extension of a neighbour. A contract contains no JSX.
+pub fn new_file(id: &str, neighbour: &str) -> String {
+    let (folder, name) = neighbour.rsplit_once('/').unwrap_or(("", neighbour));
+    let ext = match name.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("rs") | None => return format!("src/{id}.rs"),
+        Some("tsx") => "ts",
+        Some("jsx") => "js",
+        Some(ext) => ext,
+    };
+    if folder.is_empty() {
+        format!("{id}.{ext}")
+    } else {
+        format!("{folder}/{id}.{ext}")
+    }
+}
 pub fn path(edges: &Set<(String, String)>, from: &str, to: &str) -> bool {
     let mut queue = vec![from.to_owned()];
     let mut seen = Set::new();

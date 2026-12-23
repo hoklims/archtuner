@@ -1,4 +1,5 @@
 //! Recherche sur des transitions déclaratives du graphe, avec espace et preuve explicites.
+mod links;
 mod review;
 mod shared;
 use crate::{J, R, evaluate::*, hash, model::*};
@@ -92,6 +93,201 @@ fn port_clients(raw: &J, a: &mut Action, port: &str) -> Option<J> {
     )
 }
 
+/// Largest catalogue explored when proposals are discovered automatically.
+const MAX_DISCOVERED: usize = 512;
+
+/// What discovery left out, so that a report never passes for exhaustive.
+#[derive(Default)]
+struct Omitted {
+    actions: usize,
+    links: usize,
+    /// Proposals that would edit a generated file.
+    generated: usize,
+}
+impl Omitted {
+    fn partial(&self) -> bool {
+        self.actions + self.links > 0
+    }
+}
+
+fn generated_files(raw: &J) -> Set<&str> {
+    let list = raw["coverage"]["generated_files"].as_array();
+    list.into_iter().flatten().filter_map(J::as_str).collect()
+}
+fn edits(action: &Action, files: &Set<&str>) -> bool {
+    action.files.iter().any(|f| files.contains(f.as_str()))
+}
+
+/// Potential boundaries are hypotheses. They never receive a write lease.
+fn discover(
+    raw: &J,
+    base: &Graph,
+    c: &Config,
+    ports: &mut Map<String, J>,
+    omitted: &mut Omitted,
+) -> Vec<Action> {
+    let generated = generated_files(raw);
+    let runtime = base.runtime();
+    let room = MAX_DISCOVERED.saturating_sub(c.cat.actions.len());
+    let mut fill = |list: Vec<&links::Link>| {
+        let mut out = Vec::new();
+        let mut found = Map::new();
+        let mut seen = Omitted::default();
+        for (i, link) in list.iter().enumerate() {
+            let mut details = Map::new();
+            let mut batch = proposals(raw, base, c, link, &mut details, &mut seen.actions);
+            let n = batch.len();
+            batch.retain(|a| !edits(a, &generated));
+            let n = n - batch.len();
+            if out.len() + batch.len() > room {
+                seen.links = list.len() - i;
+                break;
+            }
+            seen.generated += n;
+            details.retain(|id, _| batch.iter().any(|a| a.id == *id));
+            found.append(&mut details);
+            out.append(&mut batch);
+        }
+        let complete = seen.links == 0;
+        *omitted = seen;
+        *ports = found;
+        (out, complete)
+    };
+    let (out, complete) = fill(links::closing(&runtime));
+    if complete {
+        return out;
+    }
+    // Too many links for one catalogue: keep those that free the most modules.
+    fill(links::ranked(&runtime)).0
+}
+
+/// Hypotheses for one link that closes a cycle.
+fn proposals(
+    raw: &J,
+    base: &Graph,
+    c: &Config,
+    (a, b): &links::Link,
+    ports: &mut Map<String, J>,
+    omitted: &mut usize,
+) -> Vec<Action> {
+    let mut out = Vec::new();
+    let suffix = hash("edge", &(a, b))[5..17].to_owned();
+    // Arête réciproque portant une seule référence importée. Déplacer la
+    // déclaration est une option à examiner, pas une preuve d'équivalence.
+    let fa = base.first_file(a);
+    let fb = base.first_file(b);
+    if base.edges.contains(&(b.clone(), a.clone()))
+        && raw["graph"]["edges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                e["from"] == *a && e["to"] == *b && e["weight"] == 1 && e["kinds"]["import"] == 1
+            })
+    {
+        let names = raw["public_api"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str()?.strip_prefix(&format!("{fb}::")))
+            .filter_map(|sig| {
+                let (name, kind) = sig.split_once(':')?;
+                (ident(name)
+                    && matches!(
+                        kind.split(':').next(),
+                        Some("struct" | "enum" | "fn" | "type")
+                    ))
+                .then_some(name)
+            })
+            .collect::<Vec<_>>();
+        if names.len() == 1
+            && !c.cat.actions.iter().any(|op| {
+                op.kind == "move_symbol"
+                    && op.subject == names[0]
+                    && op.remove_edges.contains(&(a.clone(), b.clone()))
+            })
+        {
+            out.push(Action {
+                id: format!("generated.move.{suffix}"),
+                kind: "move_symbol".into(),
+                subject: names[0].into(),
+                targets: vec![a.clone(), b.clone()],
+                files: vec![fa.clone(), fb.clone()],
+                remove_edges: vec![(a.clone(), b.clone())],
+                cost_min: c.cat.discovery_cost_min,
+                evidence: vec![
+                    "single_import_in_reciprocal_pair".into(),
+                    "check_symbol_and_reexport".into(),
+                ],
+                ..Action::default()
+            });
+        }
+    }
+    // Fusion explicite de la source dans la destination, avec réécriture des
+    // consommateurs. Les cas de dépendances externes au rayon sont filtrés ensuite.
+    if a != b
+        && base.edges.contains(&(b.clone(), a.clone()))
+        && c.p.operators.iter().any(|op| op == "merge_modules")
+    {
+        let mut lost = vec![];
+        let mut replacement = Set::new();
+        let mut touched = Set::from([fa.clone(), fb.clone()]);
+        for (x, y) in &base.edges {
+            if x != a && y != a {
+                continue;
+            }
+            lost.push((x.clone(), y.clone()));
+            touched.insert(base.first_file(x));
+            let pair = (
+                if x == a { b } else { x }.clone(),
+                if y == a { b } else { y }.clone(),
+            );
+            if pair.0 != pair.1 && !base.edges.contains(&pair) {
+                replacement.insert(pair);
+            }
+        }
+        if touched.len() <= 128 && lost.len() + replacement.len() <= 99 {
+            out.push(Action {
+                id: format!("generated.merge.{suffix}"),
+                kind: "merge_modules".into(),
+                subject: a.clone(),
+                targets: vec![b.clone()],
+                files: touched.into_iter().collect(),
+                remove_edges: lost,
+                add_edges: replacement.into_iter().collect(),
+                retire: vec![a.clone()],
+                cost_min: c.cat.discovery_cost_min * 2,
+                evidence: vec!["review_module_boundaries".into()],
+                ..Action::default()
+            });
+        }
+    }
+    let port = format!("port_{suffix}");
+    let file = new_file(&port, &fb);
+    let mut action = Action {
+        id: format!("invert_{port}"),
+        kind: "introduce_port".into(),
+        subject: b.clone(),
+        targets: vec![a.clone(), b.clone()],
+        cost_min: c.cat.discovery_cost_min,
+        files: vec![fa, fb, file.clone()],
+        create: Map::from([(port.clone(), file)]),
+        remove_edges: vec![(a.clone(), b.clone())],
+        add_edges: vec![(a.clone(), port.clone()), (b.clone(), port.clone())],
+        evidence: vec!["cycle_confirmed".into(), "contract_requires_review".into()],
+        ..Action::default()
+    };
+    if let Some(details) = port_clients(raw, &mut action, &port) {
+        if action.add_edges.len() + action.remove_edges.len() > 99 {
+            *omitted += 1;
+            return out;
+        }
+        ports.insert(action.id.clone(), details);
+    }
+    out.push(action);
+    out
+}
+
 fn available(
     raw: &J,
     base: &Graph,
@@ -99,143 +295,21 @@ fn available(
     mode: &str,
     only_ticket: bool,
     ports: &mut Map<String, J>,
-) -> R<(Vec<Action>, usize)> {
+) -> R<(Vec<Action>, Omitted)> {
     let mut out = c.cat.actions.clone();
-    let mut omitted = 0;
+    let mut omitted = Omitted::default();
     let f = &c.f;
     if c.cat.discover {
-        // Une frontière potentielle est une hypothèse. Elle ne reçoit pas de bail d'écriture.
-        let runtime = base.runtime();
-        for (a, b) in &runtime {
-            if !path(&runtime, b, a) {
-                continue;
-            }
-            let suffix = hash("edge", &(a, b))[5..17].to_owned();
-            // Arête réciproque portant une seule référence importée. Déplacer la
-            // déclaration est une option à examiner, pas une preuve d'équivalence.
-            let fa = base.first_file(a);
-            let fb = base.first_file(b);
-            if base.edges.contains(&(b.clone(), a.clone()))
-                && raw["graph"]["edges"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|e| {
-                        e["from"] == *a
-                            && e["to"] == *b
-                            && e["weight"] == 1
-                            && e["kinds"]["import"] == 1
-                    })
-            {
-                let names = raw["public_api"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|s| s.as_str()?.strip_prefix(&format!("{fb}::")))
-                    .filter_map(|sig| {
-                        let (name, kind) = sig.split_once(':')?;
-                        (ident(name)
-                            && matches!(
-                                kind.split(':').next(),
-                                Some("struct" | "enum" | "fn" | "type")
-                            ))
-                        .then_some(name)
-                    })
-                    .collect::<Vec<_>>();
-                if names.len() == 1
-                    && !out.iter().any(|op| {
-                        op.kind == "move_symbol"
-                            && op.subject == names[0]
-                            && op.remove_edges.contains(&(a.clone(), b.clone()))
-                    })
-                {
-                    out.push(Action {
-                        id: format!("generated.move.{suffix}"),
-                        kind: "move_symbol".into(),
-                        subject: names[0].into(),
-                        targets: vec![a.clone(), b.clone()],
-                        files: vec![fa.clone(), fb.clone()],
-                        remove_edges: vec![(a.clone(), b.clone())],
-                        cost_min: c.cat.discovery_cost_min,
-                        evidence: vec![
-                            "single_import_in_reciprocal_pair".into(),
-                            "check_symbol_and_reexport".into(),
-                        ],
-                        ..Action::default()
-                    });
-                }
-            }
-            // Fusion explicite de la source dans la destination, avec réécriture des
-            // consommateurs. Les cas de dépendances externes au rayon sont filtrés ensuite.
-            if a != b
-                && base.edges.contains(&(b.clone(), a.clone()))
-                && c.p.operators.iter().any(|op| op == "merge_modules")
-            {
-                let mut lost = vec![];
-                let mut replacement = Set::new();
-                let mut touched = Set::from([fa, fb]);
-                for (x, y) in &base.edges {
-                    if x != a && y != a {
-                        continue;
-                    }
-                    lost.push((x.clone(), y.clone()));
-                    touched.insert(base.first_file(x));
-                    let pair = (
-                        if x == a { b } else { x }.clone(),
-                        if y == a { b } else { y }.clone(),
-                    );
-                    if pair.0 != pair.1 && !base.edges.contains(&pair) {
-                        replacement.insert(pair);
-                    }
-                }
-                if touched.len() <= 128 && lost.len() + replacement.len() <= 99 {
-                    out.push(Action {
-                        id: format!("generated.merge.{suffix}"),
-                        kind: "merge_modules".into(),
-                        subject: a.clone(),
-                        targets: vec![b.clone()],
-                        files: touched.into_iter().collect(),
-                        remove_edges: lost,
-                        add_edges: replacement.into_iter().collect(),
-                        retire: vec![a.clone()],
-                        cost_min: c.cat.discovery_cost_min * 2,
-                        evidence: vec!["review_module_boundaries".into()],
-                        ..Action::default()
-                    });
-                }
-            }
-            let port = format!("port_{suffix}");
-            let file = format!("src/{port}.rs");
-            let mut action = Action {
-                id: format!("invert_{port}"),
-                kind: "introduce_port".into(),
-                subject: b.clone(),
-                targets: vec![a.clone(), b.clone()],
-                cost_min: c.cat.discovery_cost_min,
-                files: vec![base.first_file(a), base.first_file(b), file.clone()],
-                create: Map::from([(port.clone(), file)]),
-                remove_edges: vec![(a.clone(), b.clone())],
-                add_edges: vec![(a.clone(), port.clone()), (b.clone(), port.clone())],
-                evidence: vec!["cycle_confirmed".into(), "contract_requires_review".into()],
-                ..Action::default()
-            };
-            if let Some(details) = port_clients(raw, &mut action, &port) {
-                if action.add_edges.len() + action.remove_edges.len() > 99 {
-                    omitted += 1;
-                    continue;
-                }
-                ports.insert(action.id.clone(), details);
-            }
-            out.push(action);
-            if out.len() > 512 {
-                return Err("LIMIT_EXCEEDED: narrow the catalogue or disable discovery".into());
-            }
-        }
+        out.extend(discover(raw, base, c, ports, &mut omitted));
         // Never displace the existing domain to make room for a new family.
         if c.p.operators.iter().any(|op| op == "split_module") {
             let mut candidates = shared::candidates(raw, base, c.cat.discovery_cost_min);
-            let room = 512usize.saturating_sub(out.len());
-            omitted += candidates.len().saturating_sub(room);
+            let n = candidates.len();
+            let generated = generated_files(raw);
+            candidates.retain(|a| !edits(a, &generated));
+            omitted.generated += n - candidates.len();
+            let room = MAX_DISCOVERED.saturating_sub(out.len());
+            omitted.actions += candidates.len().saturating_sub(room);
             candidates.truncate(room);
             out.splice(c.cat.actions.len()..c.cat.actions.len(), candidates);
         }
@@ -283,10 +357,13 @@ fn available(
                     .map(|m| base.first_file(m))
                     .collect::<Vec<_>>();
                 let mut create = Map::new();
-                let file = base.first_file(subject);
-                if !base.nodes.contains(subject) {
+                let file = if base.nodes.contains(subject) {
+                    base.first_file(subject)
+                } else {
+                    let file = new_file(subject, &files[0]);
                     create.insert(subject.clone(), file.clone());
-                }
+                    file
+                };
                 files.push(file);
                 out.push(Action {
                     id: format!("generated.share.{subject}.{mask}"),
@@ -686,7 +763,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         )
     } else if mode != "ticket" && !ready {
         ("observe", "La dérive n’est pas encore persistante.")
-    } else if r.status != solver::Status::Optimal || omitted > 0 {
+    } else if r.status != solver::Status::Optimal || omitted.partial() {
         (
             "refactor.defer",
             "Recherche partielle, aucun mandat automatique.",
@@ -725,7 +802,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         block(!review::clears(&full, min)?, "plan_below_threshold");
         block(c.p.execution != "isolated_patch", "execution_disabled");
         block(r.status != solver::Status::Optimal, "search_incomplete");
-        block(omitted > 0, "discovery_limit");
+        block(omitted.partial(), "discovery_limit");
         block(mode == "bootstrap", "bootstrap_review");
         block(mode == "maintenance" && !ready, "awaiting_observations");
         block(ticket_missing, "ticket_missing");
@@ -747,7 +824,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
     let (pre, term, why) = d.gate(&d.start, &[]);
     let recommendations = json!({"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
         "cut_bp":c.p.cut_bp,"lambda_bp":c.p.lambda_bp,"tail_bp":c.p.tail_bp,
-        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted,
+        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"generated_targets":omitted.generated,
         "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
             "cycle_modules":d.start.details["geometry"]["cycle_modules"],"admissible":pre==Check::Pass&&term==Check::Pass,"blockers":why},
         "options":options,"excluded":projections.excluded});

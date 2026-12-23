@@ -95,6 +95,17 @@ pub(crate) fn recommendations(report: &J) -> String {
     if r["omitted_extractions"] != 0 {
         writeln!(out,"Le plafond du catalogue écarte {} extractions. Le résultat ne couvre que les actions retenues.\n",r["omitted_extractions"]).unwrap();
     }
+    // Reports stored by an earlier version lack these counters.
+    let count = |key: &str| r[key].as_u64().unwrap_or(0);
+    if count("omitted_links") > 0 {
+        writeln!(out,"Le projet dépasse la taille du catalogue · {} liens en boucle n’ont pas été examinés. Ceux dont le retrait libère le plus de modules passent en premier.\n",count("omitted_links")).unwrap();
+    }
+    if count("generated_targets") > 0 {
+        writeln!(out,"{} propositions écartées, car elles modifieraient un fichier produit automatiquement.\n",count("generated_targets")).unwrap();
+    }
+    if r["stop"] == "NODE_LIMIT" {
+        out.push_str("La recherche s’est arrêtée à sa limite. D’autres changements ou combinaisons n’ont pas été évalués.\n\n");
+    }
     let state = if keep["selected"] == true {
         "choix retenu"
     } else if keep["admissible"] == true {
