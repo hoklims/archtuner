@@ -841,11 +841,35 @@ fn portable_published_forms_never_displace_a_better_source() {
             r#""exports":"./dist/index.mjs""#,
             &["tsconfig.json", "index.js", "src/index.ts"],
             "",
+            Some("src/index.ts"),
+        ),
+        (
+            r#""exports":"./dist/index.mjs""#,
+            &["tsconfig.json", "index.js", "src/main.ts"],
+            "",
+            None,
+        ),
+        (
+            r#""exports":"./dist/index.mjs""#,
+            &["tsconfig.json", "index.ts", "src/index.ts"],
+            "",
+            None,
+        ),
+        (
+            r#""exports":"./dist/index.mjs""#,
+            &["tsconfig.json", "index.ts"],
+            "",
+            Some("index.ts"),
+        ),
+        (
+            r#""exports":{"./testing":"./dist/testing.mjs"}"#,
+            &["tsconfig.json", "testing.ts", "src/testing/index.ts"],
+            "/testing",
             None,
         ),
         (
             r#""exports":{"./testing":"./dist/testing.mjs"}"#,
-            &["tsconfig.json", "testing/index.ts", "src/testing.ts"],
+            &["tsconfig.json", "testing.js", "src/testing.ts"],
             "/testing",
             Some("src/testing.ts"),
         ),
@@ -899,10 +923,61 @@ fn portable_published_forms_never_displace_a_better_source() {
             "",
             Some("src/index.ts"),
         ),
-        // The declared entry, not a conventional one.
+        // A bundle can be named after its source or after the package.
         (
             r#""main":"./dist/entry.cjs""#,
             &["src/entry.ts", "src/index.ts"],
+            "",
+            None,
+        ),
+        // Declarations in `dist/types` do not come from `src/types`.
+        (
+            r#""exports":{"types":"./dist/types/index.d.ts","import":"./dist/esm/index.mjs"}"#,
+            &["src/index.ts", "src/types/index.ts"],
+            "",
+            Some("src/index.ts"),
+        ),
+        (
+            r#""exports":{"./types":{"types":"./dist/types/index.d.ts"}}"#,
+            &["src/index.ts", "src/types/index.ts"],
+            "/types",
+            Some("src/types/index.ts"),
+        ),
+        // `es` can be a language.
+        (
+            r#""exports":{"./*":"./*.js"}"#,
+            &["src/messages.ts"],
+            "/es/messages",
+            None,
+        ),
+        (
+            r#""exports":{"./locales/*":"./dist/*/index.js"}"#,
+            &["src/index.ts"],
+            "/locales/es",
+            None,
+        ),
+        (
+            r#""exports":{"./locales/*":"./dist/*/index.mjs"}"#,
+            &["src/index.ts", "src/es/index.ts"],
+            "/locales/es",
+            Some("src/es/index.ts"),
+        ),
+        (
+            r#""exports":{"./i18n/es":"./dist/messages.es.js"}"#,
+            &["src/messages.ts"],
+            "/i18n/es",
+            None,
+        ),
+        // One source for each platform.
+        (
+            r#""exports":{"browser":"./dist/browser.mjs","node":"./dist/node.mjs"}"#,
+            &["src/browser.ts", "src/node.ts"],
+            "",
+            None,
+        ),
+        (
+            r#""exports":{"browser":"./dist/entry.mjs","node":"./dist/entry.cjs"}"#,
+            &["src/entry.ts"],
             "",
             Some("src/entry.ts"),
         ),
@@ -913,6 +988,7 @@ fn portable_published_forms_never_displace_a_better_source() {
             None,
         ),
     ];
+    let mut wrong = Vec::new();
     for (fields, files, subpath, expected) in cases {
         let manifest = format!(r#"{{"name":"@acme/lib",{fields}}}"#);
         let files: Vec<_> = files.iter().map(|f| format!("packages/lib/{f}")).collect();
@@ -922,8 +998,11 @@ fn portable_published_forms_never_displace_a_better_source() {
             .iter()
             .map(|f| format!("packages/lib/{f}"))
             .collect();
-        assert_eq!(to, expected, "{fields} {files:?} {rest}");
+        if to != expected {
+            wrong.push(format!("{fields} {files:?} {to:?} {rest}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // A `rootDir` above the package does not make the repository its source.
     let v = Tree::new(&[
         ("index.js", ""),
@@ -961,4 +1040,23 @@ fn portable_alias_to_an_external_package_is_not_linked_to_a_built_shim() {
     assert!(unresolved(
         r#"{"node":{"import":"undici"},"default":["./dist/shim.mjs"]}"#
     ));
+}
+
+#[test]
+fn portable_tsconfig_paths_come_before_published_forms() {
+    let v = Tree::new(&[
+        (
+            "package.json",
+            r##"{"name":"app","imports":{"#*":"./dist/*.mjs"}}"##,
+        ),
+        (
+            "tsconfig.json",
+            r##"{"compilerOptions":{"paths":{"#*":["./src/shared/*"]}}}"##,
+        ),
+        ("src/shared/utils.ts", "export const a = 1;"),
+        ("src/utils.ts", "export const a = 2;"),
+        ("src/main.ts", "import { a } from '#utils';"),
+    ])
+    .read();
+    edge(&v, "src/main.ts", "src/shared/utils.ts");
 }

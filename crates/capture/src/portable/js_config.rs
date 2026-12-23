@@ -12,10 +12,11 @@ const MAX_CONDITION_DEPTH: usize = 8;
 
 const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 /// Usual places for compiled files.
-const BUILD_DIRS: &[&str] = &["dist", "build", "out", "lib", "esm", "cjs", "es"];
-/// Folders and suffixes that only tell published formats apart.
+const BUILD_DIRS: &[&str] = &["dist", "build", "out", "lib", "esm", "cjs"];
+/// Folders and suffixes that only tell published formats apart. `es` is also a
+/// language, so it counts only inside a build folder.
 const FORMAT_DIRS: &[&str] = &["esm", "cjs", "es", "commonjs", "types", "src"];
-const FORMAT_SUFFIXES: &[&str] = &[".esm", ".cjs", ".es"];
+const FORMAT_SUFFIXES: &[&str] = &[".esm", ".cjs"];
 
 const ESM_CONDITIONS: &[&str] = &[
     "source",
@@ -100,6 +101,14 @@ struct Request<'r> {
     /// Look for the source of any published form. Tried only once the exact
     /// forms found nothing, so it never displaces them.
     published: bool,
+}
+
+impl Request<'_> {
+    /// What the import itself names is not a mere format.
+    fn names(&self, segment: &str) -> bool {
+        let asked = strip_js_extension(self.subpath).unwrap_or(self.subpath);
+        asked.split(['/', '#']).any(|part| part == segment)
+    }
 }
 
 #[derive(Default)]
@@ -567,27 +576,25 @@ impl JsResolver {
         candidates: &mut Set<&'a str>,
     ) -> Result<(), &'static str> {
         if spec.starts_with('#') {
-            if let Some(pkg) = self.nearest_package(file) {
-                if let Some(imports) = &pkg.imports {
-                    for published in [false, true] {
-                        let request = Request {
-                            file,
-                            subpath: spec,
-                            kind: import_kind,
-                            published,
-                        };
-                        if self
-                            .resolve_subpath_map(request, pkg, imports, true, sources, candidates)
-                        {
-                            return Ok(());
-                        }
+            // Some repos also alias `#*` in tsconfig paths. A published form is
+            // only a guess and comes last.
+            for published in [false, true] {
+                let pkg = self.nearest_package(file);
+                if let Some((pkg, imports)) = pkg.and_then(|p| Some((p, p.imports.as_ref()?))) {
+                    let request = Request {
+                        file,
+                        subpath: spec,
+                        kind: import_kind,
+                        published,
+                    };
+                    if self.resolve_subpath_map(request, pkg, imports, true, sources, candidates) {
+                        return Ok(());
                     }
                 }
-            }
-            // Fallback: some repos alias `#*` in tsconfig paths.
-            if let Some(ts) = self.nearest_tsconfig(file) {
-                if self.resolve_ts_paths(ts, spec, sources, candidates) {
-                    return Ok(());
+                if let Some(ts) = self.nearest_tsconfig(file).filter(|_| !published) {
+                    if self.resolve_ts_paths(ts, spec, sources, candidates) {
+                        return Ok(());
+                    }
                 }
             }
             return Err("package_or_alias");
@@ -789,9 +796,9 @@ impl JsResolver {
                 break;
             }
         }
-        // A conventional entry comes after every declared one, but still helps
-        // when the declared one could come from several sources.
-        if request.published && candidates.len() != 1 {
+        // A bundle is named after its source or after the package, so the usual
+        // entry settles several sources but only competes with a single one.
+        if request.published {
             let exact = Request {
                 published: false,
                 ..request
@@ -799,8 +806,11 @@ impl JsResolver {
             for fallback in ["src/index", "index"] {
                 let mut found = Set::new();
                 self.resolve_pkg_target(exact, pkg, fallback, sources, &mut found);
-                if !found.is_empty() && (candidates.is_empty() || found.is_subset(candidates)) {
-                    *candidates = found;
+                if !found.is_empty() {
+                    if found.is_subset(candidates) {
+                        candidates.clear();
+                    }
+                    candidates.extend(found);
                     return;
                 }
             }
@@ -1007,6 +1017,24 @@ impl JsResolver {
                             candidates,
                             depth + 1,
                         );
+                        // Two platforms can have two sources: keep both.
+                        if let Some(other) = obj
+                            .get("browser")
+                            .filter(|_| request.published && *cond == "node")
+                        {
+                            let mut found = Set::new();
+                            self.resolve_condition_value(
+                                request,
+                                pkg,
+                                other,
+                                matched,
+                                allow_package_targets,
+                                sources,
+                                &mut found,
+                                depth + 1,
+                            );
+                            candidates.extend(found);
+                        }
                         if !candidates.is_empty() {
                             return;
                         }
@@ -1079,6 +1107,18 @@ impl JsResolver {
             }
         }
         if let Some(alt) = rewritten {
+            // `dist/types` usually holds the declarations of all of `src`.
+            let types = join(&pkg.dir, "src/types").filter(|_| !request.names("types"));
+            let whole = types
+                .and_then(|types| strip_dir_prefix(&alt, &types))
+                .filter(|_| alt.contains(".d."))
+                .and_then(strip_js_extension)
+                .zip(join(&pkg.dir, "src"));
+            if whole.is_some_and(|(tail, src)| {
+                !source_files(&src, tail, SOURCE_EXTENSIONS, sources).is_empty()
+            }) {
+                return;
+            }
             resolve_ts_target(&alt, sources, candidates);
         }
     }
@@ -1107,14 +1147,23 @@ impl JsResolver {
         let usual = BUILD_DIRS.iter().filter_map(|d| join(&pkg.dir, d));
         outputs.extend(usual.map(|d| (d, None)));
 
-        // What the import itself names is not a mere format.
-        let asked = request.subpath.trim_start_matches(['.', '/', '#']);
-        let asked = strip_js_extension(asked).unwrap_or(asked);
+        let find = |root: Option<&str>, tail: &str| {
+            let mut found = source_files(&src, tail, SOURCE_EXTENSIONS, sources);
+            if let Some(root) = root {
+                // At the package root, a JavaScript file is often a mere stub.
+                let exts = if root == pkg.dir {
+                    &["ts", "tsx", "mts", "cts"][..]
+                } else {
+                    SOURCE_EXTENSIONS
+                };
+                found.extend(source_files(root, tail, exts, sources));
+            }
+            found
+        };
         for (out_dir, root) in &outputs {
             let Some(tail) = strip_dir_prefix(stem, out_dir) else {
                 continue;
             };
-            let roots: Vec<&str> = [Some(src.as_str()), *root].into_iter().flatten().collect();
             let mut tails = vec![tail];
             let mut rival = None;
             if let Some((format, rest)) = tail.split_once('/') {
@@ -1123,8 +1172,7 @@ impl JsResolver {
                     .range(folder.clone()..)
                     .next()
                     .is_some_and(|(name, _)| name.starts_with(&folder));
-                let named = asked.split('/').next() == Some(format);
-                if FORMAT_DIRS.contains(&format) && !named {
+                if FORMAT_DIRS.contains(&format) && !request.names(format) {
                     if real {
                         rival = Some(rest);
                     } else {
@@ -1133,18 +1181,14 @@ impl JsResolver {
                 }
             }
             for suffix in FORMAT_SUFFIXES {
-                if let Some(rest) = tail.strip_suffix(suffix) {
-                    if !asked.ends_with(suffix) {
-                        tails.push(rest);
-                    }
-                }
+                tails.extend(tail.strip_suffix(suffix));
             }
             for tail in tails {
-                let mut found = source_files(&roots, tail, sources);
+                let mut found = find(*root, tail);
                 if !found.is_empty() {
                     // `types/x` can be a real folder or a mere format.
                     if let Some(rest) = rival {
-                        found.extend(source_files(&roots, rest, sources));
+                        found.extend(find(*root, rest));
                     }
                     candidates.extend(found);
                     return;
@@ -1156,18 +1200,17 @@ impl JsResolver {
 
 /// Every source that can stand behind a compiled file: a file before a folder.
 fn source_files<'a>(
-    roots: &[&str],
+    root: &str,
     tail: &str,
+    exts: &[&str],
     sources: &'a Map<String, (Lang, String)>,
 ) -> Set<&'a str> {
     let mut found = Set::new();
     for index in ["", "/index"] {
-        for root in roots {
-            for ext in SOURCE_EXTENSIONS {
-                let file = join(root, &format!("{tail}{index}.{ext}"));
-                let known = file.and_then(|file| sources.get_key_value(&file));
-                found.extend(known.map(|(name, _)| name.as_str()));
-            }
+        for ext in exts {
+            let file = join(root, &format!("{tail}{index}.{ext}"));
+            let known = file.and_then(|file| sources.get_key_value(&file));
+            found.extend(known.map(|(name, _)| name.as_str()));
         }
         if !found.is_empty() {
             break;
