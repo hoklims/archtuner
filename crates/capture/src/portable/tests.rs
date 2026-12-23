@@ -1,5 +1,5 @@
 use super::{capture, capture_with_excludes};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
@@ -710,4 +710,111 @@ fn portable_excluded_directory_glob_also_hides_referenced_configs() {
         assert_eq!(v["graph"]["edges"], serde_json::json!([]), "{pattern}");
         assert_eq!(v["coverage"]["unresolved_imports"], 1, "{pattern}");
     }
+}
+
+/// Links from a consumer to one internal package, and the reasons for the rest.
+fn internal(manifest: &str, files: &[&str], import: &str) -> (Vec<String>, Value) {
+    let consumer = format!("import {{ a }} from '{import}';\nexport const b = a;");
+    let mut all = vec![
+        ("packages/lib/package.json", manifest),
+        ("packages/app/package.json", r#"{"name":"@acme/app"}"#),
+        ("packages/app/src/main.ts", consumer.as_str()),
+    ];
+    all.extend(files.iter().map(|file| {
+        let text = if file.ends_with(".json") {
+            r#"{"compilerOptions":{"outDir":"dist","rootDir":"."}}"#
+        } else {
+            "export const a = 1;"
+        };
+        (*file, text)
+    }));
+    let v = Tree::new(&all).read();
+    let modules = v["graph"]["fileModules"].as_object().unwrap();
+    let to = v["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| modules.iter().find(|(_, id)| **id == e["to"]).unwrap().0)
+        .cloned()
+        .collect();
+    (to, v["graph"]["unresolved"]["counts"].clone())
+}
+
+#[test]
+fn portable_links_published_forms_to_their_source() {
+    let dual = r#"{"name":"@acme/lib","exports":{
+        ".":{"import":{"types":"./dist/index.d.mts","default":"./dist/index.mjs"},
+             "require":{"types":"./dist/index.d.cts","default":"./dist/index.cjs"}},
+        "./feature":{"import":"./dist/feature/index.mjs"},
+        "./old":{"require":"./dist/old.cjs"},
+        "./index.server":{"import":"./dist/index.server.mjs"},
+        "./types":{"types":"./dist/types.d.cts"}}}"#;
+    let main =
+        |field: &str, target: &str| format!(r#"{{"name":"@acme/lib","{field}":"{target}"}}"#);
+    let cases = [
+        (dual.to_owned(), "src/index.ts", ""),
+        (dual.to_owned(), "src/index.tsx", ""),
+        (dual.to_owned(), "src/index.js", ""),
+        (dual.to_owned(), "src/feature/index.ts", "/feature"),
+        // The bundler may flatten a folder, never the other way around first.
+        (dual.to_owned(), "src/old/index.ts", "/old"),
+        (dual.to_owned(), "src/index.server.ts", "/index.server"),
+        (dual.to_owned(), "src/types.ts", "/types"),
+        (main("main", "./dist/index.cjs"), "src/index.ts", ""),
+        (main("module", "dist/esm/entry.js"), "src/entry.ts", ""),
+        (main("main", "./dist/cjs/entry.cjs"), "src/entry.ts", ""),
+        (main("main", "./lib/entry.js"), "src/entry.ts", ""),
+    ];
+    for (manifest, file, subpath) in cases {
+        let file = format!("packages/lib/{file}");
+        let spec = format!("@acme/lib{subpath}");
+        let (to, rest) = internal(&manifest, &[&file], &spec);
+        assert_eq!(to, [file], "{manifest} {spec} {rest}");
+    }
+    // `rootDir` often covers the whole package while a bundler builds `src`.
+    let files = ["packages/lib/src/entry.ts", "packages/lib/tsconfig.json"];
+    let (to, rest) = internal(&main("main", "./dist/entry.mjs"), &files, "@acme/lib");
+    assert_eq!(to, ["packages/lib/src/entry.ts"], "{rest}");
+}
+
+#[test]
+fn portable_never_guesses_between_sources_or_links_outside_packages() {
+    let lib = r#"{"name":"@acme/lib","exports":{".":"./dist/index.mjs","./x":"./dist/x.mjs"}}"#;
+    let both = ["packages/lib/src/index.ts", "packages/lib/src/index.tsx"];
+    let (to, rest) = internal(lib, &both, "@acme/lib");
+    assert_eq!(
+        (to.len(), &rest["ambiguous_path"]),
+        (0, &json!(1)),
+        "{rest}"
+    );
+    // The compiler writes `.mjs` from `.mts`, and a file comes before a folder.
+    let exact = ["packages/lib/src/index.mts", "packages/lib/src/index.ts"];
+    assert_eq!(internal(lib, &exact, "@acme/lib").0, [exact[0]]);
+    let folder = ["packages/lib/src/x.ts", "packages/lib/src/x/index.mts"];
+    assert_eq!(internal(lib, &folder, "@acme/lib/x").0, [folder[0]]);
+    // An undeclared subpath, a missing source and an external package.
+    let one = ["packages/lib/src/index.ts"];
+    for spec in ["@acme/lib/hidden", "@acme/lib/x", "lib", "@other/lib"] {
+        let (to, rest) = internal(lib, &one, spec);
+        assert_eq!(
+            (to.len(), &rest["package_or_alias"]),
+            (0, &json!(1)),
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn portable_reports_two_packages_with_the_same_name() {
+    let lib = r#"{"name":"@acme/lib","main":"./dist/index.mjs"}"#;
+    let v = Tree::new(&[
+        ("a/package.json", lib),
+        ("a/src/index.ts", "export const a = 1;"),
+        ("b/package.json", lib),
+        ("b/src/index.ts", "export const a = 1;"),
+        ("app/main.ts", "import { a } from '@acme/lib';"),
+    ])
+    .read();
+    assert_eq!(v["graph"]["edges"], json!([]));
+    assert_eq!(v["graph"]["unresolved"]["counts"]["ambiguous_path"], 1);
 }

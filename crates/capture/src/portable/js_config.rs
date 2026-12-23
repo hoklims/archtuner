@@ -10,6 +10,11 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 pub(super) const MAX_EXTENDS_DEPTH: usize = 4;
 const MAX_CONDITION_DEPTH: usize = 8;
 
+const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+/// Usual places for compiled files, then the folders that split them by format.
+const BUILD_DIRS: &[&str] = &["dist", "build", "out", "lib"];
+const FORMAT_DIRS: &[&str] = &["esm", "cjs", "es", "types"];
+
 const ESM_CONDITIONS: &[&str] = &[
     "source",
     "development",
@@ -726,7 +731,10 @@ impl JsResolver {
             let Some(pkg) = self.packages_by_dir.get(pkg_dir) else {
                 continue;
             };
-            self.resolve_in_package(file, pkg, &subpath, import_kind, sources, candidates);
+            // Apart, so that a match in one package cannot hide another one.
+            let mut found = Set::new();
+            self.resolve_in_package(file, pkg, &subpath, import_kind, sources, &mut found);
+            candidates.extend(found);
         }
         !candidates.is_empty()
     }
@@ -1043,34 +1051,70 @@ impl JsResolver {
             return;
         }
 
-        // If the target points into a compiled output directory (outDir or dist/build),
-        // map it back to rootDir or src when the compiled file is absent from sources.
-        let mut rewritten = None;
+        // The compiled file is absent: look for its source, first where the
+        // compiler puts it, then where bundlers usually read it.
+        let src = join(&pkg.dir, "src");
         if let Some((Some(out_dir), root_dir)) = self.tsconfig_dirs.get(&pkg.dir) {
             if let Some(tail) = strip_dir_prefix(&joined, out_dir) {
-                let src_base = root_dir
-                    .clone()
-                    .or_else(|| join(&pkg.dir, "src"))
-                    .unwrap_or_else(|| pkg.dir.clone());
-                rewritten = join(&src_base, tail);
+                if let Some(root) = root_dir.as_deref().or(src.as_deref()) {
+                    resolve_source_of(root, tail, sources, candidates);
+                }
             }
         }
-        if rewritten.is_none() {
-            for build_dir in ["dist", "build", "out"] {
-                if let Some(out_dir) = join(&pkg.dir, build_dir) {
-                    if let Some(tail) = strip_dir_prefix(&joined, &out_dir) {
-                        if let Some(src_dir) = join(&pkg.dir, "src") {
-                            rewritten = join(&src_dir, tail);
-                            break;
+        for build_dir in BUILD_DIRS {
+            if !candidates.is_empty() {
+                return;
+            }
+            let out_dir = join(&pkg.dir, build_dir);
+            if let (Some(out_dir), Some(src)) = (out_dir, &src) {
+                if let Some(tail) = strip_dir_prefix(&joined, &out_dir) {
+                    resolve_source_of(src, tail, sources, candidates);
+                    if let (true, Some((format, tail))) =
+                        (candidates.is_empty(), tail.split_once('/'))
+                    {
+                        if FORMAT_DIRS.contains(&format) {
+                            resolve_source_of(src, tail, sources, candidates);
                         }
                     }
                 }
             }
         }
-        if let Some(alt) = rewritten {
-            resolve_ts_target(&alt, sources, candidates);
+    }
+}
+
+/// Find the source of a compiled file. A bundler can write any extension from
+/// any source, so the usual pair comes first and several others stay ambiguous.
+fn resolve_source_of<'a>(
+    root: &str,
+    tail: &str,
+    sources: &'a Map<String, (Lang, String)>,
+    candidates: &mut Set<&'a str>,
+) {
+    let Some(target) = join(root, tail) else {
+        return;
+    };
+    if let Some(stem) = strip_js_extension(&target) {
+        let usual = match &target[stem.len()..] {
+            ".mjs" | ".d.mts" => &["mts", "mjs"][..],
+            ".cjs" | ".d.cts" => &["cts", "cjs"][..],
+            ".jsx" => &["tsx", "jsx"][..],
+            ".js" => &["ts", "tsx", "js"][..],
+            _ => &["ts", "tsx"][..],
+        };
+        for base in [stem.to_owned(), format!("{stem}/index")] {
+            for exts in [usual, SOURCE_EXTENSIONS] {
+                for ext in exts {
+                    if let Some((name, _)) = sources.get_key_value(&format!("{base}.{ext}")) {
+                        candidates.insert(name.as_str());
+                    }
+                }
+                if !candidates.is_empty() {
+                    return;
+                }
+            }
         }
     }
+    resolve_ts_target(&target, sources, candidates);
 }
 
 fn strip_dir_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
