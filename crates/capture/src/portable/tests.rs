@@ -923,6 +923,13 @@ fn portable_published_forms_never_displace_a_better_source() {
             "",
             Some("src/index.ts"),
         ),
+        // The usual entry settles sources it belongs to.
+        (
+            r#""main":"./dist/index.cjs""#,
+            &["tsconfig.json", "index.ts", "src/index.ts"],
+            "",
+            Some("src/index.ts"),
+        ),
         // A bundle can be named after its source or after the package.
         (
             r#""main":"./dist/entry.cjs""#,
@@ -941,6 +948,12 @@ fn portable_published_forms_never_displace_a_better_source() {
             r#""exports":{"./types":{"types":"./dist/types/index.d.ts"}}"#,
             &["src/index.ts", "src/types/index.ts"],
             "/types",
+            Some("src/types/index.ts"),
+        ),
+        (
+            r#""exports":{"./interfaces":"./dist/types/index.js"}"#,
+            &["src/index.ts", "src/types/index.ts"],
+            "/interfaces",
             Some("src/types/index.ts"),
         ),
         // `es` can be a language.
