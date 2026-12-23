@@ -756,14 +756,21 @@ fn portable_links_published_forms_to_their_source() {
         (dual.to_owned(), "src/index.tsx", ""),
         (dual.to_owned(), "src/index.js", ""),
         (dual.to_owned(), "src/feature/index.ts", "/feature"),
-        // The bundler may flatten a folder, never the other way around first.
         (dual.to_owned(), "src/old/index.ts", "/old"),
         (dual.to_owned(), "src/index.server.ts", "/index.server"),
         (dual.to_owned(), "src/types.ts", "/types"),
-        (main("main", "./dist/index.cjs"), "src/index.ts", ""),
+        (main("main", "./dist/entry.cjs"), "src/entry.ts", ""),
         (main("module", "dist/esm/entry.js"), "src/entry.ts", ""),
         (main("main", "./dist/cjs/entry.cjs"), "src/entry.ts", ""),
         (main("main", "./lib/entry.js"), "src/entry.ts", ""),
+        (main("main", "./build/entry.mjs"), "src/entry.ts", ""),
+        (main("main", "./out/entry.mjs"), "src/entry.ts", ""),
+        (main("main", "./esm/entry.js"), "src/entry.ts", ""),
+        (main("main", "./dist/es/entry.js"), "src/entry.ts", ""),
+        (main("main", "./dist/commonjs/entry.js"), "src/entry.ts", ""),
+        (main("main", "./dist/src/entry.js"), "src/entry.ts", ""),
+        (main("main", "./dist/entry.esm.js"), "src/entry.ts", ""),
+        (main("types", "./dist/types/entry.d.ts"), "src/entry.ts", ""),
     ];
     for (manifest, file, subpath) in cases {
         let file = format!("packages/lib/{file}");
@@ -790,7 +797,7 @@ fn portable_never_guesses_between_sources_or_links_outside_packages() {
     // The compiler writes `.mjs` from `.mts`, and a file comes before a folder.
     let exact = ["packages/lib/src/index.mts", "packages/lib/src/index.ts"];
     assert_eq!(internal(lib, &exact, "@acme/lib").0, [exact[0]]);
-    let folder = ["packages/lib/src/x.ts", "packages/lib/src/x/index.mts"];
+    let folder = ["packages/lib/src/x.ts", "packages/lib/src/x/index.ts"];
     assert_eq!(internal(lib, &folder, "@acme/lib/x").0, [folder[0]]);
     // An undeclared subpath, a missing source and an external package.
     let one = ["packages/lib/src/index.ts"];
@@ -817,4 +824,141 @@ fn portable_reports_two_packages_with_the_same_name() {
     .read();
     assert_eq!(v["graph"]["edges"], json!([]));
     assert_eq!(v["graph"]["unresolved"]["counts"]["ambiguous_path"], 1);
+}
+
+#[test]
+fn portable_published_forms_never_displace_a_better_source() {
+    // Manifest, files, import, and the only acceptable link, if any.
+    let cases: &[(&str, &[&str], &str, Option<&str>)] = &[
+        // A file at the package root next to the bundled `src`.
+        (
+            r#""module":"./dist/index.mjs","main":"./dist/index.cjs""#,
+            &["tsconfig.json", "index.js", "src/index.ts"],
+            "",
+            Some("src/index.ts"),
+        ),
+        (
+            r#""exports":"./dist/index.mjs""#,
+            &["tsconfig.json", "index.js", "src/index.ts"],
+            "",
+            None,
+        ),
+        (
+            r#""exports":{"./testing":"./dist/testing.mjs"}"#,
+            &["tsconfig.json", "testing/index.ts", "src/testing.ts"],
+            "/testing",
+            Some("src/testing.ts"),
+        ),
+        // `types` and `es` can be real folders.
+        (
+            r#""exports":{"./types":{"types":"./dist/types/index.d.ts","default":"./dist/types/index.js"}}"#,
+            &["src/index.ts", "src/types/index.d.ts"],
+            "/types",
+            Some("src/types/index.d.ts"),
+        ),
+        (
+            r#""exports":{"./types":"./dist/types/index.d.ts"}"#,
+            &["src/index.ts"],
+            "/types",
+            None,
+        ),
+        (
+            r#""exports":{"./*":"./dist/*.js"}"#,
+            &["src/messages.ts"],
+            "/es/messages",
+            None,
+        ),
+        (
+            r#""exports":{"./*":"./dist/*.js"}"#,
+            &["src/messages.ts"],
+            "/messages.es",
+            None,
+        ),
+        (
+            r#""exports":{"./user":"./dist/types/user.js"}"#,
+            &["src/user.ts", "src/types/user.d.ts"],
+            "/user",
+            None,
+        ),
+        (
+            r#""types":"./dist/types/entry.d.mts""#,
+            &["src/entry.ts", "src/types/entry.ts"],
+            "",
+            None,
+        ),
+        // A declaration file, then a condition with one clear source.
+        (
+            r#""exports":{"./api":{"types":"./dist/api.d.ts"}}"#,
+            &["src/api.d.ts", "src/api/index.ts"],
+            "/api",
+            Some("src/api.d.ts"),
+        ),
+        (
+            r#""exports":{"import":"./dist/index.mjs","require":"./dist/index.js"}"#,
+            &["src/index.ts", "src/index.cjs"],
+            "",
+            Some("src/index.ts"),
+        ),
+        // The declared entry, not a conventional one.
+        (
+            r#""main":"./dist/entry.cjs""#,
+            &["src/entry.ts", "src/index.ts"],
+            "",
+            Some("src/entry.ts"),
+        ),
+        (
+            r#""main":"./dist/entry.cjs""#,
+            &["src/entry.ts", "src/entry.tsx", "src/index.ts"],
+            "",
+            None,
+        ),
+    ];
+    for (fields, files, subpath, expected) in cases {
+        let manifest = format!(r#"{{"name":"@acme/lib",{fields}}}"#);
+        let files: Vec<_> = files.iter().map(|f| format!("packages/lib/{f}")).collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        let (to, rest) = internal(&manifest, &files, &format!("@acme/lib{subpath}"));
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|f| format!("packages/lib/{f}"))
+            .collect();
+        assert_eq!(to, expected, "{fields} {files:?} {rest}");
+    }
+    // A `rootDir` above the package does not make the repository its source.
+    let v = Tree::new(&[
+        ("index.js", ""),
+        (
+            "packages/lib/package.json",
+            r#"{"name":"@acme/lib","exports":"./dist/index.mjs"}"#,
+        ),
+        (
+            "packages/lib/tsconfig.json",
+            r#"{"compilerOptions":{"outDir":"dist","rootDir":"../.."}}"#,
+        ),
+        ("packages/lib/src/index.ts", "export const a = 1;"),
+        ("app/main.ts", "import { a } from '@acme/lib';"),
+    ])
+    .read();
+    edge(&v, "app/main.ts", "packages/lib/src/index.ts");
+}
+
+#[test]
+fn portable_alias_to_an_external_package_is_not_linked_to_a_built_shim() {
+    let unresolved = |target: &str| {
+        let manifest = format!(r##"{{"name":"app","imports":{{"#dep":{target}}}}}"##);
+        let v = Tree::new(&[
+            ("package.json", manifest.as_str()),
+            ("src/shim.ts", "export const a = 1;"),
+            ("src/main.ts", "import { a } from '#dep';"),
+        ])
+        .read();
+        v["graph"]["unresolved"]["counts"]["package_or_alias"] == 1
+    };
+    assert!(!unresolved(r#""./dist/shim.mjs""#));
+    assert!(unresolved(
+        r#"{"node":"undici","default":"./dist/shim.mjs"}"#
+    ));
+    assert!(unresolved(
+        r#"{"node":{"import":"undici"},"default":["./dist/shim.mjs"]}"#
+    ));
 }
