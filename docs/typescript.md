@@ -1,0 +1,32 @@
+# TypeScript and JavaScript monorepos
+
+[README](../README.md) · [Français](fr/typescript.md)
+
+Available since 0.19.
+
+```jsonc
+// packages/core/package.json, whose source is src/index.ts
+{ "name": "@acme/core", "exports": { ".": "./dist/index.js" } }
+
+// apps/web/package.json
+{ "name": "web", "imports": { "#env": "./src/env.ts" } }
+
+// apps/web/tsconfig.json
+{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"] } } }
+```
+
+```ts
+// apps/web/src/main.ts
+import { load } from "@acme/core";
+import { button } from "@/ui/button";
+import { env } from "#env";
+```
+
+Running `archtuner scan .` at the workspace root links `main.ts` to `packages/core/src/index.ts`, `apps/web/src/ui/button.ts` and `apps/web/src/env.ts`. Capture reads `package.json`, `tsconfig.json` and `jsconfig.json` statically. It runs no package manager, compiler or bundler.
+
+- Capture applies `baseUrl` and `paths` from the nearest `tsconfig.json` or `jsconfig.json`, then local package names with `exports`, `main` and `module`. A `#` import uses `imports` from the nearest `package.json` first. A `package.json` target missing from a build directory such as `dist` is looked up in the package sources.
+- Relative `extends` are followed up to four levels, including in `diff` and `pr`. A package specifier such as `"extends": "@acme/tsconfig/base.json"` is not supported. Aliases defined only there stay unresolved.
+- A source above 200,000 tokens is skipped and reported as `token_limit_exceeded` instead of stopping the scan. When a scan of several modules finds unresolved imports but no link, `check` returns `indeterminate`.
+- The optional `exclude_paths` policy array, for example `["packages/legacy", "**/*.stories.ts"]`, removes files or directories from portable capture. The Rust profile ignores it, as do `inspect` and `reconcile`.
+
+The portable profile remains advisory. `check --strict` never passes with it, even when every import resolves. See the [language matrix and limits](../crates/capture/PORTABLE.md).
