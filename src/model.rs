@@ -35,6 +35,9 @@ pub fn exclude_pattern(s: &str) -> bool {
         && !s.chars().any(char::is_control)
         && trimmed.split('/').all(|c| !matches!(c, "" | "." | ".."))
 }
+pub fn exclude_patterns(list: &[String]) -> bool {
+    list.len() <= 256 && list.iter().all(|s| exclude_pattern(s))
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metric {
@@ -232,6 +235,14 @@ impl Config {
         c.validate()?;
         Ok(c)
     }
+    /// The exclusions this capture followed. Only the portable profile does.
+    pub fn applied_excludes(&self, raw: &J) -> &[String] {
+        if raw["coverage"]["profile"] == "portable-static-v1" {
+            &self.p.exclude_paths
+        } else {
+            &[]
+        }
+    }
     pub fn validate(&self) -> R<()> {
         let p = &self.p;
         let f = &self.f;
@@ -274,7 +285,7 @@ impl Config {
         {
             return Err("INVALID_POLICY: profile or limits".into());
         }
-        if p.exclude_paths.len() > 256 || p.exclude_paths.iter().any(|pat| !exclude_pattern(pat)) {
+        if !exclude_patterns(&p.exclude_paths) {
             return Err("INVALID_POLICY: exclude_paths".into());
         }
         ids.clear();

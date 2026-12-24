@@ -1,9 +1,10 @@
 //! Read two immutable trees or saved captures in a common coordinate system.
 use crate::{
-    cli::Args,
+    cli::{Args, note_unused},
     git_input::{self, Change},
     pull, quickstart,
 };
+use arch_capture::portable;
 use arch_engine::{J, R, hash, now, read};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, path::Path};
@@ -17,7 +18,14 @@ pub(super) struct Scan {
 }
 
 impl Scan {
-    fn revision(repo: &Path, sha: String, args: &Args, time: u64) -> R<Self> {
+    /// `excludes` imposes the perimeter of the other side.
+    fn revision(
+        repo: &Path,
+        sha: String,
+        args: &Args,
+        time: u64,
+        excludes: Option<&[String]>,
+    ) -> R<Self> {
         let materialized = git_input::materialize(repo, &sha)?;
         let root = materialized
             .dir
@@ -30,8 +38,11 @@ impl Scan {
             root.to_str().ok_or("non-UTF8 temporary path")?.to_owned(),
         );
         quickstart::settings(&root, false, &mut flags)?;
-        let (mut raw, mut summary) =
-            quickstart::capture(&flags, 100, time).map_err(|e| format!("{}: {e}", &sha[..12]))?;
+        let (mut raw, mut summary) = quickstart::capture(&flags, 100, time, excludes)
+            .map_err(|e| format!("{}: {e}", &sha[..12]))?;
+        if excludes.is_none() {
+            note_unused(&flags.options()?.config()?, &raw);
+        }
         if materialized.skipped_symlinks > 0 {
             if let Some(limits) = raw["coverage"]["limitations"].as_array_mut() {
                 if !limits.iter().any(|v| v == "skipped_non_source_symlinks") {
@@ -86,6 +97,11 @@ impl Scan {
             files: serde_json::from_value(files).map_err(|e| e.to_string())?,
             commit: None,
         })
+    }
+
+    /// Exclusions this scan followed.
+    pub(super) fn excludes(&self) -> Vec<String> {
+        serde_json::from_value(self.summary["exclude_paths"].clone()).unwrap_or_default()
     }
 
     pub(super) fn metadata(&self) -> J {
@@ -176,11 +192,26 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
             (root.as_path(), target, head, J::Null)
         }
     };
-    let files = git_input::changes(repo, &base, &head)?;
+    let mut files = git_input::changes(repo, &base, &head)?;
     let time = now();
+    // The head decides what is excluded. Reading the base with other limits
+    // would turn an excluded area into added or removed modules.
+    let head = Scan::revision(repo, head, args, time, None)?;
+    let excludes = head.excludes();
+    let base = match Scan::revision(repo, base.clone(), args, time, Some(&excludes)) {
+        // Everything the base had is excluded now. Its own limits make a report
+        // possible, and the comparison says that the two sides differ.
+        Err(e) if !excludes.is_empty() && e.contains("PORTABLE_NO_SUPPORTED_SOURCE") => {
+            Scan::revision(repo, base, args, time, None)?
+        }
+        other => other?,
+    };
+    let same = base.excludes() == excludes;
+    let out = |path: &String| same && portable::path_excluded(path, &excludes);
+    files.retain(|(_, old, new)| !out(new) || old.as_ref().is_some_and(|old| !out(old)));
     Ok(Pair {
-        base: Scan::revision(repo, base, args, time)?,
-        head: Scan::revision(repo, head, args, time)?,
+        base,
+        head,
         files,
         pull,
     })

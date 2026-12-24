@@ -993,6 +993,11 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         ]),
     );
     let mut report = json!({"search":search,"recommendations":recommendations,"decision_id":decision_id,"proof":proof,"first":first,"chosen":selected,"target_graph":target});
+    // `reconcile` reads the plan alone and must keep the same perimeter.
+    let excludes = c.applied_excludes(raw);
+    if !excludes.is_empty() {
+        report["exclude_paths"] = json!(excludes);
+    }
     report["forecast"] = crate::forecast::binding(&report, raw);
     Ok(report)
 }

@@ -221,6 +221,9 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     if left["engine"] != right["engine"] {
         warnings.push("different analyzer builds")
     }
+    if left["exclude_paths"] != right["exclude_paths"] {
+        warnings.push("different excluded paths")
+    }
     let same_profile = warnings.is_empty();
     if left["policy_id"] != right["policy_id"] {
         warnings.push("different policies")
