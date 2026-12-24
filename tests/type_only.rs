@@ -147,13 +147,16 @@ fn inline_type_imports_follow_the_effective_settings() {
         &[("tsconfig.json", off), ("base.json", KEEP)],
         &[("tsconfig.json", KEEP), ("src/tsconfig.json", "{}")],
         &[("tsconfig.json", folder), ("config/tsconfig.json", "{}")],
-        // A project reference to another package says nothing about this one.
+        // References can form a loop.
         &[
             (
                 "src/tsconfig.json",
                 r#"{"references":[{"path":"../other"}]}"#,
             ),
-            ("other/tsconfig.json", KEEP),
+            (
+                "other/tsconfig.json",
+                r#"{"references":[{"path":"../src"}]}"#,
+            ),
         ],
     ];
     for configs in gone {
@@ -189,10 +192,19 @@ fn inline_type_imports_follow_the_effective_settings() {
         &[("tsconfig.json", "{}"), ("tsconfig.app.json", KEEP)],
         &[("tsconfig.json", "{}"), ("tsconfig.app.json", "{ broken")],
         &[("tsconfig.json", far)],
-        // A root without files of its own describes this code through a folder.
+        // A reference can describe this code from another folder.
         &[("tsconfig.json", folder), ("config/tsconfig.json", KEEP)],
         &[("tsconfig.json", file), ("config/tsconfig.json", KEEP)],
         &[("tsconfig.json", folder)],
+        &[
+            ("tsconfig.json", folder),
+            (
+                "config/tsconfig.json",
+                r#"{"references":[{"path":"./tsconfig.web.json"}]}"#,
+            ),
+            ("config/tsconfig.web.json", KEEP),
+        ],
+        &[("tsconfig.json", r#"{"references":[{"path":"../outside"}]}"#)],
         // The doubt comes from further up.
         &[
             ("tsconfig.json", base),
@@ -202,11 +214,7 @@ fn inline_type_imports_follow_the_effective_settings() {
             ("tsconfig.json", base),
             ("base.json", r#"{"extends":"./tsconfig.json"}"#),
         ],
-        &[
-            ("tsconfig.json", base),
-            ("base.json", "{ broken"),
-            ("base/tsconfig.json", "{}"),
-        ],
+        &[("tsconfig.json", base), ("base/tsconfig.json", "{}")],
         // The last entry wins.
         &[
             ("tsconfig.json", r#"{"extends":["./x.json","./y.json"]}"#),
