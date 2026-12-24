@@ -142,7 +142,7 @@ L’agent peut alors lire le graphe, demander un plan et vérifier son travail. 
 
 - L’analyse est statique. Les dépendances créées à l’exécution, par injection ou dans du code généré peuvent manquer.
 - Hors Rust, les résultats sont consultatifs. `check --strict` n’y réussit jamais.
-- Les gains de temps affichés par `optimize` sont des estimations, pas des mesures.
+- `optimize` n’affiche des gains de temps qu’avec tes propres hypothèses. Ce sont des estimations, pas des mesures.
 - Les rapports contiennent des chemins de fichiers. Relis-les avant de les partager.
 
 ## Documentation

@@ -115,6 +115,22 @@ pub struct Forecast {
     pub units_min: Map<String, i64>,
     pub ticket_family: Option<String>,
 }
+impl Forecast {
+    fn built_in() -> Self {
+        serde_json::from_str(include_str!("../examples/default-forecast.json")).unwrap()
+    }
+    /// Whether nobody stated these assumptions for the project. A new
+    /// `forecast_id` is enough to adopt them.
+    pub fn is_default(&self) -> bool {
+        let known = Self {
+            previous_drift_bp: None,
+            previous_source_id: None,
+            source_id: None,
+            ..self.clone()
+        };
+        serde_json::to_value(known).ok() == serde_json::to_value(Self::built_in()).ok()
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Action {
@@ -219,9 +235,7 @@ impl Config {
         };
         let f = match forecast {
             Some(path) => read(path)?,
-            None => {
-                serde_json::from_str(include_str!("../examples/default-forecast.json")).unwrap()
-            }
+            None => Forecast::built_in(),
         };
         let cat = match catalog {
             Some(path) => read(path)?,
