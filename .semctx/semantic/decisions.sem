@@ -1,0 +1,9 @@
+# Decisions — quality control choices governing Semctx + AssertLedger on `archtuner`.
+
+decision decision.archtuner.semctx-rust-scope
+  statement: Semctx indexes all workspace Rust crates (src, crates/*, docs/reference, tests) plus Python verification tooling and Markdown docs while excluding build artifacts and local state directories.
+  status: declared
+
+decision decision.archtuner.assertledger-diff-aware-campaigns
+  statement: AssertLedger campaigns target the changed Rust crate (search, visual, or capture) via tools/run_assertledger_campaign.py with dev (1 attempt) and release (2 attempts) modes sealed to committed HEAD for fail-closed pre-push replay.
+  status: declared

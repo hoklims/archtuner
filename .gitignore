@@ -11,3 +11,13 @@
 .DS_Store
 /archtuner-report/
 .archtuner/local/
+.semctx/*
+!.semctx/semantic/
+!.semctx/semantic/**
+!.semctx/config.json
+.assertledger/
+.agents/
+.claude/
+.cursor/
+.vscode/
+.mcp.json
