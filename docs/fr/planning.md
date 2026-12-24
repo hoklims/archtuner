@@ -16,6 +16,18 @@ Sur le graphe historique, la découverte propose d’isoler une responsabilité 
 
 Le plafond de 500 états n’augmente pas. `NODE_LIMIT` indique une recherche interrompue. `omitted_extractions` compte les extractions écartées lorsque le catalogue de découverte est plein. `omitted_links` compte les liens en boucle non examinés. Les liens dont le retrait libère le plus de modules passent en premier. `omitted_unranked` vaut `true` si le graphe est trop grand pour les classer tous. Sur un très grand graphe dont les liens en boucle dépassent ce plafond, la recherche examine aussi moins d’états et `limit` donne le nombre autorisé. Dans tous ces cas, aucune exécution automatique n’est proposée. Les regroupements découverts ne créent jamais un module de plus de 800 lignes, même quand plusieurs partagent la même cible. `oversized_merges` compte les paires écartées parmi les liens examinés. Une option sous le seuil peut apparaître pour expliquer pourquoi conserver l’existant.
 
+### Ce qui se déplace avec une coupe
+
+Pour TypeScript, JavaScript et Rust, une option qui coupe un lien nomme ce qui passe par ce lien. Pour chaque nom, le rapport indique si le déplacer pourrait refermer une boucle :
+
+- **Risque de recréer une boucle.** Le nom dépend d’un module qui ramène à son nouvel emplacement. Cherche une autre solution, comme le placer à côté du code qui l’utilise.
+- **Aucune boucle repérée.** Rien de ce que l’analyse a vu ne ramène en arrière. Si le nom a besoin d’autres déclarations du même fichier, elles sont listées et doivent se déplacer avec lui.
+- **Impossible de savoir.** Un import n’est pas résolu, le nom n’est pas déclaré dans ce fichier, ou le fichier n’a pas pu être lu déclaration par déclaration. Vérifie dans le code.
+
+Cette lecture porte sur le texte des fichiers, sans compilateur. Une variable locale qui porte le nom d’un import compte comme un usage : un risque peut donc être une fausse alerte. Aucune boucle repérée ne veut pas dire que le code compile après le déplacement. Pour Rust, les fonctions, les traits et les constantes ne sont pas décrits : une boucle peut être signalée, jamais exclue. Pour les autres langages et les graphes importés, le rapport dit que les noms ne sont pas connus. Un regroupement ne coupe aucun lien et ne nomme rien. Les noms ne changent ni le choix ni l’ordre des options.
+
+Dans `decision.json`, chaque étape porte `crossing`, avec une entrée par lien. `elements` liste au plus 40 noms par étape avec un `status` parmi `may_loop`, `no_loop_found`, `unknown` et `type_only`, et `count` donne le total. `unnamed` compte les usages dont le nom n’est pas connu, comme `import * as`, et `known` vaut `false` quand rien n’est connu du lien.
+
 ## Vérifier une prévision sur une copie
 
 Prépare une copie de ton projet Rust et conserve les rapports et le dossier d’état à l’extérieur des deux arbres. Commence sur la version d’origine.

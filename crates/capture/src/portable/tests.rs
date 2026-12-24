@@ -1262,3 +1262,94 @@ fn portable_alias_to_a_local_package_keeps_guesses_last() {
     let shim = r#"{"import":"@acme/lib","default":"./src/override.ts"}"#;
     link(built, shim, "{}", source, source);
 }
+
+#[test]
+fn portable_describes_only_files_of_a_runtime_cycle() {
+    let tree = Tree::new(&[
+        (
+            "a.ts",
+            "import { b } from './b';\nimport { t } from './tail';\nexport const a = 1;",
+        ),
+        (
+            "b.ts",
+            "import { a } from './a';\nexport const b = () => a;",
+        ),
+        ("tail.ts", "export const t = 1;"),
+        ("head.ts", "import { a } from './a';"),
+        ("x.ts", "import type { Y } from './y';\nexport type X = 1;"),
+        ("y.ts", "import { X } from './x';\nexport type Y = X;"),
+    ]);
+    let v = tree.read();
+    let id = |file: &str| v["graph"]["fileModules"][file].as_str().unwrap().to_owned();
+    let described: Vec<_> = v["declarations"].as_object().unwrap().keys().collect();
+    assert_eq!(described, [&id("a.ts"), &id("b.ts")]);
+    assert_eq!(
+        v["declarations"][id("b.ts")],
+        json!({
+            "imports":[{"to":id("a.ts"),"symbol":"a","local":"a"}],
+            "items":{"b":{"uses":["a"],"paths":{},"opaque":false}},
+            "unknown":[],"unnamed":{}
+        })
+    );
+    let tree = Tree::new(&[("a.ts", "import './b';"), ("b.ts", "")]);
+    assert!(tree.read().get("declarations").is_none());
+}
+
+#[test]
+fn portable_declarations_accept_any_text() {
+    use super::declarations::declarations;
+    let words = [
+        "@", "a", "(", ")", "{", "}", "[", "]", "const", "class", "export", "import", "default",
+        "*", "as", "from", "'x'", ",", ";", "\n", "type", "=", ".", "function", "require", "`",
+        "'", "/", "enum", "async",
+    ];
+    // A fixed sequence, so that a failure can be replayed.
+    let mut seed = 7u64;
+    for _ in 0..60_000 {
+        let mut text = String::new();
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            text.push_str(words[(seed >> 33) as usize % words.len()]);
+            text.push(' ');
+        }
+        for lang in ["typescript", "javascript"] {
+            declarations(&text, lang).unwrap();
+        }
+    }
+    // The statement ends inside its decorator.
+    assert!(
+        declarations("@a(class {})\nconst { x } = 1", "typescript")
+            .unwrap()
+            .split
+    );
+}
+
+#[test]
+fn portable_declarations_stay_small() {
+    use super::declarations::declarations;
+    let names: Vec<_> = (0..30_000).map(|i| format!("n{i}")).collect();
+    let list = names.join(",");
+    let one = format!("export const {{{list}}} = {{{list}}};");
+    let found = declarations(&one, "typescript").unwrap();
+    let uses: usize = found.items.values().map(|i| i.uses.len()).sum();
+    assert_eq!(found.items.len(), names.len());
+    assert!(uses < 3 * names.len(), "{uses}");
+    let decorated = format!("@a\n{}", "type\n".repeat(150_000));
+    declarations(&decorated, "typescript").unwrap();
+
+    // Projects with too many names keep their links.
+    let back = format!("import {{ a }} from './a';\nexport const e = 1;\n{one}\n");
+    let many: Vec<_> = (0..5).map(|i| (format!("m{i}.ts"), back.clone())).collect();
+    let hub: String = (0..5)
+        .map(|i| format!("import {{ e as e{i} }} from './m{i}';\n"))
+        .collect();
+    let mut files = vec![("a.ts", hub.as_str())];
+    files.extend(
+        many.iter()
+            .map(|(name, text)| (name.as_str(), text.as_str())),
+    );
+    let v = Tree::new(&files).read();
+    assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 10);
+    let described = v["declarations"].as_object().unwrap().len();
+    assert!((2..6).contains(&described), "{described}");
+}

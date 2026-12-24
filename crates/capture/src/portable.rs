@@ -26,8 +26,9 @@ const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 const MAX_EVIDENCE: usize = 5;
 const MAX_UNKNOWN: usize = 1_000;
-/// Files described name by name. The others keep only their links.
-const MAX_DESCRIBED: usize = 2_000;
+/// Imported names, declarations and uses described for one project. Files that
+/// do not fit keep only their links.
+const MAX_DETAILS: usize = 200_000;
 
 fn skip(name: &str) -> bool {
     name.starts_with('.')
@@ -637,8 +638,9 @@ fn asset(path: &str) -> bool {
     )
 }
 
-/// The names one file takes from others and what its declarations need.
-/// `find` gives a module, nothing for code outside the project, or an error.
+/// The names one file takes from others and what its declarations need, with
+/// the number of entries. `find` gives a module, nothing for code outside the
+/// project, or an error.
 fn describe<'a>(
     file: &str,
     found: &declarations::Declarations,
@@ -646,7 +648,13 @@ fn describe<'a>(
     mapping: &Map<String, String>,
     drops_inline_types: bool,
     find: impl Fn(&str, &'static str) -> Result<Option<&'a str>, ()>,
-) -> Value {
+) -> (Value, usize) {
+    let mut known = Map::new();
+    let mut find = |path, kind| {
+        *known
+            .entry((path, kind))
+            .or_insert_with(|| find(path, kind))
+    };
     let mut imports = Vec::new();
     let mut unknown = Set::new();
     let mut locals = Set::new();
@@ -654,35 +662,40 @@ fn describe<'a>(
     let mut statements = Map::<usize, (&str, bool)>::new();
     for b in &found.bindings {
         let erased = b.kind == "type" || b.inline_type && drops_inline_types;
-        match find(&b.path, b.kind) {
+        match find(b.path, b.kind) {
             Ok(Some(to)) => {
                 let mut import = json!({"to":mapping[to],"symbol":b.symbol,"local":b.local});
                 if erased {
                     import["type"] = json!(true);
                 } else {
                     statements.entry(b.statement).or_insert((to, true)).1 &= b.symbol.is_some();
-                    locals.extend(b.local.as_ref());
+                    locals.extend(b.local);
                 }
                 imports.push(import);
             }
             Err(()) if !erased => {
-                unknown.extend(b.local.as_ref());
-                locals.extend(b.local.as_ref());
+                unknown.extend(b.local);
+                locals.extend(b.local);
             }
             _ => (),
         }
     }
+    let mut named = Map::<&str, usize>::new();
+    for (to, _) in statements.values().filter(|(_, named)| *named) {
+        *named.entry(to).or_default() += 1;
+    }
     let mut unnamed = Map::new();
     for ((_, to), e) in links
         .range((file, "")..)
-        .take_while(|((a, _), _)| *a == file)
+        .take_while(|((from, _), _)| *from == file)
     {
-        let named = statements.values().filter(|s| **s == (*to, true)).count();
-        let others = (e.count - e.type_only).saturating_sub(named);
+        let count = named.get(to).copied().unwrap_or(0);
+        let others = (e.count - e.type_only).saturating_sub(count);
         if others > 0 {
             unnamed.insert(&mapping[*to], others);
         }
     }
+    let mut size = imports.len() + unknown.len() + found.items.len();
     let mut items = Map::new();
     for (name, item) in &found.items {
         let mut opaque = item.opaque;
@@ -694,14 +707,15 @@ fn describe<'a>(
                 Err(()) => opaque = true,
             }
         }
-        let uses: Vec<_> = item
-            .uses
-            .iter()
-            .filter(|id| *id != name && (found.items.contains_key(*id) || locals.contains(id)))
-            .collect();
+        let mut uses = item.uses.clone();
+        uses.retain(|id| id != name && (found.items.contains_key(id) || locals.contains(id)));
+        size += uses.len();
         items.insert(name, json!({"uses":uses,"paths":paths,"opaque":opaque}));
     }
-    json!({"items":items,"imports":imports,"unknown":unknown,"unnamed":unnamed})
+    (
+        json!({"items":items,"imports":imports,"unknown":unknown,"unnamed":unnamed}),
+        size,
+    )
 }
 
 /// The caller selects the root. No commands, interpreters or package managers
@@ -826,7 +840,8 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         }
     }
     let mut described = Map::new();
-    for file in looping(&links).into_iter().take(MAX_DESCRIBED) {
+    let mut room = MAX_DETAILS;
+    for file in looping(&links) {
         let (lang, text) = &analyzed_sources[file];
         if !matches!(*lang, "javascript" | "typescript") {
             continue;
@@ -852,8 +867,11 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             }
         };
         let drops = js_resolver.drops_inline_types(file);
-        let facts = describe(file, &found, &links, &mapping, drops, find);
-        described.insert(&mapping[file], facts);
+        let (facts, size) = describe(file, &found, &links, &mapping, drops, find);
+        if size <= room {
+            room -= size;
+            described.insert(&mapping[file], facts);
+        }
     }
     let mut degree = Map::<&str, (usize, usize)>::new();
     let mut edges = Vec::new();
