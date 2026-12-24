@@ -366,3 +366,35 @@ fn shared_modules_avoid_generated_and_existing_files() {
         );
     }
 }
+
+#[test]
+fn large_modules_are_never_merged() {
+    // Two files that import each other, with the given numbers of lines.
+    let pair = |a: usize, b: usize| {
+        let text = |other: &str, lines: usize| {
+            let rest = "// line\n".repeat(lines - 1);
+            format!("import './{other}';\n{rest}")
+        };
+        advise(&[("a.ts".into(), text("b", a)), ("b.ts".into(), text("a", b))])
+    };
+    let merges = |report: &Value| {
+        let list = actions(report);
+        list.iter().filter(|a| a["kind"] == "merge_modules").count()
+    };
+    let (report, _, text) = pair(400, 400);
+    assert!(merges(&report) > 0, "{report}");
+    assert_eq!(report["oversized_merges"], 0);
+    assert!(!text.contains("800 lignes"));
+
+    let (report, _, text) = pair(400, 401);
+    assert_eq!(merges(&report), 0, "{report}");
+    // Both directions concern the same two files.
+    assert_eq!(report["oversized_merges"], 1);
+    assert!(text.contains("1 regroupement") && text.contains("800 lignes"));
+    // Other kinds of advice remain.
+    assert!(
+        actions(&report)
+            .iter()
+            .any(|a| a["kind"] == "introduce_port")
+    );
+}

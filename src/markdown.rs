@@ -108,6 +108,15 @@ pub(crate) fn recommendations(report: &J) -> String {
         )
         .unwrap();
     }
+    if count("oversized_merges") > 0 {
+        writeln!(
+            out,
+            "Écartés, car le module obtenu dépasserait {} lignes · {} regroupement(s).\n",
+            crate::plan::MAX_MERGED_LINES,
+            count("oversized_merges")
+        )
+        .unwrap();
+    }
     if r["stop"] == "NODE_LIMIT" {
         out.push_str("La recherche s’est arrêtée à sa limite. D’autres changements ou combinaisons n’ont pas été évalués.\n\n");
     }

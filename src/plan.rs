@@ -96,6 +96,9 @@ fn port_clients(raw: &J, a: &mut Action, port: &str) -> Option<J> {
 /// Largest catalogue explored when proposals are discovered automatically.
 const MAX_DISCOVERED: usize = 512;
 
+/// Longest module that a discovered merge may create, in lines.
+pub const MAX_MERGED_LINES: u64 = 800;
+
 /// Steps allowed for the search once the catalogue is known to be partial.
 /// Below that size the policy alone sets the limit.
 const MAX_SEARCH_WORK: usize = 3_000_000_000;
@@ -118,6 +121,8 @@ struct Omitted {
     unranked: bool,
     /// Generated files that a proposal would have edited.
     generated: Set<String>,
+    /// Pairs whose merge would create a very long module.
+    merges: Set<(String, String)>,
 }
 impl Omitted {
     fn partial(&self) -> bool {
@@ -218,6 +223,16 @@ fn discover(
             let mut batch = proposals(raw, base, c, &index, link, &mut details, &mut skipped);
             batch.retain(|a| filter.accepts(a));
             batch.retain(|a| spares(a, &generated, &mut seen.generated));
+            batch.retain(|a| {
+                let short = a.kind != "merge_modules"
+                    || index.lines(&link.0) + index.lines(&link.1) <= MAX_MERGED_LINES;
+                if !short {
+                    let (a, b) = link;
+                    let pair = if a < b { (a, b) } else { (b, a) };
+                    seen.merges.insert((pair.0.clone(), pair.1.clone()));
+                }
+                short
+            });
             if out.len() + batch.len() > room {
                 seen.links = list.len() - i;
                 break;
@@ -378,6 +393,7 @@ struct Index<'a> {
     /// Pairs joined by exactly one import.
     single: Set<(&'a str, &'a str)>,
     degree: Map<&'a str, usize>,
+    lines: Map<&'a str, u64>,
     /// Existing paths as an import sees them: no extension, no case.
     names: Set<String>,
 }
@@ -394,6 +410,12 @@ impl<'a> Index<'a> {
         for id in base.edges.iter().flat_map(|(a, b)| [a, b]) {
             *degree.entry(id.as_str()).or_default() += 1;
         }
+        let modules = raw["graph"]["modules"].as_array();
+        let lines = modules
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m["id"].as_str()?, m["loc"].as_u64()?)))
+            .collect();
         let listed = raw["files"].as_object();
         let names = base
             .owners
@@ -404,6 +426,7 @@ impl<'a> Index<'a> {
         Self {
             single,
             degree,
+            lines,
             names,
         }
     }
@@ -411,6 +434,10 @@ impl<'a> Index<'a> {
         let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
         let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
         format!("{folder}/{stem}").to_lowercase()
+    }
+    /// Unknown lengths count as zero.
+    fn lines(&self, id: &str) -> u64 {
+        self.lines.get(id).copied().unwrap_or(0)
     }
     fn taken(&self, file: &str) -> bool {
         let name = Self::name(file);
@@ -958,7 +985,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
     let (pre, term, why) = d.gate(&d.start, &[]);
     let recommendations = json!({"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
         "cut_bp":c.p.cut_bp,"lambda_bp":c.p.lambda_bp,"tail_bp":c.p.tail_bp,
-        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"omitted_unranked":omitted.unranked,"generated_targets":omitted.generated.len(),
+        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"omitted_unranked":omitted.unranked,"generated_targets":omitted.generated.len(),"oversized_merges":omitted.merges.len(),
         "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
             "cycle_modules":d.start.details["geometry"]["cycle_modules"],"admissible":pre==Check::Pass&&term==Check::Pass,"blockers":why},
         "options":options,"excluded":projections.excluded});
