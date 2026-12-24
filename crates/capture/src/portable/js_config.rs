@@ -144,6 +144,8 @@ pub(super) struct JsResolver {
     tsconfig_dirs: Map<String, (Option<String>, Option<String>)>,
     /// For each directory with settings, whether `import { type X } from` disappears.
     drops_types: Map<String, bool>,
+    /// Directories whose main settings could not be read.
+    unread: Set<String>,
 }
 
 /// Strip JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`.
@@ -730,6 +732,10 @@ impl JsResolver {
 
         for path in &unread {
             resolver.drops_types.insert(dir(path).to_owned(), false);
+            let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if name == "tsconfig.json" || name == "jsconfig.json" {
+                resolver.unread.insert(dir(path).to_owned());
+            }
         }
 
         for mut pkg in raw_packages {
@@ -842,9 +848,17 @@ impl JsResolver {
         }
     }
 
-    /// Whether the settings give this name another meaning. `*` alone does not.
+    /// Whether the settings may give this name another meaning. The pattern
+    /// `*` alone does not count.
     fn aliases(&self, file: &str, spec: &str) -> bool {
-        let rules = self.nearest_tsconfig(file).map_or(&[][..], |ts| &ts.paths);
+        let mut cur = dir(file);
+        while !self.tsconfigs.contains_key(cur) && !cur.is_empty() && !self.unread.contains(cur) {
+            cur = dir(cur);
+        }
+        if self.unread.contains(cur) {
+            return true;
+        }
+        let rules = self.tsconfigs.get(cur).map_or(&[][..], |ts| &ts.paths);
         rules.iter().any(|rule| {
             if !rule.wildcard {
                 return spec == rule.prefix;

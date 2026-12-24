@@ -231,6 +231,20 @@ fn a_dependency_that_leads_back_is_a_risk() {
             "a.ts",
         ),
         (
+            "export const e = () => 1;\n(e as any).Header = a;",
+            vec![],
+            "a.ts",
+        ),
+        ("export const e = () => 1;\ne!.Header = a;", vec![], "a.ts"),
+        ("export class e {}\nextend(e, [a]);", vec![], "a.ts"),
+        ("export function e() {}\ne = a;", vec![], "a.ts"),
+        ("using h = a();\nexport const e = () => h;", vec![], "a.ts"),
+        (
+            "if (globalThis.x) { var h = () => a(); }\nexport const e = () => h();",
+            vec![],
+            "a.ts",
+        ),
+        (
             "export const e = {}; (() => { e.run = a; })();",
             vec![],
             "a.ts",
@@ -264,11 +278,8 @@ fn a_dependency_that_leads_back_is_a_risk() {
             vec![],
             "a.ts",
         ),
-        (
-            "export const e = (i, n) => i++ / 2 + n! / a() / 2;",
-            vec![],
-            "a.ts",
-        ),
+        ("export const e = (n) => n! / a() / 2;", vec![], "a.ts"),
+        ("export const e = (i) => i++ / a() / 2;", vec![], "a.ts"),
         (
             "export const e = () => <p>We couldn't sign in, <a.Link />, so let's retry</p>;",
             vec![],
@@ -294,6 +305,51 @@ fn a_dependency_that_leads_back_is_a_risk() {
             "d.ts",
         ),
         // Without semicolons.
+        (
+            "const K = { x: 1 } as const\nconst h = () => a()\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export type Run = (x: string) => void\nfunction h() { return a() }\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = () => {}\nconst K = ['x'] as const\ne.Header = a",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "type P = Array<string>\nconst h = () => a()\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = () => {}\ntype P = Array<string>\ne.Header = a",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = await\n  a()\nexport const d = 1",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "const y = of\nconst h = () => a()\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export class e<X> implements\n  P<X>\n{\n  run() { return a(); }\n}",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "let\n  x = 1;\nconst h = () => a()\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
         (
             "const root = find('x')!\nconst h = () => a()\nexport const e = () => h()",
             vec![],
@@ -350,7 +406,9 @@ fn neighbours_and_types_are_not_a_risk() {
         "/* a() */ export const e = 'a'; // a()",
     ] {
         let text = format!("import {{ a }} from './a';\nexport const other = () => a();\n{b}\n");
-        let found = moved(&text, &[("package.json", manifest)]);
+        let settings = r#"{"compilerOptions":{"paths":{"*":["./types/*"]}}}"#;
+        let others = [("package.json", manifest), ("tsconfig.json", settings)];
+        let found = moved(&text, &others);
         assert_eq!(found, json!({"name":"e","status":"no_loop_found"}), "{b}");
     }
 }
@@ -369,10 +427,12 @@ fn missing_facts_are_reported_and_never_assumed() {
         "export const e = (name) => import(name);",
         "export const e = () => import.meta.glob('./*.ts');",
         "export const e = () => require.context('./');",
+        "const load = require;\nexport const e = () => load('./a');",
+        "export const e = () => module.require('./a');",
         "const load = createRequire(import.meta.url);\nexport const e = () => load('./a');",
         "export const e = () => \\u{61}();",
-        "if (globalThis.x) { var h = () => a(); }\nexport const e = () => h();",
-        "let x, h\nh = () => a()\nexport const e = () => h()",
+        "if (globalThis.x) { var h = () => 1; }\nexport const e = () => h();",
+        "let x, h\nexport const set = (v) => { h = v }\nexport const e = () => h()",
         "export var e;\n(function (e) { e.x = 1; })(e || (e = {}));",
         // Packages of this project that could not be linked.
         "import { x } from 'events/bus';\nexport const e = () => x();",
@@ -382,13 +442,17 @@ fn missing_facts_are_reported_and_never_assumed() {
         "import { x } from '@acme/kit';\nexport const e = () => x();",
         // The next module has such an import.
         "import { d } from './d';\nexport const e = () => d();",
+        // Read as one statement with the line before.
+        "const y = async\nconst h = () => a()\nexport const e = () => h()",
+        "const y = async\nclass H { run = a }\nexport const e = () => new H()",
         // Another function sets the variable.
         "let run = () => 1;\nexport const set = () => { run = a; };\nexport const e = () => run();",
         // Declared somewhere else, or not found at all.
         "export * from './c';",
         "module.exports.e = a;",
         // Nothing certain can be said of these files.
-        "export const e = () => 1;\nconst x = 'open;",
+        "export const e = () => 1;\nconst x = 'open;\n// '",
+        "export const e = () => 1;\nconst x = (1;",
         "export const e = () => 1;\nconst x = (1];",
         "export const e = () => 1;\nconst x = () => <p>a > b</p>;",
         "export const e = () => 1;\nconst x = () => <p>open</p>; }",
@@ -420,6 +484,7 @@ fn missing_facts_are_reported_and_never_assumed() {
         "const b = require('./b');",
         "export const b = () => import('./b');",
         "import {} from './b';",
+        "import { 'any text' as b } from './b';",
     ] {
         let files = [("a.ts", a), ("b.ts", "import './a';\n")];
         let link = cut(&files, "a.ts", "b.ts");
@@ -668,4 +733,16 @@ fn long_lists_are_shortened_and_say_so() {
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
+}
+
+#[test]
+fn unread_settings_leave_a_doubt_on_packages() {
+    let status = |settings: &str| {
+        let b = "import './a';\nimport { x } from 'kit';\nexport const e = () => x();\n";
+        let manifest = r#"{"dependencies":{"kit":"1"}}"#;
+        let others = [("package.json", manifest), ("tsconfig.json", settings)];
+        moved(b, &others)["status"].clone()
+    };
+    assert_eq!(status("{}"), "no_loop_found");
+    assert_eq!(status("{ not json"), "unknown");
 }

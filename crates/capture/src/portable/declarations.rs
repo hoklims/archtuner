@@ -4,7 +4,7 @@
 
 use super::extract::{literal, type_only, word};
 use super::lex::Token;
-use super::scan::scan;
+use super::scan::{opens, scan};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 /// One name taken from another file. Without `symbol`, the whole module.
@@ -44,39 +44,44 @@ fn name(s: &str) -> bool {
 
 /// Whether a statement starts here, at the top level. Glue rather than cut on
 /// doubt: a declaration then needs too much, never too little.
-fn starts(v: &[Token], i: usize) -> bool {
+fn starts(v: &[Token], from: usize, i: usize) -> bool {
     let (previous, this) = (v[i - 1], v[i]);
     if previous.word() == ";" {
         return true;
     }
-    // These words wait for more, unless they name a member.
-    let member = i > 1 && word(v, i - 2) == ".";
-    let waits = matches!(
+    // These words wait for more, unless they name a member or a value.
+    let before = if i > from + 1 { word(v, i - 2) } else { "" };
+    let infix = matches!(
         previous.word(),
-        "async" | "abstract" | "declare" | "as" | "await" | "yield" | "of" | "satisfies"
+        "as" | "satisfies" | "of" | "is" | "implements"
+    ) && i > from + 1
+        && (v[i - 2].ends || before == ">");
+    let prefix = matches!(
+        previous.word(),
+        "async" | "abstract" | "declare" | "await" | "yield" | "let"
     ) || matches!(
         previous.word(),
-        "is" | "keyof" | "readonly" | "infer" | "unique" | "asserts"
+        "keyof" | "readonly" | "infer" | "unique" | "asserts"
     );
-    if waits && !member {
+    if before != "." && (infix || prefix) {
         return false;
     }
     let next = word(v, i + 1);
-    // Reserved words never follow an expression.
-    let reserved = matches!(
-        this.word(),
-        "const" | "var" | "function" | "class" | "enum" | "export" | "import"
-    ) && !(this.word() == "import" && matches!(next, "(" | "."));
-    let declares = reserved
-        || name(next)
-            && (matches!(
-                this.word(),
-                "let" | "type" | "interface" | "namespace" | "module" | "declare" | "abstract"
-            ) || this.word() == "async")
-        || this.word() == "let" && matches!(next, "{" | "[");
-    // `>` can close a type.
-    if declares && (previous.ends || previous.word() == ">") {
-        return reserved || this.line > previous.line || previous.word() == "}";
+    let declares = match this.word() {
+        "const" | "var" | "function" | "class" | "enum" | "export" => true,
+        "import" => !matches!(next, "(" | "."),
+        "let" => name(next) || matches!(next, "{" | "["),
+        "type" | "interface" | "namespace" | "module" | "declare" | "abstract" | "async"
+        | "using" => name(next),
+        _ => false,
+    };
+    let line = this.line > previous.line;
+    // `>` can close a type. It compares nothing in `type A = B<C>`.
+    let types = word(v, from) == "type"
+        || matches!(word(v, from), "export" | "declare") && word(v, from + 1) == "type";
+    let ends = previous.ends || previous.word() == ">" && (declares || types);
+    if declares {
+        return ends && (line || previous.word() == "}");
     }
     let continues = matches!(
         this.word(),
@@ -86,7 +91,7 @@ fn starts(v: &[Token], i: usize) -> bool {
         "from" | "with" | "assert" | "else" | "catch" | "finally" | "while"
     );
     let other = this.quoted || name(this.word()) || matches!(this.word(), "@" | "++" | "--");
-    previous.ends && this.line > previous.line && other && !continues
+    ends && line && other && !continues
 }
 
 fn statements(v: &[Token]) -> Vec<(usize, usize)> {
@@ -97,7 +102,7 @@ fn statements(v: &[Token]) -> Vec<(usize, usize)> {
     let mut decorated = false;
     for (i, t) in v.iter().enumerate() {
         if depth == 0 {
-            if i > from && !decorated && starts(v, i) {
+            if i > from && !decorated && starts(v, from, i) {
                 list.push((from, i));
                 from = i;
             }
@@ -120,14 +125,15 @@ fn body<'a>(v: &[Token<'a>], from: usize, to: usize) -> Item<'a> {
     for i in from..to {
         let w = word(v, i);
         let before = if i > 0 { word(v, i - 1) } else { "" };
+        let next = word(v, i + 1);
+        // `require.context("./")`, `module.require("./a")`, `load = require`,
+        // `createRequire()` and `import.meta.glob("./*")` load unknown files.
+        item.opaque |= w == "require" && (next != "(" || before == ".")
+            || w == "createRequire"
+            || w == "import" && next == "." && word(v, i + 4).starts_with("glob");
         if !name(w) || matches!(before, "." | "#") {
             continue;
         }
-        let next = word(v, i + 1);
-        // `import.meta.glob("./*")`, `require.context("./")`, `createRequire()`
-        item.opaque |= w == "require" && next == "."
-            || w == "import" && next == "." && word(v, i + 4) == "glob"
-            || w == "createRequire";
         if matches!(w, "import" | "require") && next == "(" {
             let kind = if w == "require" { "require" } else { "dynamic" };
             match literal(v, i + 2).filter(|_| matches!(word(v, i + 3), ")" | ",")) {
@@ -136,7 +142,7 @@ fn body<'a>(v: &[Token<'a>], from: usize, to: usize) -> Item<'a> {
             }
         }
         let key = matches!(before, "{" | ",") && next == ":";
-        if !key && w != "default" {
+        if !key && !opens(w) {
             item.uses.insert(w);
         }
     }
@@ -217,7 +223,8 @@ fn variables<'a>(v: &[Token<'a>], from: usize, to: usize) -> (Vec<&'a str>, usiz
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" if depth == 0 => break,
             ")" | "]" | "}" => depth -= 1,
-            ";" | "var" if depth == 0 => break,
+            ";" | "var" | "let" if depth == 0 => break,
+            "const" if depth == 0 && word(v, i - 1) != "as" => break,
             _ => (),
         }
         i += 1;
@@ -245,21 +252,40 @@ impl<'a> Declarations<'a> {
     }
 
     /// A statement that declares nothing can still complete a declaration, as in
-    /// `Name.key = value` or `Object.assign(Name, values)`.
+    /// `Name.key = value` or `extend(Name, values)`. It then moves with it.
     fn complete(&mut self, v: &[Token<'a>], from: usize, to: usize) {
-        let mut names = Set::new();
-        for i in from..to {
-            let before = |n: usize| if i >= from + n { word(v, i - n) } else { "" };
-            if before(1) == "." {
-                continue;
+        let mut names: Vec<_> = body(v, from, to).uses.into_iter().collect();
+        names.retain(|name| self.items.contains_key(name));
+        self.declare(&names, v, from, to);
+    }
+
+    /// Declarations glued to the statement before them, whose needs are lost.
+    fn recover(&mut self, v: &[Token<'a>]) {
+        let mut depth = 0usize;
+        for i in 0..v.len() {
+            let before = if i > 0 { word(v, i - 1) } else { "" };
+            let names = match word(v, i) {
+                _ if depth > 0 => vec![],
+                "const" if before == "as" => vec![],
+                "const" | "let" | "var" | "using" => variables(v, i + 1, v.len()).0,
+                // An expression can have a name of its own.
+                "function" | "class" if matches!(before, "=" | "(" | "=>" | ",") => vec![],
+                "function" if word(v, i + 1) == "*" => vec![word(v, i + 2)],
+                "function" | "class" | "enum" | "namespace" => vec![word(v, i + 1)],
+                _ => vec![],
+            };
+            for w in names.into_iter().filter(|w| name(w) && !opens(w)) {
+                self.items.entry(w).or_insert(Item {
+                    opaque: true,
+                    ..Item::default()
+                });
             }
-            let given = before(1) == "(" && before(3) == "." && before(4) == "Object";
-            if given || matches!(word(v, i + 1), "." | "[" | "?") {
-                names.extend(self.items.get_key_value(word(v, i)).map(|(name, _)| *name));
+            match word(v, i) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => (),
             }
         }
-        let names: Vec<_> = names.into_iter().collect();
-        self.declare(&names, v, from, to);
     }
 
     /// `var` in a block still declares a name for the whole file.
@@ -384,7 +410,7 @@ impl<'a> Declarations<'a> {
                     continue;
                 }
                 "default" => default = true,
-                "export" | "declare" | "abstract" | "async" | "import" => (),
+                "export" | "declare" | "abstract" | "async" | "import" | "await" => (),
                 "const" if word(v, i + 1) == "enum" => (),
                 _ => break,
             }
@@ -394,10 +420,10 @@ impl<'a> Declarations<'a> {
         let mut names = match word(v, i) {
             // The statement holds nothing else.
             _ if i >= to => vec![],
-            w @ ("const" | "let" | "var") => {
+            w @ ("const" | "let" | "var" | "using") => {
                 let (names, _) = variables(v, i + 1, to);
                 // Other code can assign it, and then has to move too.
-                if let Some(first) = names.first().filter(|_| w != "const") {
+                if let Some(first) = names.first().filter(|_| matches!(w, "let" | "var")) {
                     self.items.entry(first).or_default().opaque = true;
                 }
                 names
@@ -410,7 +436,7 @@ impl<'a> Declarations<'a> {
             w if i > from && word(v, i - 1) == "import" => vec![w],
             _ => vec![],
         };
-        names.retain(|w| name(w));
+        names.retain(|w| name(w) && !opens(w));
         if default {
             names.push("default");
         }
@@ -429,6 +455,7 @@ pub(super) fn declarations(text: &str, jsx: bool) -> Option<Declarations<'_>> {
     for (from, to) in statements(&v) {
         out.statement(&v, from, to);
     }
+    out.recover(&v);
     for (from, to) in std::mem::take(&mut out.loose) {
         out.complete(&v, from, to);
     }

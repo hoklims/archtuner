@@ -26,15 +26,21 @@ enum Mode {
     Text,
 }
 
-/// Words after which an expression starts, so `/` opens a regular expression.
-fn opens(word: &str) -> bool {
+/// Reserved words after which code goes on, so `/` opens a regular expression.
+/// `void` can also end a type.
+pub(super) fn opens(word: &str) -> bool {
     matches!(
         word,
-        "return" | "throw" | "typeof" | "void" | "delete" | "new" | "in" | "instanceof" | "case"
+        "return" | "throw" | "typeof" | "delete" | "new" | "in" | "instanceof" | "case"
     ) || matches!(
         word,
         "do" | "else" | "extends" | "default" | "export" | "import" | "const" | "var" | "enum"
     ) || matches!(word, "function" | "class" | "if" | "while" | "for")
+}
+
+/// JavaScript also ends a line, and a comment, on two rare characters.
+fn newline(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
 fn part(c: char) -> bool {
@@ -62,7 +68,7 @@ impl<'a> Scan<'a> {
     }
 
     fn skip(&mut self, n: usize) {
-        self.line += self.rest()[..n].matches('\n').count();
+        self.line += self.rest()[..n].matches(newline).count();
         self.at += n;
     }
 
@@ -118,7 +124,7 @@ impl<'a> Scan<'a> {
     fn comment(&mut self) -> Option<bool> {
         let rest = self.rest();
         if rest.starts_with("//") {
-            self.skip(rest.find('\n').unwrap_or(rest.len()));
+            self.skip(rest.find(newline).unwrap_or(rest.len()));
         } else if let Some(body) = rest.strip_prefix("/*") {
             self.skip(body.find("*/")? + 4);
         } else {
@@ -259,8 +265,9 @@ impl<'a> Scan<'a> {
             }
             c if part(c) => {
                 let word = self.word();
-                let member = last.is_some_and(|t| t.word() == ".");
-                self.push(word.len(), member || !opens(word));
+                let after = last.map_or("", |t| t.word());
+                let done = after == "." || word == "const" && after == "as";
+                self.push(word.len(), done || !opens(word));
             }
             // An escaped name, or no code at all.
             c if c == '\\' || !c.is_ascii() => return None,
