@@ -738,9 +738,19 @@ impl Problem for Domain<'_> {
         }
         let prior = path.iter().map(|&i| &self.ops[i]).collect::<Vec<_>>();
         let mut lines = self.lines.clone();
+        // Modules that a discovered merge already made longer.
+        let mut grown = Set::<&String>::new();
+        let discovered = |a: &Action, grown: &Set<&String>| {
+            a.id.starts_with("generated.merge.")
+                || a.kind == "merge_modules"
+                    && a.targets.iter().chain(&a.retire).any(|m| grown.contains(m))
+        };
         for a in prior.iter().filter(|a| a.kind == "merge_modules") {
             let total = merged(a, &lines);
             lines.insert(&a.targets[0], total);
+            if discovered(a, &grown) {
+                grown.insert(&a.targets[0]);
+            }
         }
         Ok(self
             .ops
@@ -775,8 +785,9 @@ impl Problem for Domain<'_> {
                 {
                     return false;
                 }
-                // Merges of one plan add up in the module they share.
-                if a.id.starts_with("generated.merge.") && !merges_short(a, &lines) {
+                // Merges of one plan add up in the module they share. Only those
+                // written by hand may exceed the limit, without discovered ones.
+                if discovered(a, &grown) && !merges_short(a, &lines) {
                     return false;
                 }
                 graph.apply(a).is_some()

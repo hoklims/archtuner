@@ -457,3 +457,41 @@ fn handwritten_merges_have_no_length_limit() {
     });
     assert_eq!(merges(&c), (1, true, json!(1)));
 }
+
+#[test]
+fn a_discovered_merge_never_joins_a_long_handwritten_one() {
+    let mut raw = dense(&names("m", 3), "ts");
+    // `m00` is the hub. The other two modules do not know each other.
+    let edges = raw["graph"]["edges"].as_array_mut().unwrap();
+    edges.retain(|e| e["from"] == "m00" || e["to"] == "m00");
+    for (i, lines) in [10, 400, 780].into_iter().enumerate() {
+        raw["graph"]["modules"][i]["loc"] = json!(lines);
+    }
+    let mut c = Config::load(None, None, None).unwrap();
+    c.p.operators = vec!["merge_modules".into()];
+    c.p.minimum_gain_min = 0;
+    c.cat.discovery_cost_min = 10;
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    c.cat.actions.push(arch_engine::model::Action {
+        id: "by_hand".into(),
+        kind: "merge_modules".into(),
+        subject: "m02".into(),
+        targets: vec!["m00".into()],
+        files: vec!["src/m00.ts".into(), "src/m02.ts".into()],
+        remove_edges: vec![pair("m00", "m02"), pair("m02", "m00")],
+        retire: vec!["m02".into()],
+        cost_min: 10,
+        ..Default::default()
+    });
+    let longest = |raw: &Value| {
+        let r = plan::compute(&c, raw, 10, "maintenance", 500, true).unwrap();
+        let front = r["proof"]["pareto"].as_array().unwrap().clone();
+        let by_hand = |p: &&Value| p["actions"].to_string().contains("by_hand");
+        let plans = front.iter().filter(by_hand);
+        plans.map(|p| p["actions"].as_array().unwrap().len()).max()
+    };
+    // Alone it gives 790 lines, with the discovered merge 1190, in any order.
+    assert_eq!(longest(&raw), Some(1));
+    raw["graph"]["modules"][2]["loc"] = json!(300);
+    assert_eq!(longest(&raw), Some(2));
+}
