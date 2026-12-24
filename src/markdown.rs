@@ -72,7 +72,9 @@ fn projection(out: &mut String, p: &J) {
 
 /// What an option changes, without any time.
 fn effects(out: &mut String, o: &J, before: &J) {
-    out.push_str("\n| Périmètre | Fichiers concernés | Modules en cycle |\n|---|---:|---:|\n");
+    out.push_str(
+        "\n| Périmètre | Fichiers concernés (minimum) | Modules en cycle |\n|---|---:|---:|\n",
+    );
     let actions = o["actions"].as_array().unwrap();
     for (key, name, n) in [
         ("plan", "Plan complet", actions.len()),
@@ -128,7 +130,9 @@ pub(crate) fn recommendations(report: &J) -> String {
     .unwrap();
     // Nobody stated how often this project changes: show no time.
     let assumed = r["default_forecast"] == true;
-    if !assumed {
+    if assumed {
+        out.push_str("Le choix et l’ordre des options reposent sur des hypothèses par défaut, qui ne viennent pas de ce projet. Aucun temps n’est donc affiché. Pour estimer des gains, indiquer la fréquence des changements et leur coût dans un fichier passé avec `--forecast`, sous un nouveau `forecast_id`.\n\n");
+    } else {
         write!(
             out,
             "Horizon de {} jours · Seuil de gain de {} min · ",
@@ -286,7 +290,7 @@ pub(crate) fn recommendations(report: &J) -> String {
         out.push('\n');
     }
     if assumed {
-        out.push_str("Le choix et l’ordre des options reposent sur des hypothèses par défaut, qui ne viennent pas de ce projet. Aucun temps n’est donc affiché. Pour estimer des gains, décrire la fréquence des changements et leur coût dans un fichier passé avec `--forecast`. Les hypothèses et les fichiers concernés figurent dans `decision.json`.\n");
+        out.push_str("Le nombre de fichiers est un minimum · un fichier qui déclare ou réexporte un module peut s’y ajouter. Les hypothèses et les fichiers connus figurent dans `decision.json`.\n");
         return out;
     }
     out.push_str("Ces estimations dépendent des scénarios et des liens observés. Le gain net intègre la migration, le risque et les paramètres de prudence. Le temps réellement économisé reste à mesurer. Les hypothèses et les fichiers concernés figurent dans `decision.json`.\n");

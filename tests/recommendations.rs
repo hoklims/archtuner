@@ -53,7 +53,9 @@ fn times_are_hidden_under_the_default_forecast() {
     let (own, _) = simulate(Some(Path::new("examples/self-forecast.json")));
     let (report, md) = simulate(None);
     assert_eq!(report["recommendations"]["default_forecast"], true);
-    for text in [" min", "Gain net", "Horizon", "surcoût", "seuil"] {
+    let mut words = md.split(|c: char| !c.is_alphanumeric());
+    assert!(!words.any(|word| word == "min"), "{md}");
+    for text in ["Gain net", "Horizon", "surcoût", "seuil"] {
         assert!(!md.contains(text), "{text}: {md}");
     }
     let cycles = &report["recommendations"]["keep"]["cycle_modules"];
@@ -76,6 +78,17 @@ fn times_are_hidden_under_the_default_forecast() {
     let file = copy.path().join("forecast.json");
     std::fs::write(&file, include_str!("../examples/default-forecast.json")).unwrap();
     assert_eq!(simulate(Some(&file)).1, md);
+
+    // Any stated frequency or cost makes it a forecast of the project.
+    let mut forecast = Config::load(None, None, None).unwrap().f;
+    assert!(forecast.is_default());
+    forecast.source_id = Some("src_1".into());
+    forecast.previous_drift_bp = Some(10);
+    assert!(forecast.is_default());
+    forecast.scenarios[0]
+        .frequency
+        .insert("all_modules".into(), 3);
+    assert!(!forecast.is_default());
 }
 
 fn historical() -> (Config, J) {

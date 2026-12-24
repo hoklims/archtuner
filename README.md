@@ -142,7 +142,7 @@ The agent can then read the graph, request a plan and check its work. The server
 
 - Analysis is static. Dependencies created at run time, by dependency injection or in generated code can be missing.
 - Outside Rust, results are advisory. `check --strict` never passes there.
-- `optimize` shows time savings only with your own forecast. They are model estimates, not measurements.
+- The recommendations report shows time savings only with your own forecast. They are model estimates, not measurements. The JSON output always contains them.
 - Reports contain file paths. Review them before sharing.
 
 ## Documentation
