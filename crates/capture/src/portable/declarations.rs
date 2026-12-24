@@ -90,7 +90,7 @@ fn starts(v: &[Token], from: usize, i: usize) -> bool {
         previous.word(),
         "keyof" | "readonly" | "infer" | "unique" | "asserts"
     );
-    if before != "." && (waits || prefix || previous.word() == "from" && this.quoted) {
+    if before != "." && (waits || prefix) {
         return false;
     }
     let next = word(v, i + 1);
@@ -263,6 +263,20 @@ fn variables<'a>(v: &[Token<'a>], from: usize, to: usize) -> (Vec<&'a str>, usiz
     (names, i)
 }
 
+/// How far an import can go: up to the next one at the same level.
+fn limit(v: &[Token], from: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, t) in v.iter().enumerate().skip(from + 1) {
+        match t.word() {
+            ";" | "import" | "export" if depth == 0 => return i,
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            _ => (),
+        }
+    }
+    v.len()
+}
+
 impl<'a> Declarations<'a> {
     fn bind(
         &mut self,
@@ -298,7 +312,7 @@ impl<'a> Declarations<'a> {
         for i in 0..v.len() {
             let before = if i > 0 { word(v, i - 1) } else { "" };
             if depth == 0 && word(v, i) == "import" && !known.contains(&i) {
-                self.import(v, i, v.len().min(i + 4096));
+                self.import(v, i, limit(v, i));
             }
             let names = match word(v, i) {
                 _ if depth > 0 => vec![],

@@ -45,23 +45,18 @@ fn newline(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-/// Words that wait for a value, or name one.
-fn doubtful(word: &str) -> bool {
-    matches!(word, "await" | "yield" | "void" | "of" | "async" | "let")
-}
-
-/// Words that can come before a string.
+/// Words other than reserved ones that can come before a string.
 fn introduces(word: &str) -> bool {
-    doubtful(word)
-        || matches!(
-            word,
-            "from" | "as" | "is" | "satisfies" | "assert" | "static" | "get" | "set"
-        )
-        || matches!(
-            word,
-            "readonly" | "declare" | "abstract" | "override" | "accessor" | "module"
-        )
-        || matches!(word, "public" | "private" | "protected" | "keyof")
+    matches!(
+        word,
+        "from" | "as" | "is" | "satisfies" | "assert" | "static" | "get" | "set" | "async" | "of"
+    ) || matches!(
+        word,
+        "readonly" | "declare" | "abstract" | "override" | "accessor" | "module" | "let"
+    ) || matches!(
+        word,
+        "public" | "private" | "protected" | "keyof" | "await" | "yield" | "void"
+    )
 }
 
 fn part(c: char) -> bool {
@@ -271,8 +266,7 @@ impl<'a> Scan<'a> {
                 self.skip(1);
             }
             // Here only the grammar can tell.
-            '/' if matches!(word, "}" | ">") || doubtful(word) && !member => return None,
-            '<' if self.jsx && doubtful(word) && !member && next.is_some_and(part) => return None,
+            '/' if matches!(word, "}" | ">") => return None,
             '/' if !ends => return self.regex(),
             '/' if self.hides() => return None,
             '<' if self.element() => self.tag(),

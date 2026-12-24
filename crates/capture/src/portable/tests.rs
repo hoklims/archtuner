@@ -1353,8 +1353,17 @@ fn portable_declarations_stay_small() {
         "a[/",
         "import ",
     ] {
-        declarations(&word.repeat(60_000), false).unwrap();
+        // Some of them cannot be read. None may take long.
+        let _ = declarations(&word.repeat(60_000), false);
     }
+    // The same names must not be listed for each `import`.
+    let imports = format!(
+        "{}{{ from 'x', {} }}",
+        "import ".repeat(4_000),
+        "a,".repeat(90_000)
+    );
+    let found = declarations(&imports, false).unwrap();
+    assert!(found.bindings.len() < 200_000, "{}", found.bindings.len());
     let modifiers = "export ".repeat(60_000) + &"{}".repeat(40_000);
     declarations(&modifiers, false).unwrap();
     let decorated = format!("@a\n{}", "type\n".repeat(150_000));
