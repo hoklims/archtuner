@@ -74,6 +74,8 @@ const KEEPS_TYPES: [&str; 3] = [
 struct RawTsConfig {
     extends: Vec<String>,
     references: Vec<String>,
+    /// It only lists other projects.
+    solution: bool,
     keeps_types: [Option<bool>; 3],
     base_url: Option<String>,
     paths: Option<Vec<PathRule>>,
@@ -292,6 +294,11 @@ fn parse_raw_tsconfig(val: &Value) -> RawTsConfig {
             .map(ToOwned::to_owned)
             .collect();
     }
+    cfg.solution = val.get("include").is_none()
+        && val
+            .get("files")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
     if let Some(co) = val.get("compilerOptions").and_then(Value::as_object) {
         cfg.keeps_types = KEEPS_TYPES.map(|name| {
             let value = co.get(name).filter(|v| !v.is_null())?;
@@ -481,7 +488,10 @@ fn resolve_effective_tsconfig(
             for (own, inherited) in effective.keeps_types.iter_mut().zip(parent.keeps_types) {
                 *own = inherited.or(*own);
             }
-            effective.partial |= parent.partial;
+            // The compiler never looks for `<name>/tsconfig.json`.
+            let exact = join(cfg_dir, ext)
+                .is_some_and(|p| parent_path == p || parent_path == format!("{p}.json"));
+            effective.partial |= parent.partial || !exact;
         } else {
             effective.partial = true;
         }
@@ -527,38 +537,38 @@ fn resolve_effective_tsconfig(
 }
 
 /// Whether `import { type X } from` disappears under the settings in `path`.
-/// Any doubt, including about the other settings used beside it, means no.
-fn drops_types(path: &str, raw_configs: &Map<String, RawTsConfig>, unread: &Set<String>) -> bool {
+/// Any doubt, including about the `tsconfig.*.json` files `beside` it, means no.
+fn drops_types(path: &str, beside: &[&String], raw_configs: &Map<String, RawTsConfig>) -> bool {
     let cfg_dir = dir(path);
-    let is_settings = |p: &str| {
-        dir(p) == cfg_dir && {
-            let name = p.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-            name.starts_with("tsconfig.") && name.ends_with(".json")
-        }
-    };
-    if !is_settings(path) || unread.iter().any(|p| is_settings(p)) {
+    if !is_tsconfig(path) {
         return false;
     }
-    // Often an empty `tsconfig.json` points to `tsconfig.app.json`. A reference
-    // to a directory or its `tsconfig.json` concerns another project.
-    let named = raw_configs[path].references.iter().filter(|p| {
+    // Often an empty `tsconfig.json` points to `tsconfig.app.json`. With files of
+    // its own, a reference to a directory concerns another project.
+    let raw = &raw_configs[path];
+    let referenced = raw.references.iter().filter_map(|p| {
         let name = p.rsplit('/').next().unwrap_or("");
-        name.ends_with(".json") && name != "tsconfig.json"
+        let target = join(cfg_dir, p);
+        if !name.ends_with(".json") {
+            raw.solution
+                .then(|| target.and_then(|t| join(&t, "tsconfig.json")))
+        } else {
+            (raw.solution || name != "tsconfig.json").then_some(target)
+        }
     });
-    let mut used: Set<Option<String>> = named.map(|p| join(cfg_dir, p)).collect();
-    used.extend(
-        raw_configs
-            .keys()
-            .filter(|p| is_settings(p))
-            .cloned()
-            .map(Some),
-    );
+    let mut used: Set<Option<String>> = referenced.collect();
+    used.extend(beside.iter().map(|p| Some((*p).clone())));
     used.iter().all(|p| {
         p.as_ref().is_some_and(|p| {
             let eff = resolve_effective_tsconfig(p, raw_configs, 0, &mut Set::new());
             !eff.partial && !eff.keeps_types.contains(&Some(true))
         })
     })
+}
+
+fn is_tsconfig(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    name.starts_with("tsconfig.") && name.ends_with(".json")
 }
 
 impl JsResolver {
@@ -638,8 +648,13 @@ impl JsResolver {
                     .or_insert_with(|| path.clone());
             }
         }
+        let mut beside: Map<&str, Vec<&String>> = Map::new();
+        for path in raw_tsconfigs.keys().filter(|p| is_tsconfig(p)) {
+            beside.entry(dir(path)).or_default().push(path);
+        }
         for (cfg_dir, path) in primary_by_dir {
-            let drops = drops_types(&path, &raw_tsconfigs, &unread);
+            let beside = beside.get(cfg_dir.as_str()).map_or(&[][..], Vec::as_slice);
+            let drops = drops_types(&path, beside, &raw_tsconfigs);
             resolver.drops_types.insert(cfg_dir.clone(), drops);
             let mut visited = Set::new();
             let eff = resolve_effective_tsconfig(&path, &raw_tsconfigs, 0, &mut visited);

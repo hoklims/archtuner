@@ -129,6 +129,7 @@ fn inline_type_imports_disappear_when_the_settings_say_so() {
 #[test]
 fn inline_type_imports_follow_the_effective_settings() {
     let off = r#"{"extends":"./base.json","compilerOptions":{"verbatimModuleSyntax":false}}"#;
+    let folder = r#"{"files":[],"references":[{"path":"./config"}]}"#;
     let gone: &[&[(&str, &str)]] = &[
         &[(
             "tsconfig.json",
@@ -145,6 +146,7 @@ fn inline_type_imports_follow_the_effective_settings() {
         // The closest value wins.
         &[("tsconfig.json", off), ("base.json", KEEP)],
         &[("tsconfig.json", KEEP), ("src/tsconfig.json", "{}")],
+        &[("tsconfig.json", folder), ("config/tsconfig.json", "{}")],
         // A project reference to another package says nothing about this one.
         &[
             (
@@ -159,6 +161,8 @@ fn inline_type_imports_follow_the_effective_settings() {
     }
     let app = r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#;
     let far = r#"{"files":[],"references":[{"path":"./config/app.json"}]}"#;
+    let file = r#"{"files":[],"references":[{"path":"./config/tsconfig.json"}]}"#;
+    let base = r#"{"extends":"./base"}"#;
     let large = format!("{{}}{}", " ".repeat(512 * 1024));
     let kept: &[&[(&str, &str)]] = &[
         &[("tsconfig.json", KEEP)],
@@ -185,11 +189,90 @@ fn inline_type_imports_follow_the_effective_settings() {
         &[("tsconfig.json", "{}"), ("tsconfig.app.json", KEEP)],
         &[("tsconfig.json", "{}"), ("tsconfig.app.json", "{ broken")],
         &[("tsconfig.json", far)],
+        // A root without files of its own describes this code through a folder.
+        &[("tsconfig.json", folder), ("config/tsconfig.json", KEEP)],
+        &[("tsconfig.json", file), ("config/tsconfig.json", KEEP)],
+        &[("tsconfig.json", folder)],
+        // The doubt comes from further up.
+        &[
+            ("tsconfig.json", base),
+            ("base.json", r#"{"extends":"@acme/x"}"#),
+        ],
+        &[
+            ("tsconfig.json", base),
+            ("base.json", r#"{"extends":"./tsconfig.json"}"#),
+        ],
+        &[
+            ("tsconfig.json", base),
+            ("base.json", "{ broken"),
+            ("base/tsconfig.json", "{}"),
+        ],
+        // The last entry wins.
+        &[
+            ("tsconfig.json", r#"{"extends":["./x.json","./y.json"]}"#),
+            (
+                "x.json",
+                r#"{"compilerOptions":{"verbatimModuleSyntax":false}}"#,
+            ),
+            ("y.json", KEEP),
+        ],
     ];
     for configs in kept {
         let names: Vec<_> = configs.iter().map(|c| c.0).collect();
         assert_eq!(cycles_in(INLINE, configs), 2, "{names:?}");
     }
+}
+
+#[test]
+fn excluded_settings_leave_a_doubt() {
+    let mut policy: Value =
+        serde_json::from_str(include_str!("../examples/default-policy.json")).unwrap();
+    for (excluded, settings) in [
+        ("src/tsconfig.json", "src/tsconfig.json"),
+        ("**/tsconfig.app.json", "tsconfig.app.json"),
+    ] {
+        policy["exclude_paths"] = json!([excluded]);
+        let configs = [
+            ("tsconfig.json", "{}"),
+            (settings, KEEP),
+            (".archtuner/policy.json", &policy.to_string()),
+        ];
+        assert_eq!(cycles_in(INLINE, &configs), 2, "{excluded}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_settings_leave_a_doubt() {
+    let dir = project(&[
+        ("tsconfig.json", "{}"),
+        ("keep.json", KEEP),
+        ("src/a.ts", INLINE),
+        ("src/b.ts", "import './a';"),
+    ]);
+    std::os::unix::fs::symlink("../keep.json", dir.path().join("src/tsconfig.json")).unwrap();
+    let out = archtuner(dir.path(), &["scan", ".", "--json"]);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["cycle_modules"], 2);
+}
+
+#[test]
+fn diff_reports_settings_that_bring_a_link_back() {
+    let dir = project(&[
+        ("tsconfig.json", "{}"),
+        ("a.ts", INLINE),
+        ("b.ts", "import './a';"),
+    ]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    write(root, "tsconfig.json", KEEP);
+    git(root, &["commit", "-qam", "head"]);
+    let out = archtuner(root, &["diff", "HEAD~1", "HEAD", "--json"]);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["status"], "regression");
+    assert_eq!(v["cycles"]["added"], json!([["a.ts", "b.ts"]]));
 }
 
 #[test]

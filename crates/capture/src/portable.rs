@@ -405,6 +405,9 @@ impl Inventory {
                 let rel_check = relative_name(root, &path)?;
                 if path_excluded(&rel_check, &self.excludes) {
                     self.skipped += 1;
+                    if is_extends_root(&name) {
+                        self.unread_configs.insert(rel_check);
+                    }
                     continue;
                 }
             }
