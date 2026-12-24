@@ -9,8 +9,8 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 /// Names described for one step, helpers and causes listed for one name.
 const MAX_NAMES: usize = 40;
 const MAX_LISTED: usize = 12;
-/// Declarations followed for one step. Beyond, the answer is unknown.
-const MAX_FOLLOWED: usize = 200_000;
+/// Uses followed for one step. Beyond, the answer is unknown.
+const MAX_FOLLOWED: usize = 1_000_000;
 
 fn list(v: &J) -> &[J] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -71,24 +71,29 @@ impl<'a> Facts<'a> {
         let mut seen = Set::from([name]);
         let mut open = vec![name];
         while let Some(id) = open.pop() {
-            if *room == 0 {
+            let imports = self.imports.get(id).map_or(&[][..], Vec::as_slice);
+            let item = self.items.get(id);
+            let paths = item.and_then(|i| i["paths"].as_object());
+            let uses = item.map_or(&[][..], |i| list(&i["uses"]));
+            let cost = 1 + imports.len() + paths.map_or(0, |p| p.len()) + uses.len();
+            if *room < cost {
+                *room = 0;
                 out.sure = false;
                 break;
             }
-            *room -= 1;
-            out.sure &= !self.unknown.contains(id);
-            out.needs.extend(self.imports.get(id).into_iter().flatten());
-            let Some(item) = self.items.get(id) else {
-                continue;
-            };
-            if id != name {
+            *room -= cost;
+            if item.is_some() && id != name {
                 out.along.insert(id);
             }
-            out.sure &= item["opaque"] != true;
-            let paths = item["paths"].as_object().into_iter().flat_map(|m| m.keys());
-            out.needs.extend(paths.map(String::as_str));
-            let uses = list(&item["uses"]).iter().filter_map(J::as_str);
-            open.extend(uses.filter(|id| seen.insert(id)));
+            out.sure &= !self.unknown.contains(id) && item.is_none_or(|i| i["opaque"] != true);
+            out.needs.extend(imports);
+            out.needs
+                .extend(paths.into_iter().flat_map(|p| p.keys()).map(String::as_str));
+            open.extend(
+                uses.iter()
+                    .filter_map(J::as_str)
+                    .filter(|id| seen.insert(id)),
+            );
         }
         out
     }
@@ -189,7 +194,12 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
             } else {
                 "unknown"
             };
-            elements.push((status, name, found));
+            // Keep only what is shown: there can be many names.
+            let short = |set: &Set<&str>| -> Vec<String> {
+                set.iter().take(MAX_LISTED).map(|s| s.to_string()).collect()
+            };
+            let (through, along) = (short(&found.needs), short(&found.along));
+            elements.push((status, name, through, along, found.along.len()));
         }
         // Names come sorted. Show first those that need attention.
         let order = ["may_loop", "unknown", "no_loop_found", "type_only"];
@@ -198,15 +208,14 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
         shown -= elements.len();
         let elements: Vec<_> = elements
             .into_iter()
-            .map(|(status, name, found)| {
+            .map(|(status, name, through, along, count)| {
                 let mut element = json!({"name":name,"status":status});
                 if status == "may_loop" {
-                    let through = found.needs.iter().take(MAX_LISTED);
-                    element["through"] = through.map(|id| after.first_file(id)).collect();
+                    element["through"] = through.iter().map(|id| after.first_file(id)).collect();
                 }
-                if status == "no_loop_found" && !found.along.is_empty() {
-                    element["with"] = found.along.iter().take(MAX_LISTED).copied().collect();
-                    element["with_count"] = json!(found.along.len());
+                if status == "no_loop_found" && count > 0 {
+                    element["with"] = json!(along);
+                    element["with_count"] = json!(count);
                 }
                 element
             })

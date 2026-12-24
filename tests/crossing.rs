@@ -52,15 +52,20 @@ fn cut(files: &[(&str, &str)], a: &str, b: &str) -> Value {
 
 /// What the report says of `e`, that `a.ts` takes from this `b.ts`.
 fn moved(b: &str, others: &[(&str, &str)]) -> Value {
+    let name = if b.contains("</") || b.contains("/>") {
+        "b.tsx"
+    } else {
+        "b.ts"
+    };
     let mut files = vec![
         (
             "a.ts",
             "import { e } from './b';\nexport const a = () => e();\n",
         ),
-        ("b.ts", b),
+        (name, b),
     ];
     files.extend(others);
-    let link = cut(&files, "a.ts", "b.ts");
+    let link = cut(&files, "a.ts", name);
     assert_eq!(link["count"], 1, "{link}");
     assert_eq!(link["elements"][0]["name"], "e");
     link["elements"][0].clone()
@@ -139,10 +144,10 @@ fn the_report_names_them_and_says_when_it_cannot() {
     };
     let text = read(&["optimize", "--root", "."], dir.path());
     for expected in [
-        "Éléments de <code>src/frame.ts</code> qui passent par ce lien · <code>overlaps</code>, <code>clippable</code>, <code>containing</code>.",
-        "**Risque de recréer une boucle** si <code>overlaps</code> est déplacé · il dépend de <code>src/bounds.ts</code>.",
-        "Aucune boucle repérée en cas de déplacement · <code>containing</code>.",
-        "Aucune boucle repérée si <code>clippable</code> est déplacé avec <code>visible</code>.",
+        "Éléments de <code>src/frame.ts</code> qui passent par ce lien · `overlaps`, `clippable`, `containing`.",
+        "**Risque de recréer une boucle** si `overlaps` est déplacé · il dépend de <code>src/bounds.ts</code>.",
+        "Aucune boucle repérée en cas de déplacement · `containing`.",
+        "Aucune boucle repérée si `clippable` est déplacé avec `visible`.",
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
@@ -215,7 +220,90 @@ fn a_dependency_that_leads_back_is_a_risk() {
             vec![],
             "a.ts",
         ),
+        (
+            "export const e = {}; Object.assign(e, { a });",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = {}; (() => { e.run = a; })();",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = {}; (() => { e['run'] = a; })();",
+            vec![],
+            "a.ts",
+        ),
+        ("export @a()\nclass e {}", vec![], "a.ts"),
+        ("export const e = (...x) => [...a, x];", vec![], "a.ts"),
+        (
+            "const x = 1, { h } = { h: a };\nexport const e = () => h;",
+            vec![],
+            "a.ts",
+        ),
+        ("export const e = `${import('./c')}`;", vec![third], "c.ts"),
+        (
+            "export const e = `${x ? `https://${a()}` : ''}`;",
+            vec![],
+            "a.ts",
+        ),
+        // Regular expressions and pages hold text that looks like code.
+        (
+            "export const e = (s) => !/^https?:\\/\\//.test(s) && a(s);",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = (s) => s && /[\"/]/.test(s) && a(s) && /[\"]/.test(s);",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = (i, n) => i++ / 2 + n! / a() / 2;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = () => <p>We couldn't sign in, <a.Link />, so let's retry</p>;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = (n) => <p>{n} type <a.X /> // <b>{\"'\"}</b> <a.Y>it's</a.Y></p>;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = <T,>(x: T) => <><i title='>' {...x} />{a(x)}</>;",
+            vec![],
+            "a.ts",
+        ),
+        // An invisible mark starts the file.
+        (
+            "import { d } from './d';\nexport const e = () => d();",
+            vec![(
+                "d.ts",
+                "\u{feff}import { a } from './a';\nexport const d = () => a();\n",
+            )],
+            "d.ts",
+        ),
         // Without semicolons.
+        (
+            "const root = find('x')!\nconst h = () => a()\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "const root = conf.default\nfunction h() { return a() }\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "const h = (x) => 1 >\n  a(x)\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
         (
             "export const e = () => 1\nexport const d = 2\ne.run = a",
             vec![],
@@ -245,6 +333,10 @@ fn neighbours_and_types_are_not_a_risk() {
         "import type { T } from './a';\nexport const e = (x: T) => x;",
         "export const e = 1\nexport const f = () => a()",
         "export function e() {}\nexport class f { run = a }",
+        "export const e = (n) => <a title={n}>it's a // a &amp; 'a' {n / 2} /* a() */</a>;",
+        "export const e = (s) => /a/.test(s) ? 'a()' : `a() ${s}`;",
+        "export class e { #a = 1; get() { return this.#a; } }",
+        "const d = 1, f = a;\nexport const e = 2;",
         "import type { T } from './gone';\nexport const e = (x: T) => x;",
         "import type { e } from './a';\nexport { e };",
         "export const e = () => 1;\ne.displayName = 'e';",
@@ -268,7 +360,15 @@ fn missing_facts_are_reported_and_never_assumed() {
         "export const e = (name) => import(name);",
         "export const e = () => import.meta.glob('./*.ts');",
         "export const e = () => require.context('./');",
+        "const load = createRequire(import.meta.url);\nexport const e = () => load('./a');",
+        "export const e = () => \\u{61}();",
+        "if (globalThis.x) { var h = () => a(); }\nexport const e = () => h();",
+        "let x, h\nh = () => a()\nexport const e = () => h()",
+        "export var e;\n(function (e) { e.x = 1; })(e || (e = {}));",
         // Packages of this project that could not be linked.
+        "import { x } from 'events/bus';\nexport const e = () => x();",
+        "import { x } from 'aliased/x';\nexport const e = () => x();",
+        "import { x } from 'folder';\nexport const e = () => x();",
         "import { x } from '@acme/copied';\nexport const e = () => x();",
         "import { x } from '@acme/kit';\nexport const e = () => x();",
         // The next module has such an import.
@@ -278,12 +378,11 @@ fn missing_facts_are_reported_and_never_assumed() {
         // Declared somewhere else, or not found at all.
         "export * from './c';",
         "module.exports.e = a;",
-        // The text of a page can hide what follows.
-        "const page = () => <p>Don't</p>;\nexport const e = () => 1;",
-        "const page = () => <p>Don't</p>;\nconst h = () => a();\nconst last = () => <p>Don't</p>;\nexport const e = () => h();",
-        "export const e = () => <p>https://x.y {a()}</p>;",
-        "const page = () => <p>src/*</p>;\nconst h = () => a();\n/** Page */\nexport const e = () => h();",
-        "export const e = () => a || /[)]/;",
+        // Nothing certain can be said of these files.
+        "export const e = () => 1;\nconst x = 'open;",
+        "export const e = () => 1;\nconst x = (1];",
+        "export const e = () => 1;\nconst x = () => <p>a > b</p>;",
+        "export const e = () => 1;\nconst x = () => <p>open</p>; }",
     ] {
         let others = [
             ("c.ts", "export const e = 1;\n"),
@@ -293,7 +392,11 @@ fn missing_facts_are_reported_and_never_assumed() {
             ),
             (
                 "package.json",
-                r#"{"dependencies":{"@acme/copied":"file:../copied","@acme/kit":"1.0.0"}}"#,
+                r#"{"dependencies":{"@acme/copied":"file:../copied","@acme/kit":"1.0.0","aliased":"1","folder":"./folder"}}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"aliased/*":["./lib/*"],"*":["./types/*"]}}}"#,
             ),
             ("kit/package.json", r#"{"name":"@acme/kit"}"#),
         ];

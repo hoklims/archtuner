@@ -586,7 +586,7 @@ fn installed(manifest: &Value) -> Set<String> {
     .filter(|(_, version)| {
         // The others point to local folders.
         version.as_str().is_some_and(|v| {
-            !["workspace:", "file:", "link:", "portal:"]
+            !["workspace:", "file:", "link:", "portal:", ".", "/", "~/"]
                 .iter()
                 .any(|p| v.starts_with(p))
         })
@@ -597,6 +597,16 @@ fn installed(manifest: &Value) -> Set<String> {
 
 /// Modules that ship with Node.js, besides the `node:` prefix.
 fn builtin(name: &str) -> bool {
+    let subpath = matches!(
+        name,
+        "assert/strict" | "dns/promises" | "fs/promises" | "path/posix" | "path/win32"
+    ) || matches!(
+        name,
+        "readline/promises" | "stream/consumers" | "stream/promises" | "stream/web"
+    ) || matches!(name, "timers/promises" | "util/types");
+    if subpath {
+        return true;
+    }
     matches!(
         name,
         "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" | "crypto"
@@ -832,6 +842,20 @@ impl JsResolver {
         }
     }
 
+    /// Whether the settings give this name another meaning. `*` alone does not.
+    fn aliases(&self, file: &str, spec: &str) -> bool {
+        let rules = self.nearest_tsconfig(file).map_or(&[][..], |ts| &ts.paths);
+        rules.iter().any(|rule| {
+            if !rule.wildcard {
+                return spec == rule.prefix;
+            }
+            rule.prefix.len() + rule.suffix.len() > 0
+                && spec.len() >= rule.prefix.len() + rule.suffix.len()
+                && spec.starts_with(&rule.prefix)
+                && spec.ends_with(&rule.suffix)
+        })
+    }
+
     /// Whether an unresolved package name belongs to an installed package, and
     /// not to an alias that could not be read.
     pub fn installs(&self, file: &str, spec: &str) -> bool {
@@ -840,7 +864,7 @@ impl JsResolver {
         }
         let parts = if spec.starts_with('@') { 2 } else { 1 };
         let name = spec.split('/').take(parts).collect::<Vec<_>>().join("/");
-        if self.packages_by_name.contains_key(&name) {
+        if self.packages_by_name.contains_key(&name) || self.aliases(file, spec) {
             return false;
         }
         let mut cur = dir(file);
@@ -850,7 +874,7 @@ impl JsResolver {
                 return true;
             }
             if cur.is_empty() {
-                return builtin(&name);
+                return builtin(spec);
             }
             cur = dir(cur);
         }

@@ -1302,10 +1302,11 @@ fn portable_declarations_accept_any_text() {
     let words = [
         "@", "a", "(", ")", "{", "}", "[", "]", "const", "class", "export", "import", "default",
         "*", "as", "from", "'x'", ",", ";", "\n", "type", "=", ".", "function", "require", "`",
-        "'", "/", "enum", "async",
+        "'", "/", "enum", "async", "<", ">", "</a>", "/>", "${", "var", "!", "++", "\\", "Object",
     ];
     // A fixed sequence, so that a failure can be replayed.
     let mut seed = 7u64;
+    let mut read = 0;
     for _ in 0..60_000 {
         let mut text = String::new();
         for _ in 0..12 {
@@ -1313,16 +1314,14 @@ fn portable_declarations_accept_any_text() {
             text.push_str(words[(seed >> 33) as usize % words.len()]);
             text.push(' ');
         }
-        for lang in ["typescript", "javascript"] {
-            declarations(&text, lang).unwrap();
+        for jsx in [false, true] {
+            read += usize::from(declarations(&text, jsx).is_some());
         }
     }
+    assert!(read > 1_000, "{read}");
     // The statement ends inside its decorator.
-    assert!(
-        declarations("@a(class {})\nconst { x } = 1", "typescript")
-            .unwrap()
-            .split
-    );
+    let found = declarations("@a(class {})\nconst { x } = 1", false).unwrap();
+    assert!(found.items.contains_key("x"));
 }
 
 #[test]
@@ -1331,15 +1330,15 @@ fn portable_declarations_stay_small() {
     let names: Vec<_> = (0..30_000).map(|i| format!("n{i}")).collect();
     let list = names.join(",");
     let one = format!("export const {{{list}}} = {{{list}}};");
-    let found = declarations(&one, "typescript").unwrap();
+    let found = declarations(&one, false).unwrap();
     let uses: usize = found.items.values().map(|i| i.uses.len()).sum();
     assert_eq!(found.items.len(), names.len());
     assert!(uses < 3 * names.len(), "{uses}");
     // One long name would be copied for each of the others.
     let long = format!("export const {{ {}, {list} }} = 1;", "x".repeat(300));
-    assert!(!declarations(&long, "typescript").unwrap().split);
+    assert!(declarations(&long, false).is_none());
     let decorated = format!("@a\n{}", "type\n".repeat(150_000));
-    declarations(&decorated, "typescript").unwrap();
+    declarations(&decorated, false).unwrap();
 
     // Projects with too many names keep their links.
     let back = format!("import {{ a }} from './a';\nexport const e = 1;\n{one}\n");

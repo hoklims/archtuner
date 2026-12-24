@@ -70,11 +70,21 @@ fn projection(out: &mut String, p: &J) {
     }
 }
 
-fn names(items: &[&J]) -> String {
-    let items = items
-        .iter()
-        .map(|e| code(e["name"].as_str().unwrap_or("?")));
-    items.collect::<Vec<_>>().join(", ")
+/// Names from the code. A plain one needs no escaping, and `__name__` must not
+/// turn bold.
+fn names(items: &[J]) -> String {
+    let show = |v: &J| {
+        let name = v.as_str().unwrap_or("?");
+        if name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_$".contains(c))
+        {
+            format!("`{name}`")
+        } else {
+            code(name)
+        }
+    };
+    items.iter().map(show).collect::<Vec<_>>().join(", ")
 }
 
 /// The names behind the links to cut, and what is known of their move.
@@ -82,71 +92,84 @@ fn crossing(out: &mut String, links: &[J]) {
     let (known, unknown): (Vec<_>, Vec<_>) = links.iter().partition(|l| l["known"] == true);
     for link in known.iter().take(6) {
         let elements = link["elements"].as_array().unwrap();
-        let with = |status: &str| -> Vec<&J> {
-            elements.iter().filter(|e| e["status"] == status).collect()
-        };
+        let with = |status: &'static str| elements.iter().filter(move |e| e["status"] == status);
+        let list =
+            |status: &'static str| with(status).map(|e| e["name"].clone()).collect::<Vec<_>>();
         let file = code(link["file"].as_str().unwrap_or("?"));
         if !elements.is_empty() {
-            let all: Vec<_> = elements.iter().collect();
-            let more = link["count"].as_u64().unwrap_or(0) - all.len() as u64;
-            let more = if more > 0 {
-                format!(" et {more} de plus")
-            } else {
-                String::new()
-            };
+            let all: Vec<_> = elements.iter().map(|e| e["name"].clone()).collect();
+            let all = names(&all);
             writeln!(
                 out,
-                "  - Éléments de {file} qui passent par ce lien · {}{more}.",
-                names(&all)
+                "  - Éléments de {file} qui passent par ce lien · {all}."
             )
             .unwrap();
         }
         for e in with("may_loop") {
-            writeln!(out, "  - **Risque de recréer une boucle** si {} est déplacé · il dépend de {}. Prévoir une autre solution.", names(&[e]), reasons(&e["through"])).unwrap();
+            let (name, causes) = (names(&[e["name"].clone()]), reasons(&e["through"]));
+            writeln!(out, "  - **Risque de recréer une boucle** si {name} est déplacé · il dépend de {causes}. Prévoir une autre solution.").unwrap();
         }
-        let list = with("unknown");
-        if !list.is_empty() {
-            writeln!(out, "  - Impossible de savoir si le déplacement recréerait une boucle · {}. À vérifier dans le code.", names(&list)).unwrap();
+        let doubtful = list("unknown");
+        if !doubtful.is_empty() {
+            writeln!(out, "  - Impossible de savoir si le déplacement recréerait une boucle · {}. À vérifier dans le code.", names(&doubtful)).unwrap();
         }
-        let (helped, alone): (Vec<_>, Vec<_>) = with("no_loop_found")
-            .into_iter()
-            .partition(|e| e["with"].is_array());
-        if !alone.is_empty() {
-            writeln!(
-                out,
-                "  - Aucune boucle repérée en cas de déplacement · {}.",
-                names(&alone)
-            )
-            .unwrap();
-        }
-        for e in helped {
-            let more =
-                e["with_count"].as_u64().unwrap_or(0) - e["with"].as_array().unwrap().len() as u64;
+        let mut alone = Vec::new();
+        for e in with("no_loop_found") {
+            let Some(helpers) = e["with"].as_array() else {
+                alone.push(e["name"].clone());
+                continue;
+            };
+            let more = e["with_count"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(helpers.len() as u64);
             let more = if more > 0 {
-                format!(" et {more} de plus")
+                format!(" et {more} autres déclarations du même fichier")
             } else {
                 String::new()
             };
+            let (name, helpers) = (names(&[e["name"].clone()]), names(helpers));
             writeln!(
                 out,
-                "  - Aucune boucle repérée si {} est déplacé avec {}{more}.",
-                names(&[e]),
-                reasons(&e["with"])
+                "  - Aucune boucle repérée si {name} est déplacé avec {helpers}{more}."
             )
             .unwrap();
         }
-        let list = with("type_only");
-        if !list.is_empty() {
+        if !alone.is_empty() {
+            let alone = names(&alone);
             writeln!(
                 out,
-                "  - Types sans effet sur la boucle · {}.",
-                names(&list)
+                "  - Aucune boucle repérée en cas de déplacement · {alone}."
+            )
+            .unwrap();
+        }
+        let types = list("type_only");
+        if !types.is_empty() {
+            let types = names(&types);
+            writeln!(out, "  - Types sans effet sur la boucle · {types}.").unwrap();
+        }
+        let hidden = link["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_sub(elements.len() as u64);
+        if hidden > 0 {
+            writeln!(
+                out,
+                "  - Éléments de {file} non détaillés ici · {hidden}. À vérifier dans le code."
             )
             .unwrap();
         }
         if link["unnamed"] != 0 {
             writeln!(out, "  - Usages de {file} dont l’élément n’est pas connu · {}. À vérifier dans le code.", link["unnamed"]).unwrap();
         }
+    }
+    if known.len() > 6 {
+        writeln!(
+            out,
+            "  - Autres liens à couper · {}. Leur détail figure dans `decision.json`.",
+            known.len() - 6
+        )
+        .unwrap();
     }
     if !unknown.is_empty() {
         writeln!(out, "  - Liens à couper dont les éléments ne sont pas connus · {}. Chercher dans le code ce qui passe par ces liens et ce qui recréerait une boucle.", unknown.len()).unwrap();

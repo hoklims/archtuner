@@ -24,8 +24,8 @@ pub(super) struct Token<'a> {
     pub text: &'a str,
     pub quoted: bool,
     pub dynamic: bool,
-    /// Text that JavaScript cannot quote this way: the scan lost its place.
-    pub broken: bool,
+    /// Whether an expression can end here. Only `scan` tells.
+    pub ends: bool,
 }
 
 impl<'a> Token<'a> {
@@ -50,8 +50,6 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
     let slash = !matches!(lang, "python" | "ruby");
     let js = matches!(lang, "javascript" | "typescript");
     let mut v = Vec::<Token>::new();
-    // A comment glued to a word is more likely text, such as an address in JSX.
-    let mut doubt = false;
     while at < s.len() {
         if v.len() >= 200_000 {
             return Err("PORTABLE_TOKEN_LIMIT".into());
@@ -62,9 +60,10 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             at += 1;
             continue;
         }
-        let comment = slash && (s[at..].starts_with(b"//") || s[at..].starts_with(b"/*"));
-        if js && comment && at > 0 {
-            doubt |= s[at - 1].is_ascii_alphanumeric() || s[at - 1] == b':';
+        // Some editors start a file with an invisible mark.
+        if text[at..].starts_with('\u{feff}') {
+            at += '\u{feff}'.len_utf8();
+            continue;
         }
         if (hashes && b == b'#') || (slash && s[at..].starts_with(b"//")) {
             while at < s.len() && s[at] != b'\n' {
@@ -111,7 +110,6 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             let value_start = at;
             let mut dynamic = regex || triple || (b == 0x60 && lang != "go");
             let mut closed = false;
-            let mut broken = false;
             while at < s.len() {
                 if s[at] == b && (!triple || s[at..].starts_with(&[b, b, b])) {
                     closed = true;
@@ -120,8 +118,6 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
                 if s[at] == b'\\' && at + 1 < s.len() {
                     dynamic = true;
                     at += 1
-                } else {
-                    broken |= s[at] == b'\n' && b != 0x60;
                 }
                 if s[at] == b'\n' {
                     line += 1;
@@ -138,7 +134,7 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
                 text: value,
                 quoted: true,
                 dynamic: dynamic || !closed,
-                broken: broken || !closed || doubt,
+                ends: false,
             });
             continue;
         }
@@ -158,11 +154,8 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             text: &text[start..at],
             quoted: false,
             dynamic: false,
-            broken: doubt,
+            ends: false,
         })
-    }
-    if let Some(last) = v.last_mut() {
-        last.broken |= doubt;
     }
     Ok(v)
 }

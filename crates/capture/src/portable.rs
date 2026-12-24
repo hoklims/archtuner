@@ -16,6 +16,7 @@ mod js_config;
 mod lex;
 mod paths;
 mod resolve;
+mod scan;
 #[cfg(test)]
 mod tests;
 
@@ -858,10 +859,11 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         if !matches!(*lang, "javascript" | "typescript") {
             continue;
         }
-        let found = declarations::declarations(text, lang)?;
-        if !found.split {
+        // Type assertions look like elements, so these files cannot hold any.
+        let jsx = !file.ends_with(".ts") && !file.ends_with(".mts") && !file.ends_with(".cts");
+        let Some(found) = declarations::declarations(text, jsx) else {
             continue;
-        }
+        };
         let find = |path: &str, kind| {
             let import = extract::Import {
                 kind,
