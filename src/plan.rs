@@ -96,6 +96,9 @@ fn port_clients(raw: &J, a: &mut Action, port: &str) -> Option<J> {
 /// Largest catalogue explored when proposals are discovered automatically.
 const MAX_DISCOVERED: usize = 512;
 
+/// Longest module that a discovered merge may create, in lines.
+pub const MAX_MERGED_LINES: u64 = 800;
+
 /// Steps allowed for the search once the catalogue is known to be partial.
 /// Below that size the policy alone sets the limit.
 const MAX_SEARCH_WORK: usize = 3_000_000_000;
@@ -118,6 +121,8 @@ struct Omitted {
     unranked: bool,
     /// Generated files that a proposal would have edited.
     generated: Set<String>,
+    /// Pairs whose merge would create a very long module.
+    merges: Set<(String, String)>,
 }
 impl Omitted {
     fn partial(&self) -> bool {
@@ -218,9 +223,17 @@ fn discover(
             let mut batch = proposals(raw, base, c, &index, link, &mut details, &mut skipped);
             batch.retain(|a| filter.accepts(a));
             batch.retain(|a| spares(a, &generated, &mut seen.generated));
+            let found_here = batch.len();
+            batch.retain(|a| a.kind != "merge_modules" || merges_short(a, &index.lines));
+            let long = batch.len() < found_here;
             if out.len() + batch.len() > room {
                 seen.links = list.len() - i;
                 break;
+            }
+            if long {
+                let (a, b) = link;
+                let pair = if a < b { (a, b) } else { (b, a) };
+                seen.merges.insert((pair.0.clone(), pair.1.clone()));
             }
             seen.actions += skipped;
             details.retain(|id, _| batch.iter().any(|a| a.id == *id));
@@ -373,11 +386,32 @@ fn proposals(
     out
 }
 
+/// Lines of each module. An unknown length counts as zero.
+fn lengths(raw: &J) -> Map<&str, u64> {
+    let modules = raw["graph"]["modules"].as_array();
+    modules
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m["id"].as_str()?, m["loc"].as_u64()?)))
+        .collect()
+}
+/// Lines of the module that a merge creates.
+fn merged(action: &Action, lines: &Map<&str, u64>) -> u64 {
+    let parts = action.targets.iter().take(1).chain(&action.retire);
+    parts.fold(0, |sum, id| {
+        sum.saturating_add(lines.get(id.as_str()).copied().unwrap_or(0))
+    })
+}
+fn merges_short(action: &Action, lines: &Map<&str, u64>) -> bool {
+    merged(action, lines) <= MAX_MERGED_LINES
+}
+
 /// Facts read once for all links.
 struct Index<'a> {
     /// Pairs joined by exactly one import.
     single: Set<(&'a str, &'a str)>,
     degree: Map<&'a str, usize>,
+    lines: Map<&'a str, u64>,
     /// Existing paths as an import sees them: no extension, no case.
     names: Set<String>,
 }
@@ -404,6 +438,7 @@ impl<'a> Index<'a> {
         Self {
             single,
             degree,
+            lines: lengths(raw),
             names,
         }
     }
@@ -557,6 +592,7 @@ fn available(
 }
 
 struct Domain<'a> {
+    lines: Map<&'a str, u64>,
     ctx: EvaluationContext<'a>,
     start: Evaluation,
     ops: Vec<Action>,
@@ -701,6 +737,21 @@ impl Problem for Domain<'_> {
             graph = graph.apply(&self.ops[i]).ok_or("bad prefix")?;
         }
         let prior = path.iter().map(|&i| &self.ops[i]).collect::<Vec<_>>();
+        let mut lines = self.lines.clone();
+        // Modules that a discovered merge already made longer.
+        let mut grown = Set::<&String>::new();
+        let discovered = |a: &Action, grown: &Set<&String>| {
+            a.id.starts_with("generated.merge.")
+                || a.kind == "merge_modules"
+                    && a.targets.iter().chain(&a.retire).any(|m| grown.contains(m))
+        };
+        for a in prior.iter().filter(|a| a.kind == "merge_modules") {
+            let total = merged(a, &lines);
+            lines.insert(&a.targets[0], total);
+            if discovered(a, &grown) {
+                grown.insert(&a.targets[0]);
+            }
+        }
         Ok(self
             .ops
             .iter()
@@ -732,6 +783,11 @@ impl Problem for Domain<'_> {
                         .iter()
                         .any(|&j| j > *i && self.ops[j].id.starts_with("generated.share."))
                 {
+                    return false;
+                }
+                // Merges of one plan add up in the module they share. Only those
+                // written by hand may exceed the limit, without discovered ones.
+                if discovered(a, &grown) && !merges_short(a, &lines) {
                     return false;
                 }
                 graph.apply(a).is_some()
@@ -798,6 +854,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         &json!([c.f.domain_id, mode, c.p.depth, c.p.radius, &ops]),
     );
     let d = Domain {
+        lines: lengths(raw),
         ctx,
         start,
         ops,
@@ -958,7 +1015,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
     let (pre, term, why) = d.gate(&d.start, &[]);
     let recommendations = json!({"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
         "cut_bp":c.p.cut_bp,"lambda_bp":c.p.lambda_bp,"tail_bp":c.p.tail_bp,
-        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"omitted_unranked":omitted.unranked,"generated_targets":omitted.generated.len(),
+        "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"omitted_unranked":omitted.unranked,"generated_targets":omitted.generated.len(),"oversized_merges":omitted.merges.len(),
         "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
             "cycle_modules":d.start.details["geometry"]["cycle_modules"],"admissible":pre==Check::Pass&&term==Check::Pass,"blockers":why},
         "options":options,"excluded":projections.excluded});

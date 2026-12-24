@@ -366,3 +366,132 @@ fn shared_modules_avoid_generated_and_existing_files() {
         );
     }
 }
+
+#[test]
+fn large_modules_are_never_merged() {
+    // Two files that import each other, with the given numbers of lines.
+    let pair = |a: usize, b: usize| {
+        let text = |other: &str, lines: usize| {
+            let rest = "// line\n".repeat(lines - 1);
+            format!("import './{other}';\n{rest}")
+        };
+        advise(&[("a.ts".into(), text("b", a)), ("b.ts".into(), text("a", b))])
+    };
+    let merges = |report: &Value| {
+        let list = actions(report);
+        list.iter().filter(|a| a["kind"] == "merge_modules").count()
+    };
+    let (report, _, text) = pair(400, 400);
+    assert!(merges(&report) > 0, "{report}");
+    assert_eq!(report["oversized_merges"], 0);
+    assert!(!text.contains("800 lignes"));
+
+    let (report, _, text) = pair(400, 401);
+    assert_eq!(merges(&report), 0, "{report}");
+    // Both directions concern the same two files.
+    assert_eq!(report["oversized_merges"], 1);
+    assert!(text.contains("1 regroupement") && text.contains("800 lignes"));
+    // Other kinds of advice remain.
+    assert!(
+        actions(&report)
+            .iter()
+            .any(|a| a["kind"] == "introduce_port")
+    );
+}
+
+#[test]
+fn merges_of_one_plan_share_the_limit() {
+    let star = |lines: usize| {
+        let rest = "// line\n".repeat(lines - 1);
+        let side = format!("import './hub';\n{rest}");
+        let hub = "import './s1';\nimport './s2';\n".to_owned();
+        advise(&[
+            ("hub.ts".into(), hub),
+            ("s1.ts".into(), side.clone()),
+            ("s2.ts".into(), side),
+        ])
+        .0
+    };
+    let most = |report: &Value| {
+        let options = report["options"].as_array().unwrap();
+        let merges = |o: &Value| {
+            let list = o["actions"].as_array().unwrap();
+            list.iter().filter(|a| a["kind"] == "merge_modules").count()
+        };
+        options.iter().map(merges).max().unwrap()
+    };
+    assert_eq!(most(&star(300)), 2);
+    // Each merge alone stays under the limit.
+    let report = star(700);
+    assert_eq!(report["oversized_merges"], 0);
+    assert!(most(&report) < 2, "{report}");
+}
+
+#[test]
+fn handwritten_merges_have_no_length_limit() {
+    let mut raw = dense(&names("m", 2), "ts");
+    // Any length is valid in an imported graph.
+    for module in raw["graph"]["modules"].as_array_mut().unwrap() {
+        module["loc"] = json!(1u64 << 63);
+    }
+    let mut c = Config::load(None, None, None).unwrap();
+    let merges = |c: &Config| {
+        let r = plan::compute(c, &raw, 10, "maintenance", 50, true).unwrap();
+        let list = r["proof"]["catalogue"].as_array().unwrap().clone();
+        let n = list.iter().filter(|a| a["kind"] == "merge_modules").count();
+        let kept = r["proof"]["pareto"].to_string().contains("by_hand");
+        (n, kept, r["recommendations"]["oversized_merges"].clone())
+    };
+    assert_eq!(merges(&c), (0, false, json!(1)));
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    c.cat.actions.push(arch_engine::model::Action {
+        id: "by_hand".into(),
+        kind: "merge_modules".into(),
+        subject: "m00".into(),
+        targets: vec!["m01".into()],
+        files: vec!["src/m00.ts".into(), "src/m01.ts".into()],
+        remove_edges: vec![pair("m00", "m01"), pair("m01", "m00")],
+        retire: vec!["m00".into()],
+        cost_min: 1,
+        ..Default::default()
+    });
+    assert_eq!(merges(&c), (1, true, json!(1)));
+}
+
+#[test]
+fn a_discovered_merge_never_joins_a_long_handwritten_one() {
+    let mut raw = dense(&names("m", 3), "ts");
+    // `m00` is the hub. The other two modules do not know each other.
+    let edges = raw["graph"]["edges"].as_array_mut().unwrap();
+    edges.retain(|e| e["from"] == "m00" || e["to"] == "m00");
+    for (i, lines) in [10, 400, 780].into_iter().enumerate() {
+        raw["graph"]["modules"][i]["loc"] = json!(lines);
+    }
+    let mut c = Config::load(None, None, None).unwrap();
+    c.p.operators = vec!["merge_modules".into()];
+    c.p.minimum_gain_min = 0;
+    c.cat.discovery_cost_min = 10;
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    c.cat.actions.push(arch_engine::model::Action {
+        id: "by_hand".into(),
+        kind: "merge_modules".into(),
+        subject: "m02".into(),
+        targets: vec!["m00".into()],
+        files: vec!["src/m00.ts".into(), "src/m02.ts".into()],
+        remove_edges: vec![pair("m00", "m02"), pair("m02", "m00")],
+        retire: vec!["m02".into()],
+        cost_min: 10,
+        ..Default::default()
+    });
+    let longest = |raw: &Value| {
+        let r = plan::compute(&c, raw, 10, "maintenance", 500, true).unwrap();
+        let front = r["proof"]["pareto"].as_array().unwrap().clone();
+        let by_hand = |p: &&Value| p["actions"].to_string().contains("by_hand");
+        let plans = front.iter().filter(by_hand);
+        plans.map(|p| p["actions"].as_array().unwrap().len()).max()
+    };
+    // Alone it gives 790 lines, with the discovered merge 1190, in any order.
+    assert_eq!(longest(&raw), Some(1));
+    raw["graph"]["modules"][2]["loc"] = json!(300);
+    assert_eq!(longest(&raw), Some(2));
+}
