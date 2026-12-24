@@ -1012,6 +1012,8 @@ fn only_the_moved_declarations_transfer_their_links() {
             .contains(&json!(["service", "data"]))
     );
     assert_eq!(o["steps"][0]["projection"]["mode"], "declarations");
+    // The projection already names what moves.
+    assert!(o["steps"][0].get("crossing").is_none());
     assert_eq!(a["reviewed"], false);
 }
 

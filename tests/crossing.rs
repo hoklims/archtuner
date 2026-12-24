@@ -19,6 +19,9 @@ fn project(files: &[(&str, &str)]) -> TempDir {
 
 /// Plan one written step that moves names from `b` to a new module.
 fn plan_cut(raw: &Value, a: &str, b: &str) -> Value {
+    plan_step(raw, a, b, |_| ())
+}
+fn plan_step(raw: &Value, a: &str, b: &str, change: impl FnOnce(&mut Action)) -> Value {
     let id = |file: &str| {
         raw["graph"]["fileModules"][file]
             .as_str()
@@ -29,7 +32,7 @@ fn plan_cut(raw: &Value, a: &str, b: &str) -> Value {
     let (from, to) = (id(a), id(b));
     let mut c = Config::load(None, None, None).unwrap();
     c.cat.discover = false;
-    c.cat.actions.push(Action {
+    let mut action = Action {
         id: "cut".into(),
         kind: "introduce_port".into(),
         subject: to.clone(),
@@ -39,7 +42,9 @@ fn plan_cut(raw: &Value, a: &str, b: &str) -> Value {
         remove_edges: vec![pair(&from, &to)],
         add_edges: vec![pair(&from, "port"), pair(&to, "port")],
         ..Default::default()
-    });
+    };
+    change(&mut action);
+    c.cat.actions.push(action);
     plan::compute(&c, raw, 10, "maintenance", 50, true).unwrap()
 }
 fn cut(files: &[(&str, &str)], a: &str, b: &str) -> Value {
@@ -329,6 +334,7 @@ fn neighbours_and_types_are_not_a_risk() {
         "export const e = (o) => o.a + o?.a;",
         "export const e = { a: 1 };",
         "import { useState } from 'react';\nimport { kit } from '@scope/kit/sub';\nimport fs from 'node:fs';\nexport const e = () => kit(useState, fs);",
+        "import path from 'path';\nimport { readFile } from 'fs/promises';\nexport const e = () => readFile(path);",
         "import './b.css';\nimport icon from './icon.svg?raw';\nexport const e = icon;",
         "import type { T } from './a';\nexport const e = (x: T) => x;",
         "export const e = 1\nexport const f = () => a()",
@@ -339,6 +345,7 @@ fn neighbours_and_types_are_not_a_risk() {
         "const d = 1, f = a;\nexport const e = 2;",
         "import type { T } from './gone';\nexport const e = (x: T) => x;",
         "import type { e } from './a';\nexport { e };",
+        "export type { e } from './a';",
         "export const e = () => 1;\ne.displayName = 'e';",
         "/* a() */ export const e = 'a'; // a()",
     ] {
@@ -357,6 +364,8 @@ fn missing_facts_are_reported_and_never_assumed() {
         "import { x } from 'components/x';\nexport const e = () => x();",
         "import { x } from './gone';\nexport const e = () => x();",
         "export { e } from './gone';",
+        "import { other as o } from './b';\nexport const e = () => o();",
+        "export function e(x) { return import(x); }\nexport namespace e { export const y = 1; }",
         "export const e = (name) => import(name);",
         "export const e = () => import.meta.glob('./*.ts');",
         "export const e = () => require.context('./');",
@@ -448,6 +457,19 @@ fn names_that_are_only_types_are_set_apart() {
         "U type_only",
     ];
     assert_eq!(names("{}"), expected);
+    // The same name taken twice, as a type and as a value.
+    let files = [
+        (
+            "a.ts",
+            "import { type f as F, f as g, f as h, type f as G } from './b';\n",
+        ),
+        ("b.ts", b),
+    ];
+    let link = cut(&files, "a.ts", "b.ts");
+    assert_eq!(
+        link["elements"],
+        json!([{"name":"f","status":"no_loop_found"}])
+    );
     // Here the import of `T` survives.
     let kept = names(r#"{"compilerOptions":{"verbatimModuleSyntax":true}}"#);
     let expected = [
@@ -519,4 +541,131 @@ fn names_never_change_the_advice() {
     let ((named, a, x), (none, b, y)) = (advice(&raw), advice(&bare));
     assert!(named > 0 && none == 0);
     assert_eq!((a, x), (b, y));
+}
+
+#[test]
+fn the_new_place_decides() {
+    let files = [
+        (
+            "a.ts",
+            "import { e, f } from './b';\nexport const a = () => e(f);\n",
+        ),
+        (
+            "b.ts",
+            "import { a } from './a';\nimport { c } from './c';\nexport const e = () => a();\nexport const f = () => c();\n",
+        ),
+        (
+            "c.ts",
+            "import { a } from './a';\nexport const c = () => a();\n",
+        ),
+    ];
+    let raw = arch_capture::capture(project(&files).path()).unwrap();
+    let names = |change: fn(&mut Action)| {
+        let report = plan_step(&raw, "a.ts", "b.ts", change);
+        let link = &report["recommendations"]["options"][0]["steps"][0]["crossing"][0];
+        let list = link["elements"].as_array().unwrap().clone();
+        let show = |e: &Value| format!("{} {}", e["name"], e["status"]).replace('"', "");
+        list.iter().map(show).collect::<Vec<_>>()
+    };
+    assert_eq!(names(|_| ()), ["e may_loop", "f may_loop"]);
+    // Moved next to the code that uses them, `e` finds `a` there.
+    let beside = |a: &mut Action| {
+        a.kind = "move_symbol".into();
+        a.create.clear();
+        a.add_edges.clear();
+    };
+    assert_eq!(names(beside), ["f may_loop", "e no_loop_found"]);
+    // Two new modules: nothing says which one receives a name.
+    let two = |a: &mut Action| {
+        a.files.push("other.ts".into());
+        a.create.insert("other".into(), "other.ts".into());
+    };
+    assert_eq!(names(two), ["e unknown", "f unknown"]);
+    // No new module, but another link: the place is not known either.
+    let elsewhere = |a: &mut Action| {
+        a.kind = "move_symbol".into();
+        a.create.clear();
+        a.add_edges = vec![(a.remove_edges[0].1.clone(), a.remove_edges[0].1.clone())];
+    };
+    assert_eq!(names(elsewhere), ["e unknown", "f unknown"]);
+}
+
+#[test]
+fn long_lists_are_shortened_and_say_so() {
+    let many = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let hub = many(10, &|i| format!("export const n{i} = 1;\n"))
+        + &many(15, &|i| format!("const h{i:02} = 1;\n"))
+        + "export const e = () => ["
+        + &many(15, &|i| format!("h{i:02},"))
+        + "];\n"
+        + &many(8, &|i| format!("import './c{i}';\n"));
+    let names = many(10, &|i| format!("n{i}, "));
+    let mut files = vec![("hub.ts".to_owned(), hub)];
+    for i in 0..8 {
+        let text = format!("import {{ {names} e }} from './hub';\n");
+        files.push((format!("c{i}.ts"), text));
+    }
+    let list: Vec<_> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let dir = project(&list);
+    let raw = arch_capture::capture(dir.path()).unwrap();
+    let id = |file: &str| {
+        raw["graph"]["fileModules"][file]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let clients: Vec<_> = (0..8).map(|i| id(&format!("c{i}.ts"))).collect();
+    let mut links: Vec<_> = clients.iter().map(|c| json!([c, "shared"])).collect();
+    links.push(json!([id("hub.ts"), "shared"]));
+    let mut touched: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
+    touched.push("shared.ts".into());
+    let catalog = json!({"discover":false,"actions":[{
+        "id":"cut","kind":"split_module","subject":id("hub.ts"),"targets":["shared"],
+        "files":touched,"create":{"shared":"shared.ts"},
+        "remove_edges":clients.iter().map(|c| json!([c, id("hub.ts")])).collect::<Vec<_>>(),
+        "add_edges":links}]});
+    let out = tempdir().unwrap();
+    fs::write(out.path().join("catalog.json"), catalog.to_string()).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_archtuner"))
+        .current_dir(out.path())
+        .args([
+            "optimize",
+            "--catalog",
+            "catalog.json",
+            "--state",
+            "state",
+            "--out",
+            "report",
+        ])
+        .arg("--root")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let read = |name: &str| fs::read_to_string(out.path().join("report").join(name)).unwrap();
+    let report: Value = serde_json::from_str(&read("decision.json")).unwrap();
+    let found = &report["recommendations"]["options"][0]["steps"][0]["crossing"];
+    assert!(found.is_array(), "{report}");
+    let shown = |i: usize| found[i]["elements"].as_array().unwrap().len();
+    assert_eq!([shown(0), shown(3), shown(4)], [11, 7, 0]);
+    assert_eq!(found[4]["count"], 11);
+    let e = &found[0]["elements"][0];
+    assert_eq!((&e["name"], &e["with_count"]), (&json!("e"), &json!(15)));
+    assert_eq!(e["with"].as_array().unwrap().len(), 12);
+    let text = read("recommendations.md");
+    for expected in [
+        "`h11` et 3 autres déclarations du même fichier.",
+        "Éléments de <code>hub.ts</code> non détaillés ici · 4.",
+        "Éléments de <code>hub.ts</code> non détaillés ici · 11.",
+        "Autres liens à couper · 2.",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
 }

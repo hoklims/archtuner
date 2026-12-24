@@ -1337,6 +1337,10 @@ fn portable_declarations_stay_small() {
     // One long name would be copied for each of the others.
     let long = format!("export const {{ {}, {list} }} = 1;", "x".repeat(300));
     assert!(declarations(&long, false).is_none());
+    let long = format!("const {{ {}, {list} }} = <{}/>;", "n", "X".repeat(300));
+    assert!(declarations(&long, true).is_none());
+    let nested = format!("f({}{})", "var{".repeat(40_000), "}".repeat(40_000));
+    declarations(&nested, false).unwrap();
     let decorated = format!("@a\n{}", "type\n".repeat(150_000));
     declarations(&decorated, false).unwrap();
 

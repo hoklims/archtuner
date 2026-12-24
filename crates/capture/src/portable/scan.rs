@@ -46,6 +46,8 @@ struct Scan<'a> {
     at: usize,
     line: usize,
     jsx: bool,
+    /// Whether a word is too long to be a name.
+    long: bool,
     out: Vec<Token<'a>>,
     stack: Vec<Mode>,
 }
@@ -65,6 +67,7 @@ impl<'a> Scan<'a> {
     }
 
     fn push(&mut self, n: usize, ends: bool) {
+        self.long |= n > MAX_NAME;
         self.out.push(Token {
             line: self.line,
             text: &self.rest()[..n],
@@ -256,9 +259,6 @@ impl<'a> Scan<'a> {
             }
             c if part(c) => {
                 let word = self.word();
-                if word.len() > MAX_NAME {
-                    return None;
-                }
                 let member = last.is_some_and(|t| t.word() == ".");
                 self.push(word.len(), member || !opens(word));
             }
@@ -343,6 +343,7 @@ pub(super) fn scan(text: &str, jsx: bool) -> Option<Vec<Token<'_>>> {
         at: 0,
         line: 1,
         jsx,
+        long: false,
         out: Vec::new(),
         stack: Vec::new(),
     };
@@ -350,10 +351,10 @@ pub(super) fn scan(text: &str, jsx: bool) -> Option<Vec<Token<'_>>> {
         scan.skip(text.find('\n').unwrap_or(text.len()));
     }
     while let Some(c) = scan.peek() {
-        if scan.out.len() > MAX_TOKENS {
+        if scan.long || scan.out.len() > MAX_TOKENS {
             return None;
         }
         scan.step(c)?;
     }
-    scan.stack.is_empty().then_some(scan.out)
+    (scan.stack.is_empty() && !scan.long).then_some(scan.out)
 }

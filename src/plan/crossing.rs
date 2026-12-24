@@ -226,3 +226,16 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
     }
     J::Array(links)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exhausted_budget_is_never_sure() {
+        let data = json!({"items":{"a":{"uses":["b"]},"b":{"uses":[]}}});
+        let sure = |mut room| Facts::new(&data).trace("a", &mut room).sure;
+        assert!(sure(3));
+        assert!(!sure(2));
+    }
+}

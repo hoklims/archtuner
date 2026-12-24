@@ -191,9 +191,10 @@ fn closing(v: &[Token], from: usize) -> usize {
     v.len()
 }
 
-/// Names declared by `const`, `let` or `var`, starting after the keyword. The
-/// commas of a type can add names that do not exist, which does no harm.
-fn variables<'a>(v: &[Token<'a>], from: usize, to: usize) -> Vec<&'a str> {
+/// Names declared by `const`, `let` or `var`, starting after the keyword, and
+/// where they end. The commas of a type can add names that do not exist, which
+/// does no harm.
+fn variables<'a>(v: &[Token<'a>], from: usize, to: usize) -> (Vec<&'a str>, usize) {
     let mut names = Vec::new();
     let mut depth = 0usize;
     let mut i = from;
@@ -221,7 +222,7 @@ fn variables<'a>(v: &[Token<'a>], from: usize, to: usize) -> Vec<&'a str> {
         }
         i += 1;
     }
-    names
+    (names, i)
 }
 
 impl<'a> Declarations<'a> {
@@ -263,9 +264,15 @@ impl<'a> Declarations<'a> {
 
     /// `var` in a block still declares a name for the whole file.
     fn hoist(&mut self, v: &[Token<'a>], from: usize, to: usize) {
-        for i in (from..to).filter(|i| word(v, *i) == "var") {
-            for name in variables(v, i + 1, to) {
-                self.items.entry(name).or_default().opaque = true;
+        let mut i = from;
+        while i < to {
+            i += 1;
+            if word(v, i - 1) == "var" {
+                let (names, end) = variables(v, i, to);
+                for name in names {
+                    self.items.entry(name).or_default().opaque = true;
+                }
+                i = end;
             }
         }
     }
@@ -388,7 +395,7 @@ impl<'a> Declarations<'a> {
             // The statement holds nothing else.
             _ if i >= to => vec![],
             w @ ("const" | "let" | "var") => {
-                let names = variables(v, i + 1, to);
+                let (names, _) = variables(v, i + 1, to);
                 // Other code can assign it, and then has to move too.
                 if let Some(first) = names.first().filter(|_| w != "const") {
                     self.items.entry(first).or_default().opaque = true;
