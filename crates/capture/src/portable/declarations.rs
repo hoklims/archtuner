@@ -107,6 +107,13 @@ fn starts(v: &[Token], from: usize, i: usize) -> bool {
     let types = word(v, from) == "type"
         || matches!(word(v, from), "export" | "declare") && word(v, from + 1) == "type";
     let ends = previous.ends || previous.word() == ">" && (declares || types);
+    // An expression would go on with `(` or `[`. These hold none at their end.
+    let clause = word(v, from) == "declare"
+        || word(v, from) == "import" && !matches!(word(v, from + 1), "(" | ".")
+        || word(v, from) == "export" && matches!(word(v, from + 1), "{" | "*");
+    if (types || clause) && matches!(this.word(), "(" | "[") {
+        return ends && line;
+    }
     // `void` ends a type, or waits for a value.
     if previous.word() == "void" && !declares && !types && !matches!(before, "." | ":") {
         return false;

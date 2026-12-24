@@ -332,6 +332,27 @@ fn a_dependency_that_leads_back_is_a_risk() {
         ),
         ("export const e = () => void\n  a();", vec![], "a.ts"),
         (
+            "const e = () => 1; export { e }\n(e as any).run = a;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "import './c.css'\nexport const e = () => 1;\nimport './d.css'\n[e][0].run = a;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = () => 1;\ntype T = string\n(e as any).run = a;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = () => 1;\ndeclare const t: string\n(e as any).run = a;",
+            vec![],
+            "a.ts",
+        ),
+        ("export const e = (() => 1)\n(a);", vec![], "a.ts"),
+        (
             "export function e(): {} extends X ? Y : Z { return a(); }",
             vec![],
             "a.ts",
@@ -510,7 +531,7 @@ fn missing_facts_are_reported_and_never_assumed() {
         "export const e = (x) => x of /[//]/.test(a());",
         "export function* e() { yield <p>it's {a()} it's</p>; }",
         "export const e = () => 1;\nconst x = it's a() it's;",
-        "export const e = (x) => (x) /[//]/.test(a());",
+        "export const e = async (x) => { await /[/*]/.test(x); a(); // */ ]\n};",
         "export const e = (x) => x as Array<T> / a() / 2;",
         "export const e = () => 1;\nconst x = 'open;\n// '",
         "export const e = () => 1;\nconst x = (1;",

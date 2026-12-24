@@ -137,13 +137,15 @@ impl<'a> Scan<'a> {
         &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())]
     }
 
-    /// Whether this division could open a regular expression that holds a quote,
-    /// and so hide code when read as a division.
+    /// Whether this division could open a regular expression that holds a quote
+    /// or a comment mark, and so hide code when read as a division.
     fn hides(&self) -> bool {
         let rest = &self.rest()[1..];
         let end = rest.find(|c| c == '/' || newline(c)).unwrap_or(rest.len());
         let (inside, after) = rest.split_at(end);
-        after.starts_with('/') && inside.contains(['\'', '"', '`'])
+        after.starts_with('/')
+            && (inside.contains(['\'', '"', '`'])
+                || inside.contains('[') && matches!(after.as_bytes().get(1), Some(b'/' | b'*')))
     }
 
     fn comment(&mut self) -> Option<bool> {
