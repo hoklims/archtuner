@@ -1,5 +1,5 @@
 //! Projection des manifestes locaux. Aucun appel à Cargo ou à un script du dépôt.
-use super::{Map, Set};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use toml::{Table, Value};
 
 #[derive(Default)]
