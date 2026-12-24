@@ -66,13 +66,221 @@ fn runtime_or_doubtful_links_still_close_a_cycle() {
         // A default import whose local name is `type`.
         "import type from './b';",
         "import type, { b } from './b';",
-        // Whether this statement survives compilation depends on the settings.
+        // Without a tsconfig.json, nothing says that this statement disappears.
         "import { type B } from './b';",
         // One runtime import is enough.
         "import type { B } from './b';\nimport { b } from './b';",
     ] {
         assert_eq!(cycles(back), 2, "{back}");
     }
+}
+
+/// Modules in cycles when `a.ts` runs `back` and `b.ts` imports it for real.
+fn cycles_in(back: &str, configs: &[(&str, &str)]) -> Value {
+    let mut files = vec![("src/a.ts", back), ("src/b.ts", "import { a } from './a';")];
+    files.extend_from_slice(configs);
+    let v = scan(&files);
+    assert_eq!(v["edges"], 2, "both links stay visible: {back} {configs:?}");
+    v["cycle_modules"].clone()
+}
+
+const INLINE: &str = "import { type B } from './b';";
+const KEEP: &str = r#"{"compilerOptions":{"verbatimModuleSyntax":true}}"#;
+
+#[test]
+fn inline_type_imports_disappear_when_the_settings_say_so() {
+    let plain = [("tsconfig.json", "{}")];
+    for back in [
+        INLINE,
+        "import { type B, type C as D, } from './b';",
+        "import {\n  type B, // note\n  type C,\n} from './b';",
+        // A type named `as`, then the same type renamed.
+        "import { type as } from './b';",
+        "import { type as as x } from './b';",
+        r#"import { type "a-b" as x } from './b';"#,
+    ] {
+        assert_eq!(cycles_in(back, &plain), 0, "{back}");
+    }
+    for back in [
+        "import { type B, c } from './b';",
+        "import { c, type B } from './b';",
+        "import d, { type B } from './b';",
+        "import {} from './b';",
+        // Values named `type` or `as`.
+        "import { type } from './b';",
+        "import { type, type B } from './b';",
+        "import { type as x } from './b';",
+        "import { type as as } from './b';",
+        // Bundlers disagree on this one.
+        "export { type B } from './b';",
+        "import { type B } from './b';\nimport './b';",
+    ] {
+        assert_eq!(cycles_in(back, &plain), 2, "{back}");
+    }
+    // Plain JavaScript has no such syntax.
+    let v = scan(&[
+        ("tsconfig.json", "{}"),
+        ("a.js", INLINE),
+        ("b.js", "import './a';"),
+    ]);
+    assert_eq!(v["cycle_modules"], 2);
+}
+
+#[test]
+fn inline_type_imports_follow_the_effective_settings() {
+    let off = r#"{"extends":"./base.json","compilerOptions":{"verbatimModuleSyntax":false}}"#;
+    let folder = r#"{"files":[],"references":[{"path":"./config"}]}"#;
+    let gone: &[&[(&str, &str)]] = &[
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"isolatedModules":true}}"#,
+        )],
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"importsNotUsedAsValues":"remove"}}"#,
+        )],
+        &[
+            ("tsconfig.json", r#"{"extends":"./base.json"}"#),
+            ("base.json", "{}"),
+        ],
+        // The closest value wins.
+        &[("tsconfig.json", off), ("base.json", KEEP)],
+        &[("tsconfig.json", KEEP), ("src/tsconfig.json", "{}")],
+        &[("tsconfig.json", folder), ("config/tsconfig.json", "{}")],
+        // References can form a loop.
+        &[
+            (
+                "src/tsconfig.json",
+                r#"{"references":[{"path":"../other"}]}"#,
+            ),
+            (
+                "other/tsconfig.json",
+                r#"{"references":[{"path":"../src"}]}"#,
+            ),
+        ],
+    ];
+    for configs in gone {
+        assert_eq!(cycles_in(INLINE, configs), 0, "{configs:?}");
+    }
+    let app = r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#;
+    let far = r#"{"files":[],"references":[{"path":"./config/app.json"}]}"#;
+    let file = r#"{"files":[],"references":[{"path":"./config/tsconfig.json"}]}"#;
+    let base = r#"{"extends":"./base"}"#;
+    let large = format!("{{}}{}", " ".repeat(512 * 1024));
+    let kept: &[&[(&str, &str)]] = &[
+        &[("tsconfig.json", KEEP)],
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"preserveValueImports":true}}"#,
+        )],
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"importsNotUsedAsValues":"error"}}"#,
+        )],
+        &[
+            ("tsconfig.json", r#"{"extends":"./base.json"}"#),
+            ("base.json", KEEP),
+        ],
+        // Settings that cannot be read leave a doubt.
+        &[("tsconfig.json", r#"{"extends":"@acme/tsconfig"}"#)],
+        &[("tsconfig.json", r#"{"extends":"./missing.json"}"#)],
+        &[("tsconfig.json", "{}"), ("src/tsconfig.json", "{ broken")],
+        &[("tsconfig.json", "{}"), ("src/tsconfig.json", &large)],
+        &[("jsconfig.json", "{}")],
+        // The application settings often live beside an empty tsconfig.json.
+        &[("tsconfig.json", app), ("tsconfig.app.json", KEEP)],
+        &[("tsconfig.json", "{}"), ("tsconfig.app.json", KEEP)],
+        &[("tsconfig.json", "{}"), ("tsconfig.app.json", "{ broken")],
+        &[("tsconfig.json", far)],
+        // A reference can describe this code from another folder.
+        &[("tsconfig.json", folder), ("config/tsconfig.json", KEEP)],
+        &[("tsconfig.json", file), ("config/tsconfig.json", KEEP)],
+        &[("tsconfig.json", folder)],
+        &[
+            ("tsconfig.json", folder),
+            (
+                "config/tsconfig.json",
+                r#"{"references":[{"path":"./tsconfig.web.json"}]}"#,
+            ),
+            ("config/tsconfig.web.json", KEEP),
+        ],
+        &[("tsconfig.json", r#"{"references":[{"path":"../outside"}]}"#)],
+        // The doubt comes from further up.
+        &[
+            ("tsconfig.json", base),
+            ("base.json", r#"{"extends":"@acme/x"}"#),
+        ],
+        &[
+            ("tsconfig.json", base),
+            ("base.json", r#"{"extends":"./tsconfig.json"}"#),
+        ],
+        &[("tsconfig.json", base), ("base/tsconfig.json", "{}")],
+        // The last entry wins.
+        &[
+            ("tsconfig.json", r#"{"extends":["./x.json","./y.json"]}"#),
+            (
+                "x.json",
+                r#"{"compilerOptions":{"verbatimModuleSyntax":false}}"#,
+            ),
+            ("y.json", KEEP),
+        ],
+    ];
+    for configs in kept {
+        let names: Vec<_> = configs.iter().map(|c| c.0).collect();
+        assert_eq!(cycles_in(INLINE, configs), 2, "{names:?}");
+    }
+}
+
+#[test]
+fn excluded_settings_leave_a_doubt() {
+    let mut policy: Value =
+        serde_json::from_str(include_str!("../examples/default-policy.json")).unwrap();
+    for (excluded, settings) in [
+        ("src/tsconfig.json", "src/tsconfig.json"),
+        ("**/tsconfig.app.json", "tsconfig.app.json"),
+    ] {
+        policy["exclude_paths"] = json!([excluded]);
+        let configs = [
+            ("tsconfig.json", "{}"),
+            (settings, KEEP),
+            (".archtuner/policy.json", &policy.to_string()),
+        ];
+        assert_eq!(cycles_in(INLINE, &configs), 2, "{excluded}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_settings_leave_a_doubt() {
+    let dir = project(&[
+        ("tsconfig.json", "{}"),
+        ("keep.json", KEEP),
+        ("src/a.ts", INLINE),
+        ("src/b.ts", "import './a';"),
+    ]);
+    std::os::unix::fs::symlink("../keep.json", dir.path().join("src/tsconfig.json")).unwrap();
+    let out = archtuner(dir.path(), &["scan", ".", "--json"]);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["cycle_modules"], 2);
+}
+
+#[test]
+fn diff_reports_settings_that_bring_a_link_back() {
+    let dir = project(&[
+        ("tsconfig.json", "{}"),
+        ("a.ts", INLINE),
+        ("b.ts", "import './a';"),
+    ]);
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    write(root, "tsconfig.json", KEEP);
+    git(root, &["commit", "-qam", "head"]);
+    let out = archtuner(root, &["diff", "HEAD~1", "HEAD", "--json"]);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["status"], "regression");
+    assert_eq!(v["cycles"]["added"], json!([["a.ts", "b.ts"]]));
 }
 
 #[test]

@@ -311,11 +311,22 @@ struct Inventory {
     sources: Map<String, (Lang, String)>,
     go_roots: Map<String, String>,
     json_configs: Map<String, String>,
+    /// Settings files found but not read, such as links or very large files.
+    unread_configs: Set<String>,
     excludes: Vec<String>,
     tests: Set<String>,
     names: Set<String>,
     skipped: usize,
     bytes: u64,
+}
+
+fn relative_name(root: &Path, path: &Path) -> Result<String, String> {
+    Ok(path
+        .strip_prefix(root)
+        .map_err(|_| "PORTABLE_OUTSIDE_ROOT")?
+        .to_str()
+        .ok_or("PORTABLE_NON_UTF8_PATH")?
+        .replace('\\', "/"))
 }
 
 /// Whether a relative path, or a folder above it, matches an exclusion.
@@ -385,17 +396,18 @@ impl Inventory {
             let meta = fs::symlink_metadata(&path).map_err(|_| "PORTABLE_UNREADABLE_METADATA")?;
             if linked(&meta) {
                 self.skipped += 1;
+                if is_extends_root(&name) {
+                    self.unread_configs.insert(relative_name(root, &path)?);
+                }
                 continue;
             }
             if !self.excludes.is_empty() {
-                let rel_check = path
-                    .strip_prefix(root)
-                    .map_err(|_| "PORTABLE_OUTSIDE_ROOT")?
-                    .to_str()
-                    .ok_or("PORTABLE_NON_UTF8_PATH")?
-                    .replace('\\', "/");
+                let rel_check = relative_name(root, &path)?;
                 if path_excluded(&rel_check, &self.excludes) {
                     self.skipped += 1;
+                    if is_extends_root(&name) {
+                        self.unread_configs.insert(rel_check);
+                    }
                     continue;
                 }
             }
@@ -404,15 +416,14 @@ impl Inventory {
                 continue;
             }
             let lang = language(&name);
+            if is_extends_root(&name) {
+                // Removed below once its text is known.
+                self.unread_configs.insert(relative_name(root, &path)?);
+            }
             if !meta.is_file() || (lang.is_none() && !manifest(&name)) {
                 continue;
             }
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|_| "PORTABLE_OUTSIDE_ROOT")?
-                .to_str()
-                .ok_or("PORTABLE_NON_UTF8_PATH")?
-                .replace('\\', "/");
+            let relative = relative_name(root, &path)?;
             if !self.names.insert(relative.to_lowercase()) {
                 return Err("PORTABLE_CASE_COLLISION".into());
             }
@@ -454,6 +465,7 @@ impl Inventory {
             } else if is_js_config_manifest(&name) && data.len() <= MAX_CONFIG_FILE {
                 if let Ok(txt) = std::str::from_utf8(&data) {
                     self.json_configs.insert(relative.clone(), txt.to_owned());
+                    self.unread_configs.remove(&relative);
                 }
             }
             if let Some(lang) = lang {
@@ -630,7 +642,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         });
     }
 
-    let js_resolver = js_config::JsResolver::build(&inv.json_configs);
+    let js_resolver = js_config::JsResolver::build(&inv.json_configs, &inv.unread_configs);
     let mut mapping = Map::new();
     let mut ids = Set::new();
     let mut languages = Map::<Lang, usize>::new();
@@ -661,7 +673,8 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                     resolved += 1;
                     let edge = links.entry((file.as_str(), target)).or_default();
                     edge.count += 1;
-                    let type_only = import.kind == "type";
+                    let type_only = import.kind == "type"
+                        || import.inline_types && js_resolver.drops_inline_types(file);
                     // Always keep the line of one import that exists at runtime.
                     if !type_only
                         && edge.type_only >= MAX_EVIDENCE
