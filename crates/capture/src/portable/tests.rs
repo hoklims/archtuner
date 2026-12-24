@@ -1281,10 +1281,11 @@ fn portable_describes_only_files_of_a_runtime_cycle() {
     ]);
     let v = tree.read();
     let id = |file: &str| v["graph"]["fileModules"][file].as_str().unwrap().to_owned();
-    let described: Vec<_> = v["declarations"].as_object().unwrap().keys().collect();
+    let modules = &v["declarations"]["modules"];
+    let described: Vec<_> = modules.as_object().unwrap().keys().collect();
     assert_eq!(described, [&id("a.ts"), &id("b.ts")]);
     assert_eq!(
-        v["declarations"][id("b.ts")],
+        modules[id("b.ts")],
         json!({
             "imports":[{"to":id("a.ts"),"symbol":"a","local":"a"}],
             "items":{"b":{"uses":["a"],"paths":{},"opaque":false}},
@@ -1334,6 +1335,9 @@ fn portable_declarations_stay_small() {
     let uses: usize = found.items.values().map(|i| i.uses.len()).sum();
     assert_eq!(found.items.len(), names.len());
     assert!(uses < 3 * names.len(), "{uses}");
+    // One long name would be copied for each of the others.
+    let long = format!("export const {{ {}, {list} }} = 1;", "x".repeat(300));
+    assert!(!declarations(&long, "typescript").unwrap().split);
     let decorated = format!("@a\n{}", "type\n".repeat(150_000));
     declarations(&decorated, "typescript").unwrap();
 
@@ -1350,6 +1354,6 @@ fn portable_declarations_stay_small() {
     );
     let v = Tree::new(&files).read();
     assert_eq!(v["graph"]["edges"].as_array().unwrap().len(), 10);
-    let described = v["declarations"].as_object().unwrap().len();
+    let described = v["declarations"]["modules"].as_object().unwrap().len();
     assert!((2..6).contains(&described), "{described}");
 }

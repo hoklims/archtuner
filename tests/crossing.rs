@@ -209,7 +209,18 @@ fn a_dependency_that_leads_back_is_a_risk() {
             vec![],
             "a.ts",
         ),
+        // Completed after its declaration.
+        (
+            "export const e = () => 1;\ne.run = () => a();",
+            vec![],
+            "a.ts",
+        ),
         // Without semicolons.
+        (
+            "export const e = () => 1\nexport const d = 2\ne.run = a",
+            vec![],
+            "a.ts",
+        ),
         (
             "export const d = 1\nexport const e = () => {\n  return a()\n}\nexport const f = 2",
             vec![],
@@ -234,6 +245,9 @@ fn neighbours_and_types_are_not_a_risk() {
         "import type { T } from './a';\nexport const e = (x: T) => x;",
         "export const e = 1\nexport const f = () => a()",
         "export function e() {}\nexport class f { run = a }",
+        "import type { T } from './gone';\nexport const e = (x: T) => x;",
+        "import type { e } from './a';\nexport { e };",
+        "export const e = () => 1;\ne.displayName = 'e';",
         "/* a() */ export const e = 'a'; // a()",
     ] {
         let text = format!("import {{ a }} from './a';\nexport const other = () => a();\n{b}\n");
@@ -252,17 +266,38 @@ fn missing_facts_are_reported_and_never_assumed() {
         "import { x } from './gone';\nexport const e = () => x();",
         "export { e } from './gone';",
         "export const e = (name) => import(name);",
+        "export const e = () => import.meta.glob('./*.ts');",
+        "export const e = () => require.context('./');",
+        // Packages of this project that could not be linked.
+        "import { x } from '@acme/copied';\nexport const e = () => x();",
+        "import { x } from '@acme/kit';\nexport const e = () => x();",
+        // The next module has such an import.
+        "import { d } from './d';\nexport const e = () => d();",
+        // Another function sets the variable.
+        "let run = () => 1;\nexport const set = () => { run = a; };\nexport const e = () => run();",
         // Declared somewhere else, or not found at all.
         "export * from './c';",
         "module.exports.e = a;",
-        // An apostrophe in the text of a page hides what follows.
+        // The text of a page can hide what follows.
         "const page = () => <p>Don't</p>;\nexport const e = () => 1;",
+        "const page = () => <p>Don't</p>;\nconst h = () => a();\nconst last = () => <p>Don't</p>;\nexport const e = () => h();",
+        "export const e = () => <p>https://x.y {a()}</p>;",
+        "const page = () => <p>src/*</p>;\nconst h = () => a();\n/** Page */\nexport const e = () => h();",
         "export const e = () => a || /[)]/;",
     ] {
-        let found = moved(
-            &format!("{back}{b}\n"),
-            &[("c.ts", "export const e = 1;\n")],
-        );
+        let others = [
+            ("c.ts", "export const e = 1;\n"),
+            (
+                "d.ts",
+                "import { x } from '@/x';\nexport const d = () => x();\n",
+            ),
+            (
+                "package.json",
+                r#"{"dependencies":{"@acme/copied":"file:../copied","@acme/kit":"1.0.0"}}"#,
+            ),
+            ("kit/package.json", r#"{"name":"@acme/kit"}"#),
+        ];
+        let found = moved(&format!("{back}{b}\n"), &others);
         assert_eq!(found, json!({"name":"e","status":"unknown"}), "{b}");
     }
     // The import itself gives no name.

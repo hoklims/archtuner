@@ -50,6 +50,8 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
     let slash = !matches!(lang, "python" | "ruby");
     let js = matches!(lang, "javascript" | "typescript");
     let mut v = Vec::<Token>::new();
+    // A comment glued to a word is more likely text, such as an address in JSX.
+    let mut doubt = false;
     while at < s.len() {
         if v.len() >= 200_000 {
             return Err("PORTABLE_TOKEN_LIMIT".into());
@@ -59,6 +61,10 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             line += usize::from(b == b'\n');
             at += 1;
             continue;
+        }
+        let comment = slash && (s[at..].starts_with(b"//") || s[at..].starts_with(b"/*"));
+        if js && comment && at > 0 {
+            doubt |= s[at - 1].is_ascii_alphanumeric() || s[at - 1] == b':';
         }
         if (hashes && b == b'#') || (slash && s[at..].starts_with(b"//")) {
             while at < s.len() && s[at] != b'\n' {
@@ -132,7 +138,7 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
                 text: value,
                 quoted: true,
                 dynamic: dynamic || !closed,
-                broken: broken || !closed,
+                broken: broken || !closed || doubt,
             });
             continue;
         }
@@ -152,8 +158,11 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             text: &text[start..at],
             quoted: false,
             dynamic: false,
-            broken: false,
+            broken: doubt,
         })
+    }
+    if let Some(last) = v.last_mut() {
+        last.broken |= doubt;
     }
     Ok(v)
 }

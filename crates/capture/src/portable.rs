@@ -790,6 +790,11 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
     }
     let mut links = Links::new();
     let mut resolved = 0usize;
+    // Files with an import that can lead anywhere in the project.
+    let mut unsettled = Set::new();
+    let outside = |file: &str, path: &str, reason: &str| {
+        reason == "package_or_alias" && js_resolver.installs(file, path) || asset(path)
+    };
     for (file, lang, imports) in &extracted {
         for import in imports {
             let result = index.resolve(
@@ -829,6 +834,13 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 }
                 other => {
                     let reason = other.err().unwrap_or("self_reference");
+                    if other.is_err()
+                        && matches!(*lang, "javascript" | "typescript")
+                        && import.kind != "type"
+                        && !outside(file, &import.path, reason)
+                    {
+                        unsettled.insert(&mapping[file]);
+                    }
                     *unknown_reasons.entry(reason).or_insert(0usize) += 1;
                     if unknown.len() < MAX_UNKNOWN {
                         // Keep two opaque imports distinct when their line numbers move.
@@ -861,8 +873,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             let roots = &inv.go_roots;
             match index.resolve(file, lang, &import, &analyzed_sources, roots, &js_resolver) {
                 Ok(to) if to != file => Ok(Some(to)),
-                Err("package_or_alias") if js_resolver.installs(file, path) => Ok(None),
-                Err(_) if asset(path) => Ok(None),
+                Err(reason) if outside(file, path, reason) => Ok(None),
                 _ => Err(()),
             }
         };
@@ -944,7 +955,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             "limitations":limitations}
     });
     if !described.is_empty() {
-        report["declarations"] = json!(described);
+        report["declarations"] = json!({"modules":described,"unsettled":unsettled});
     }
     if !generated_files.is_empty() {
         report["coverage"]["generated_files"] = json!(generated_files);

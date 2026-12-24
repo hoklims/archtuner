@@ -94,14 +94,14 @@ impl<'a> Facts<'a> {
     }
 }
 
-/// Modules from which the program can reach this one.
-fn reaching<'a>(links: &'a Set<(String, String)>, to: &'a str) -> Set<&'a str> {
+/// Modules from which the program can reach one of these.
+fn reaching<'a>(links: &'a Set<(String, String)>, to: Vec<&'a str>) -> Set<&'a str> {
     let mut previous = Map::<&str, Vec<&str>>::new();
     for (a, b) in links {
         previous.entry(b).or_default().push(a);
     }
     let mut seen = Set::new();
-    let mut open = vec![to];
+    let mut open = to;
     while let Some(id) = open.pop() {
         if seen.insert(id) {
             open.extend(previous.get(id).into_iter().flatten());
@@ -117,7 +117,7 @@ fn named(import: &J) -> bool {
 /// Imports of this link that give no name, and uses that are not imports.
 fn unnamed(raw: &J, from: &str, to: &str) -> u64 {
     if !raw["relocation"].is_object() {
-        return raw["declarations"][from]["unnamed"][to]
+        return raw["declarations"]["modules"][from]["unnamed"][to]
             .as_u64()
             .unwrap_or(0);
     }
@@ -138,8 +138,14 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
     // The Rust facts leave out functions, traits and constants. They can
     // reveal a loop but never rule one out.
     let rust = raw["relocation"].is_object();
-    let facts = &raw[if rust { "relocation" } else { "declarations" }];
+    let facts = if rust {
+        &raw["relocation"]
+    } else {
+        &raw["declarations"]["modules"]
+    };
     let runtime = after.runtime();
+    let unsettled = list(&raw["declarations"]["unsettled"]).iter();
+    let doubtful = reaching(&runtime, unsettled.filter_map(J::as_str).collect());
     let created: Vec<_> = action.create.keys().collect();
     let mut back = Map::new();
     let mut sources = Map::new();
@@ -171,8 +177,9 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
             } else if let Some(place) = place {
                 let back = back
                     .entry(place)
-                    .or_insert_with(|| reaching(&runtime, place));
+                    .or_insert_with(|| reaching(&runtime, vec![place]));
                 found = source.trace(name, &mut followed);
+                found.sure &= found.needs.iter().all(|id| !doubtful.contains(id));
                 found.needs.retain(|id| *id != place && back.contains(id));
                 match (found.needs.is_empty(), found.sure && !rust) {
                     (false, _) => "may_loop",

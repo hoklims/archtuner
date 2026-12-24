@@ -35,6 +35,9 @@ pub(super) struct Declarations<'a> {
     pub split: bool,
 }
 
+/// Longer words are data. Names are copied to each declaration that uses them.
+const MAX_NAME: usize = 256;
+
 fn name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
         && s.chars()
@@ -79,7 +82,7 @@ fn statements(v: &[Token]) -> Option<Vec<(usize, usize)>> {
     // A decorator belongs to the class that follows.
     let mut decorated = false;
     for (i, t) in v.iter().enumerate() {
-        if t.broken {
+        if t.broken || t.word().len() > MAX_NAME {
             return None;
         }
         if open.is_empty() {
@@ -122,6 +125,9 @@ fn body<'a>(v: &[Token<'a>], from: usize, to: usize) -> Item<'a> {
         if !name(w) || member {
             continue;
         }
+        // `import.meta.glob("./*")`, `require.context("./")`
+        item.opaque |= w == "require" && word(v, i + 1) == "."
+            || w == "import" && word(v, i + 1) == "." && word(v, i + 4) == "glob";
         if matches!(w, "import" | "require") && word(v, i + 1) == "(" {
             let kind = if w == "require" { "require" } else { "dynamic" };
             match literal(v, i + 2).filter(|_| matches!(word(v, i + 3), ")" | ",")) {
@@ -228,6 +234,29 @@ impl<'a> Declarations<'a> {
             local,
             inline_type,
         });
+    }
+
+    /// `Name.key = value` at the top level completes a declaration.
+    fn complete(&mut self, v: &[Token<'a>], from: usize, to: usize) {
+        let mut depth = 0usize;
+        let mut heads = Vec::new();
+        for i in from..to {
+            let line = i == from || v[i].line > v[i - 1].line;
+            if depth == 0 && line && matches!(word(v, i + 1), "." | "[") {
+                if let Some((name, _)) = self.items.get_key_value(word(v, i)) {
+                    heads.push((*name, i));
+                }
+            }
+            match word(v, i) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                _ => (),
+            }
+        }
+        for (n, (name, start)) in heads.iter().enumerate() {
+            let end = heads.get(n + 1).map_or(to, |(_, i)| *i);
+            self.declare(&[*name], v, *start, end);
+        }
     }
 
     /// Names of one statement move together: the first one holds what the
@@ -346,7 +375,14 @@ impl<'a> Declarations<'a> {
         let mut names = match word(v, i) {
             // The statement holds nothing else.
             _ if i >= to => vec![],
-            "const" | "let" | "var" => variables(v, i + 1, to),
+            w @ ("const" | "let" | "var") => {
+                let names = variables(v, i + 1, to);
+                // Other code can assign it, and then has to move too.
+                if let Some(first) = names.first().filter(|_| w != "const") {
+                    self.items.entry(first).or_default().opaque = true;
+                }
+                names
+            }
             "function" if next == "*" => vec![word(v, i + 2)],
             "function" | "class" | "interface" | "type" | "enum" | "namespace" | "module" => {
                 vec![next]
@@ -370,8 +406,11 @@ pub(super) fn declarations(text: &str, lang: Lang) -> Result<Declarations<'_>, S
         return Ok(out);
     };
     out.split = true;
-    for (from, to) in list {
+    for &(from, to) in &list {
         out.statement(&v, from, to);
+    }
+    for (from, to) in list {
+        out.complete(&v, from, to);
     }
     Ok(out)
 }
