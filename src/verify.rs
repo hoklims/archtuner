@@ -226,8 +226,16 @@ pub fn delta(a: &J, b: &J) -> Set<String> {
         .cloned()
         .collect()
 }
-fn extra(root: &Path) -> R<Map<String, String>> {
-    fn walk(root: &Path, dir: &Path, m: &mut Map<String, String>) -> R<()> {
+/// Exclusions followed by the capture of every one of these projects.
+pub fn perimeter<'a>(excludes: &'a [String], roots: &[&Path]) -> &'a [String] {
+    if roots.iter().all(|root| arch_capture::honors_excludes(root)) {
+        excludes
+    } else {
+        &[]
+    }
+}
+fn extra(root: &Path, excludes: &[String]) -> R<Map<String, String>> {
+    fn walk(root: &Path, dir: &Path, excludes: &[String], m: &mut Map<String, String>) -> R<()> {
         for file in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let entry = file.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -237,6 +245,14 @@ fn extra(root: &Path) -> R<Map<String, String>> {
                 continue;
             }
             let path = entry.path();
+            let key = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if arch_capture::portable::path_excluded(&key, excludes) {
+                continue;
+            }
             let info = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             #[cfg(windows)]
             {
@@ -249,17 +265,12 @@ fn extra(root: &Path) -> R<Map<String, String>> {
                 return Err("symlink".into());
             }
             if info.is_dir() {
-                walk(root, &path, m)?;
+                walk(root, &path, excludes, m)?;
                 continue;
             }
             if !info.is_file() {
                 return Err("special file".into());
             }
-            let key = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
             let mut file = fs::File::open(&path).map_err(|e| e.to_string())?;
             let mut h = Sha256::new();
             std::io::copy(&mut file, &mut h).map_err(|e| e.to_string())?;
@@ -268,16 +279,16 @@ fn extra(root: &Path) -> R<Map<String, String>> {
         Ok(())
     }
     let mut m = Map::new();
-    walk(root, root, &mut m)?;
+    walk(root, root, excludes, &mut m)?;
     Ok(m)
 }
-pub fn fingerprint(root: &Path) -> R<String> {
-    Ok(hash("tree", &extra(root)?))
+pub fn fingerprint(root: &Path, excludes: &[String]) -> R<String> {
+    Ok(hash("tree", &extra(root, excludes)?))
 }
 /// Static comparisons include changes outside the source capture as well.
-pub fn changed_files(root: &Path, candidate: &Path) -> R<Set<String>> {
-    let left = extra(root)?;
-    let right = extra(candidate)?;
+pub fn changed_files(root: &Path, candidate: &Path, excludes: &[String]) -> R<Set<String>> {
+    let left = extra(root, excludes)?;
+    let right = extra(candidate, excludes)?;
     Ok(left
         .keys()
         .chain(right.keys())
@@ -294,7 +305,10 @@ pub struct Verifier<'a> {
 }
 impl Verifier<'_> {
     pub fn check(&self, base: &J, plan: &J, wanted: &str) -> R<J> {
-        let raw = arch_capture::capture(self.candidate)?;
+        let configured = &self.cfg.p.exclude_paths;
+        let excludes = perimeter(configured, &[self.root, self.candidate]);
+        let capture = |root| arch_capture::capture_with_excludes(root, configured);
+        let raw = capture(self.candidate)?;
         let id = Config::source_id(&raw);
         if wanted != "current" && wanted != id {
             return Err("STALE_CANDIDATE".into());
@@ -307,8 +321,8 @@ impl Verifier<'_> {
         let mut fail = vec![];
         let mut receipts = vec![];
         let mut test_evidence = J::Null;
-        let xa = extra(self.root)?;
-        let xb = extra(self.candidate)?;
+        let xa = extra(self.root, excludes)?;
+        let xb = extra(self.candidate, excludes)?;
         let mut changed: Set<_> = xa
             .keys()
             .chain(xb.keys())
@@ -383,10 +397,10 @@ impl Verifier<'_> {
                 }
             }
         }
-        let stale = xa != extra(self.root)?
-            || xb != extra(self.candidate)?
-            || arch_capture::capture(self.root)?["files"] != base["files"]
-            || arch_capture::capture(self.candidate)?["files"] != raw["files"];
+        let stale = xa != extra(self.root, excludes)?
+            || xb != extra(self.candidate, excludes)?
+            || capture(self.root)?["files"] != base["files"]
+            || capture(self.candidate)?["files"] != raw["files"];
         let verdict = if stale {
             "stale"
         } else if !fail.is_empty() {

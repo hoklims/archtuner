@@ -1,10 +1,10 @@
 //! First run and project-local defaults. Never invoke a compiler or write into the source tree on scan.
-use crate::cli::{Args, output, print};
+use crate::cli::{Args, note_unused, output, print};
 use arch_engine::{
     J, R,
     evaluate::EvaluationContext,
     hash,
-    model::{B, Config, Graph},
+    model::{B, Config, Graph, site, type_only},
     now, save,
 };
 use serde_json::json;
@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     env, fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const DEFAULTS: [(&str, &str); 3] = [
@@ -44,6 +44,13 @@ fn plain(path: &Path, dir: bool) -> R<bool> {
         return Err(format!("expected plain path: {}", path.display()));
     }
     Ok(true)
+}
+
+/// Only the policy matters to `inspect`, which measures nothing.
+pub(super) fn project_policy(root: &Path) -> R<Option<PathBuf>> {
+    let dir = root.join(".archtuner");
+    let path = dir.join("policy.json");
+    Ok((plain(&dir, true)? && plain(&path, false)?).then_some(path))
 }
 
 pub(super) fn settings(root: &Path, init: bool, args: &mut Args) -> R<()> {
@@ -161,7 +168,8 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
     if max > 100 {
         return Err("--max-drift expects an integer from 0 to 100".into());
     }
-    let (raw, report) = capture(&args, max, now())?;
+    let (raw, report) = capture(&args, max, now(), None)?;
+    note_unused(&args.options()?.config()?, &raw);
     if let Some(out) = args.path("--out") {
         fs::create_dir_all(
             out.parent()
@@ -307,6 +315,9 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
 fn cycle_witness(graph: &J, root: &str) -> Vec<J> {
     let mut incoming = BTreeMap::<&str, Vec<&J>>::new();
     for edge in graph["edges"].as_array().unwrap() {
+        if type_only(edge) {
+            continue;
+        }
         incoming
             .entry(edge["to"].as_str().unwrap())
             .or_default()
@@ -329,7 +340,7 @@ fn cycle_witness(graph: &J, root: &str) -> Vec<J> {
     let mut steps = Vec::new();
     let mut at = root;
     while let Some(arc) = next.get(at) {
-        let evidence = &arc["evidence"][0];
+        let evidence = site(arc);
         steps.push(json!({"from":at,"to":arc["to"],
             "file":evidence["file"],"line":evidence["line"]}));
         at = arc["to"].as_str().unwrap();
@@ -344,13 +355,15 @@ pub(super) fn scan_id(graph: &J, coverage: &J, summary: &J) -> String {
     hash("scan", &(graph, coverage, summary))
 }
 
-pub(super) fn capture(args: &Args, max: usize, at: u64) -> R<(J, J)> {
+/// `excludes` replaces the exclusions of the policy, to read two revisions alike.
+pub(super) fn capture(args: &Args, max: usize, at: u64, excludes: Option<&[String]>) -> R<(J, J)> {
     let opts = args.options()?;
     let cfg = opts.config()?;
+    let excludes = excludes.unwrap_or(&cfg.p.exclude_paths);
     let raw = if args.0.contains_key("--portable") {
-        arch_capture::portable::capture_with_excludes(&opts.root, &cfg.p.exclude_paths)
+        arch_capture::portable::capture_with_excludes(&opts.root, excludes)
     } else {
-        arch_capture::capture_with_excludes(&opts.root, &cfg.p.exclude_paths)
+        arch_capture::capture_with_excludes(&opts.root, excludes)
     }
     .map_err(|e| {
         if e == "PORTABLE_NO_SUPPORTED_SOURCE" {
@@ -360,6 +373,10 @@ pub(super) fn capture(args: &Args, max: usize, at: u64) -> R<(J, J)> {
         }
     })?;
     let mut report = summarize(&raw, &cfg, max, args.0.contains_key("--strict"), at)?;
+    // An unused exclusion is not part of the perimeter.
+    if !excludes.is_empty() && raw["coverage"]["profile"] == "portable-static-v1" {
+        report["exclude_paths"] = json!(excludes);
+    }
     report["settings"] = opts.settings_info(&cfg);
     report["engine"] = json!(arch_engine::build_id());
     report["scan_id"] = json!(scan_id(&raw["graph"], &raw["coverage"], &report));

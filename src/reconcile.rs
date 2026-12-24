@@ -1,6 +1,6 @@
 //! Static comparison only. No service, leases, test runners or project settings.
 use crate::{cli::print, markdown::code};
-use arch_engine::{J, R, forecast, read, save, verify};
+use arch_engine::{J, R, forecast, model::exclude_patterns, read, save, verify};
 use serde_json::json;
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
@@ -36,6 +36,13 @@ fn summary(v: &J) -> String {
     .unwrap();
     if v["excluded"] == true {
         s.push_str("Cette intervention a été écartée de la recherche.\n\n");
+    }
+    if !list(&v["exclude_paths"]).is_empty() {
+        let paths: Vec<_> = list(&v["exclude_paths"])
+            .iter()
+            .map(|p| code(text(p)))
+            .collect();
+        writeln!(s, "Zones exclues par le plan · {}\n", paths.join(", ")).unwrap();
     }
     s.push_str("| Mesure | Avant | Prévu | Observé |\n|---|---:|---:|---:|\n");
     for (name, k) in [
@@ -278,7 +285,15 @@ pub(crate) fn run(args: Vec<String>) -> R<()> {
         .map_err(|_| "Expected --option N")?;
     let full = opts.contains_key("--full-plan");
     let legacy = opts.contains_key("--legacy-v05");
-    let base = arch_capture::capture(root)?;
+    // The plan names its own perimeter, so both copies are read as it was.
+    let excludes: Vec<String> = match &report["exclude_paths"] {
+        J::Null => vec![],
+        list => serde_json::from_value(list.clone()).map_err(|_| "INVALID_PLAN: exclude_paths")?,
+    };
+    if !exclude_patterns(&excludes) {
+        return Err("INVALID_PLAN: exclude_paths".into());
+    }
+    let base = arch_capture::capture_with_excludes(root, &excludes)?;
     let (mut actions, excluded) = forecast::selection(
         &report,
         &base,
@@ -289,8 +304,12 @@ pub(crate) fn run(args: Vec<String>) -> R<()> {
     if !full {
         actions.truncate(1)
     }
-    let raw = arch_capture::capture(candidate)?;
-    let mut changes = verify::changed_files(root, candidate)?;
+    let raw = arch_capture::capture_with_excludes(candidate, &excludes)?;
+    let mut changes = verify::changed_files(
+        root,
+        candidate,
+        verify::perimeter(&excludes, &[root, candidate]),
+    )?;
     changes.extend(verify::delta(&base, &raw));
     let mut v = forecast::reconcile(&base, &raw, &actions, legacy, excluded, &changes)?;
     if !legacy
@@ -310,6 +329,9 @@ pub(crate) fn run(args: Vec<String>) -> R<()> {
     }
     v["decision_id"] = report["decision_id"].clone();
     v["full_plan"] = json!(full);
+    if !excludes.is_empty() {
+        v["exclude_paths"] = json!(excludes);
+    }
     let md = summary(&v);
     if let Some(dir) = opts.get("--out").map(Path::new) {
         if let Some(parent) = dir.parent() {

@@ -1,5 +1,8 @@
 use super::input::{Pair, Scan};
-use arch_engine::{J, R};
+use arch_engine::{
+    J, R,
+    model::{site, type_only},
+};
 use serde_json::json;
 use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 
@@ -11,6 +14,8 @@ struct View {
     groups: Vec<Group>,
     component: Map<String, usize>,
     edges: Map<Edge, u64>,
+    /// Links that can close a cycle, unlike type-only ones.
+    runtime: Set<Edge>,
     issues: Map<Key, Vec<J>>,
 }
 
@@ -46,12 +51,16 @@ impl View {
             }
         }
         let mut edges = Map::new();
+        let mut runtime = Set::new();
         for e in raw["edges"].as_array().unwrap() {
             let from = paths[e["from"].as_str().unwrap()].clone();
             let to = paths[e["to"].as_str().unwrap()].clone();
+            if !type_only(e) {
+                runtime.insert((from.clone(), to.clone()));
+            }
             edges
                 .entry((from, to))
-                .or_insert(e["evidence"][0]["line"].as_u64().unwrap());
+                .or_insert(site(e)["line"].as_u64().unwrap());
         }
         let mut issues = Map::<Key, Vec<J>>::new();
         for i in raw["unresolved"]["items"].as_array().into_iter().flatten() {
@@ -73,6 +82,7 @@ impl View {
             groups,
             component,
             edges,
+            runtime,
             issues,
         })
     }
@@ -81,6 +91,17 @@ impl View {
         self.issues
             .iter()
             .flat_map(|(k, list)| list.iter().skip(other.issues.get(k).map_or(0, Vec::len)))
+            .collect()
+    }
+
+    /// Links absent from the other side, or present there only for types.
+    fn beyond<'a>(&'a self, other: &Self) -> Vec<&'a Edge> {
+        self.edges
+            .keys()
+            .filter(|e| {
+                !other.edges.contains_key(*e)
+                    || self.runtime.contains(*e) && !other.runtime.contains(*e)
+            })
             .collect()
     }
 }
@@ -93,15 +114,16 @@ fn edge_json((from, to): &Edge, line: u64) -> J {
 // existing debt. Each cyclic component is traversed once per revision.
 fn witnesses(head: &View, preferred: &[&Edge], name: impl Fn(&String) -> String) -> Vec<J> {
     let mut next = Map::<&str, Vec<&Edge>>::new();
-    for edge in head.edges.keys() {
+    for edge in &head.runtime {
         next.entry(&edge.0).or_default().push(edge);
     }
     let mut seen = Set::new();
     let mut result = Vec::new();
     for (edge, changed) in preferred
         .iter()
+        .filter(|e| head.runtime.contains(**e))
         .map(|&e| (e, true))
-        .chain(head.edges.keys().map(|e| (e, false)))
+        .chain(head.runtime.iter().map(|e| (e, false)))
     {
         let Some(group) = head.component.get(&edge.0) else {
             continue;
@@ -179,22 +201,16 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .new_issues(&after)
         .into_iter()
         .partition(|i| i["kind"] == "path");
-    let mut new_edges: Vec<_> = after
-        .edges
-        .keys()
-        .filter(|e| !before.edges.contains_key(*e))
-        .collect();
-    let lost_edges: Vec<_> = before
-        .edges
-        .keys()
-        .filter(|e| !after.edges.contains_key(*e))
-        .collect();
+    let mut new_edges = after.beyond(&before);
+    let lost_edges = before.beyond(&after);
     let additions: Vec<_> = new_edges
         .iter()
+        .filter(|e| !before.edges.contains_key(**e))
         .map(|&e| edge_json(e, after.edges[e]))
         .collect();
     let losses: Vec<_> = lost_edges
         .iter()
+        .filter(|e| !after.edges.contains_key(**e))
         .map(|&e| edge_json(&(old_name(&e.0), old_name(&e.1)), before.edges[e]))
         .collect();
     let (left, right) = (&a.summary, &b.summary);
@@ -204,6 +220,9 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     }
     if left["engine"] != right["engine"] {
         warnings.push("different analyzer builds")
+    }
+    if left["exclude_paths"] != right["exclude_paths"] {
+        warnings.push("different excluded paths")
     }
     let same_profile = warnings.is_empty();
     if left["policy_id"] != right["policy_id"] {
@@ -252,7 +271,15 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     let mut removed = Vec::new();
     let mut uncertain = Vec::new();
     let mut newly_observed = Vec::new();
-    let formerly_opaque: Set<_> = before.issues.keys().map(|k| &k.0).collect();
+    // Portable diagnostics identify each import. One that is still unresolved
+    // cannot be the link that became visible.
+    let identified = a.graph["unresolved"]["advisory"] == true;
+    let formerly_opaque: Set<_> = before
+        .issues
+        .iter()
+        .filter(|(k, list)| !identified || after.issues.get(k).map_or(0, Vec::len) < list.len())
+        .map(|(k, _)| &k.0)
+        .collect();
     // A module outside a base cycle may still have existed. Only file
     // additions, after rename matching, establish a new endpoint.
     let added_files: Set<_> = pair
@@ -268,12 +295,15 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         let group = after
             .component
             .get(from)
-            .filter(|i| after.component.get(to) == Some(*i));
+            .filter(|i| after.component.get(to) == Some(*i) && after.runtime.contains(edge));
         if let Some(i) = group {
             new_internal.insert(*i);
         }
         if formerly_opaque.contains(from) || a.graph["unresolved"]["truncated"] == true {
-            if !added_files.contains(from) && !added_files.contains(to) {
+            if !added_files.contains(from)
+                && !added_files.contains(to)
+                && !before.edges.contains_key(edge)
+            {
                 obscured_edges.push(edge_json(edge, after.edges[edge]));
             }
             if let Some(i) = group {

@@ -151,7 +151,15 @@ impl Layout {
             "sublabel":format!("{text} · {impact}"),"pos":self.pos[&m.id],"size":[W,H]})
     }
 
-    pub fn connection(&self, p: &Pair, index: usize, cycle: bool, state: &str) -> Value {
+    /// `opposite` marks a pair also linked the other way, drawn on its own track.
+    pub fn connection(
+        &self,
+        p: &Pair,
+        index: usize,
+        cycle: bool,
+        opposite: bool,
+        state: &str,
+    ) -> Value {
         let [x, y] = self.pos[&p.0];
         let [a, b] = self.pos[&p.1];
         let (cy, cb) = (y + H / 2, b + H / 2);
@@ -169,7 +177,7 @@ impl Layout {
                 ("left", x - offset)
             };
             (side, side, vec![[bus, cy], [bus, cb]])
-        } else if (a - x).abs() == DX && x > a && cy == cb && cycle {
+        } else if (a - x).abs() == DX && x > a && cy == cb && (cycle || opposite) {
             ("top", "top", vec![[x + W / 2, y - 28], [a + W / 2, b - 28]])
         } else if (a - x).abs() == DX {
             let (s, t, bus) = if x < a {

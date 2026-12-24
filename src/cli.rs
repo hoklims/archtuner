@@ -1,5 +1,5 @@
 //! Shared CLI values, state location and output. Command handlers depend on these helpers.
-use arch_engine::{J, R, hash, save, service::Options};
+use arch_engine::{J, R, hash, model::Config, save, service::Options};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -111,6 +111,14 @@ impl Args {
             forecast: self.path("--forecast"),
             catalog: self.path("--catalog"),
         })
+    }
+}
+pub(crate) const RUST_NOTE: &str =
+    "note: exclude_paths has no effect here, the Rust profile does not use it";
+/// Exclusions the capture did not follow are announced, never dropped silently.
+pub(crate) fn note_unused(cfg: &Config, raw: &J) {
+    if !cfg.p.exclude_paths.is_empty() && cfg.applied_excludes(raw).is_empty() {
+        eprintln!("{RUST_NOTE}");
     }
 }
 pub(crate) fn print(v: &J) {

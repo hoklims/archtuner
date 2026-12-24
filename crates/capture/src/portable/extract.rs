@@ -5,6 +5,8 @@ pub(super) struct Import {
     pub line: usize,
     pub path: String,
     pub member: Option<String>,
+    /// `import { type X } from`. The project settings decide whether it runs.
+    pub inline_types: bool,
 }
 fn add(out: &mut Vec<Import>, line: usize, kind: &'static str, path: Option<&str>) {
     out.push(Import {
@@ -12,6 +14,7 @@ fn add(out: &mut Vec<Import>, line: usize, kind: &'static str, path: Option<&str
         line,
         path: path.unwrap_or("").to_string(),
         member: None,
+        inline_types: false,
     });
 }
 fn word<'a>(v: &[Token<'a>], i: usize) -> &'a str {
@@ -25,7 +28,52 @@ fn ident(s: &str) -> bool {
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-fn javascript(v: &[Token], out: &mut Vec<Import>) {
+/// `import type X from`, `import type { X } from`, `export type * from`…
+/// A local name can also be `type`, as in `import type from` or `import type, {`.
+fn type_only(v: &[Token], i: usize) -> bool {
+    word(v, i + 1) == "type"
+        && match word(v, i + 2) {
+            "," => false,
+            "from" => word(v, i + 3) == "from",
+            _ => true,
+        }
+}
+
+/// `import { type A, type B as C } from`, where every name is a type.
+fn inline_types(v: &[Token], i: usize) -> bool {
+    if word(v, i + 1) != "{" {
+        return false;
+    }
+    let mut j = i + 2;
+    let mut found = false;
+    while word(v, j) != "}" {
+        let marked = word(v, j) == "type"
+            && match word(v, j + 1) {
+                // A value named `type`.
+                "," | "}" => false,
+                "as" => match word(v, j + 2) {
+                    // `type as as x` renames a type named `as`.
+                    "as" => !matches!(word(v, j + 3), "," | "}"),
+                    end => matches!(end, "," | "}"),
+                },
+                _ => true,
+            };
+        if !marked {
+            return false;
+        }
+        found = true;
+        while !matches!(word(v, j), "," | "}") {
+            if j >= v.len() {
+                return false;
+            }
+            j += 1;
+        }
+        j += usize::from(word(v, j) == ",");
+    }
+    found
+}
+
+fn javascript(v: &[Token], lang: Lang, out: &mut Vec<Import>) {
     for (i, t) in v.iter().enumerate() {
         let w = t.word();
         if !matches!(w, "import" | "export" | "require") || i > 0 && word(v, i - 1) == "." {
@@ -63,7 +111,7 @@ fn javascript(v: &[Token], out: &mut Vec<Import>) {
                 "{" => depth += 1,
                 "}" => depth = depth.saturating_sub(1),
                 "from" if depth == 0 && v.get(j + 1).is_some_and(|q| q.quoted) => {
-                    let kind = if next == "type" {
+                    let kind = if type_only(v, i) {
                         "type"
                     } else if w == "export" {
                         "reexport"
@@ -71,6 +119,10 @@ fn javascript(v: &[Token], out: &mut Vec<Import>) {
                         "import"
                     };
                     add(out, t.line, kind, literal(v, j + 1));
+                    if let Some(import) = out.last_mut() {
+                        import.inline_types =
+                            lang == "typescript" && w == "import" && inline_types(v, i);
+                    }
                     break;
                 }
                 _ => (),
@@ -144,6 +196,7 @@ fn python(v: &[Token], out: &mut Vec<Import>) {
                     kind: "from",
                     path: module.clone(),
                     member: Some(item),
+                    inline_types: false,
                 });
             } else {
                 add(out, t.line, "import", Some(&item))
@@ -183,7 +236,7 @@ pub(super) fn imports(text: &str, lang: Lang) -> Result<Vec<Import>, String> {
     let v = tokens(text, lang)?;
     let mut out = vec![];
     match lang {
-        "javascript" | "typescript" => javascript(&v, &mut out),
+        "javascript" | "typescript" => javascript(&v, lang, &mut out),
         "python" => python(&v, &mut out),
         _ => {
             for (i, t) in v.iter().enumerate() {

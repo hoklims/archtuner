@@ -3,12 +3,21 @@
 //! Never executes code or reads outside the inventoried tree.
 
 use super::lex::Lang;
-use super::resolve::{dir, join};
+use super::paths::{dir, join};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 pub(super) const MAX_EXTENDS_DEPTH: usize = 4;
 const MAX_CONDITION_DEPTH: usize = 8;
+
+const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+/// Usual places for compiled files.
+const BUILD_DIRS: &[&str] = &["dist", "build", "out", "lib", "esm", "cjs"];
+/// Folders and suffixes that only tell published formats apart. `es` is also a
+/// language, so it counts only inside a build folder.
+const FORMAT_DIRS: &[&str] = &["esm", "cjs", "es", "commonjs", "types", "src"];
+const FORMAT_SUFFIXES: &[&str] = &[".esm", ".cjs"];
 
 const ESM_CONDITIONS: &[&str] = &[
     "source",
@@ -54,22 +63,40 @@ struct PathRule {
     targets: Vec<String>,
 }
 
+/// Settings followed from one `tsconfig.json` through `references`.
+const MAX_REFERENCES: usize = 256;
+
+/// Options that keep `import { type X } from` in the compiled program.
+const KEEPS_TYPES: [&str; 3] = [
+    "verbatimModuleSyntax",
+    "preserveValueImports",
+    "importsNotUsedAsValues",
+];
+
 #[derive(Clone, Debug, Default)]
 struct RawTsConfig {
     extends: Vec<String>,
+    references: Vec<String>,
+    keeps_types: [Option<bool>; 3],
     base_url: Option<String>,
     paths: Option<Vec<PathRule>>,
     out_dir: Option<String>,
     root_dir: Option<String>,
+    declaration_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct EffectiveTsConfig {
+    /// Whether each of `KEEPS_TYPES` is on.
+    keeps_types: [Option<bool>; 3],
+    /// Some inherited settings could not be read.
+    partial: bool,
     base_url: Option<String>,
     paths_base: String,
     paths: Vec<PathRule>,
     out_dir: Option<String>,
     root_dir: Option<String>,
+    declaration_dir: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -84,12 +111,37 @@ struct PackageInfo {
     in_workspace: bool,
 }
 
+/// One import being resolved against a manifest.
+#[derive(Clone, Copy)]
+struct Request<'r> {
+    file: &'r str,
+    subpath: &'r str,
+    kind: &'r str,
+    /// Look for the source of any published form. Tried only once the exact
+    /// forms found nothing, so it never displaces them.
+    published: bool,
+    /// The manifest names declarations and no code for this import.
+    types_only: bool,
+    /// Set when an alias led to a package only through a published form.
+    guessed: &'r Cell<bool>,
+}
+
+impl Request<'_> {
+    /// What the import itself names is not a mere format.
+    fn names(&self, segment: &str) -> bool {
+        let asked = strip_js_extension(self.subpath).unwrap_or(self.subpath);
+        asked.split(['/', '#']).any(|part| part == segment)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct JsResolver {
     tsconfigs: Map<String, EffectiveTsConfig>,
     packages_by_dir: Map<String, PackageInfo>,
     packages_by_name: Map<String, Vec<String>>,
     tsconfig_dirs: Map<String, (Option<String>, Option<String>)>,
+    /// For each directory with settings, whether `import { type X } from` disappears.
+    drops_types: Map<String, bool>,
 }
 
 /// Strip JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`.
@@ -236,7 +288,18 @@ fn parse_raw_tsconfig(val: &Value) -> RawTsConfig {
             }
         }
     }
+    if let Some(list) = val.get("references").and_then(Value::as_array) {
+        cfg.references = list
+            .iter()
+            .filter_map(|r| r.get("path").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .collect();
+    }
     if let Some(co) = val.get("compilerOptions").and_then(Value::as_object) {
+        cfg.keeps_types = KEEPS_TYPES.map(|name| {
+            let value = co.get(name).filter(|v| !v.is_null())?;
+            Some(*value != Value::Bool(false) && value.as_str() != Some("remove"))
+        });
         cfg.base_url = co
             .get("baseUrl")
             .and_then(Value::as_str)
@@ -247,6 +310,10 @@ fn parse_raw_tsconfig(val: &Value) -> RawTsConfig {
             .map(ToOwned::to_owned);
         cfg.root_dir = co
             .get("rootDir")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        cfg.declaration_dir = co
+            .get("declarationDir")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         if let Some(paths_obj) = co.get("paths").and_then(Value::as_object) {
@@ -378,11 +445,15 @@ fn resolve_effective_tsconfig(
     depth: usize,
     visited: &mut Set<String>,
 ) -> EffectiveTsConfig {
+    let unread = EffectiveTsConfig {
+        partial: true,
+        ..Default::default()
+    };
     let Some(raw) = raw_configs.get(path) else {
-        return EffectiveTsConfig::default();
+        return unread;
     };
     if depth > MAX_EXTENDS_DEPTH || !visited.insert(path.to_owned()) {
-        return EffectiveTsConfig::default();
+        return unread;
     }
     let cfg_dir = dir(path);
     let mut effective = EffectiveTsConfig {
@@ -407,7 +478,22 @@ fn resolve_effective_tsconfig(
             if parent.root_dir.is_some() {
                 effective.root_dir = parent.root_dir;
             }
+            if parent.declaration_dir.is_some() {
+                effective.declaration_dir = parent.declaration_dir;
+            }
+            for (own, inherited) in effective.keeps_types.iter_mut().zip(parent.keeps_types) {
+                *own = inherited.or(*own);
+            }
+            // The compiler never looks for `<name>/tsconfig.json`.
+            let exact = join(cfg_dir, ext)
+                .is_some_and(|p| parent_path == p || parent_path == format!("{p}.json"));
+            effective.partial |= parent.partial || !exact;
+        } else {
+            effective.partial = true;
         }
+    }
+    for (own, set) in effective.keeps_types.iter_mut().zip(raw.keeps_types) {
+        *own = set.or(*own);
     }
 
     if let Some(base_url) = &raw.base_url {
@@ -423,6 +509,11 @@ fn resolve_effective_tsconfig(
     if let Some(root_dir) = &raw.root_dir {
         if let Some(joined) = join(cfg_dir, root_dir) {
             effective.root_dir = Some(joined);
+        }
+    }
+    if let Some(declaration_dir) = &raw.declaration_dir {
+        if let Some(joined) = join(cfg_dir, declaration_dir) {
+            effective.declaration_dir = Some(joined);
         }
     }
     if let Some(paths) = &raw.paths {
@@ -441,8 +532,54 @@ fn resolve_effective_tsconfig(
     effective
 }
 
+/// Whether `import { type X } from` disappears under the settings in `path`.
+/// Often an empty `tsconfig.json` points to the settings really used, so those
+/// `beside` it and every reference must agree. Any doubt means no.
+fn drops_types(
+    path: &str,
+    beside: &[&String],
+    raw_configs: &Map<String, RawTsConfig>,
+    drops_alone: &Map<&String, bool>,
+) -> bool {
+    if !is_tsconfig(path) {
+        return false;
+    }
+    let mut seen = Set::new();
+    let mut queue: Vec<String> = beside.iter().map(|p| (*p).clone()).collect();
+    while let Some(path) = queue.pop() {
+        if seen.contains(&path) {
+            continue;
+        }
+        if seen.len() == MAX_REFERENCES || drops_alone.get(&path) != Some(&true) {
+            return false;
+        }
+        for reference in &raw_configs[&path].references {
+            let target = join(dir(&path), reference).and_then(|t| {
+                if t.ends_with(".json") {
+                    Some(t)
+                } else {
+                    join(&t, "tsconfig.json")
+                }
+            });
+            let Some(target) = target else {
+                return false;
+            };
+            queue.push(target);
+        }
+        seen.insert(path);
+    }
+    true
+}
+
+fn is_tsconfig(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    name.starts_with("tsconfig.") && name.ends_with(".json")
+}
+
 impl JsResolver {
-    pub fn build(manifests: &Map<String, String>) -> Self {
+    /// `unread` names the settings files found but not read.
+    pub fn build(manifests: &Map<String, String>, unread: &Set<String>) -> Self {
+        let mut unread = unread.clone();
         let mut raw_tsconfigs = Map::new();
         let mut raw_packages = Vec::new();
         let mut workspace_globs = Vec::new();
@@ -496,6 +633,8 @@ impl JsResolver {
             } else if name.ends_with(".json") {
                 if let Some(val) = parse_jsonc(text) {
                     raw_tsconfigs.insert(path.clone(), parse_raw_tsconfig(&val));
+                } else {
+                    unread.insert(path.clone());
                 }
             }
         }
@@ -514,13 +653,31 @@ impl JsResolver {
                     .or_insert_with(|| path.clone());
             }
         }
+        let drops_alone: Map<&String, bool> = raw_tsconfigs
+            .keys()
+            .map(|path| {
+                let eff = resolve_effective_tsconfig(path, &raw_tsconfigs, 0, &mut Set::new());
+                (path, !eff.partial && !eff.keeps_types.contains(&Some(true)))
+            })
+            .collect();
+        let mut beside: Map<&str, Vec<&String>> = Map::new();
+        for path in raw_tsconfigs.keys().filter(|p| is_tsconfig(p)) {
+            beside.entry(dir(path)).or_default().push(path);
+        }
         for (cfg_dir, path) in primary_by_dir {
+            let beside = beside.get(cfg_dir.as_str()).map_or(&[][..], Vec::as_slice);
+            let drops = drops_types(&path, beside, &raw_tsconfigs, &drops_alone);
+            resolver.drops_types.insert(cfg_dir.clone(), drops);
             let mut visited = Set::new();
             let eff = resolve_effective_tsconfig(&path, &raw_tsconfigs, 0, &mut visited);
             resolver
                 .tsconfig_dirs
                 .insert(cfg_dir.clone(), (eff.out_dir.clone(), eff.root_dir.clone()));
             resolver.tsconfigs.insert(cfg_dir, eff);
+        }
+
+        for path in &unread {
+            resolver.drops_types.insert(dir(path).to_owned(), false);
         }
 
         for mut pkg in raw_packages {
@@ -549,25 +706,34 @@ impl JsResolver {
         candidates: &mut Set<&'a str>,
     ) -> Result<(), &'static str> {
         if spec.starts_with('#') {
-            if let Some(pkg) = self.nearest_package(file) {
-                if let Some(imports) = &pkg.imports {
-                    if self.resolve_subpath_map(
+            // Some repos also alias `#*` in tsconfig paths. A published form is
+            // only a guess and comes last.
+            for published in [false, true] {
+                let guessed = Cell::new(false);
+                let pkg = self.nearest_package(file);
+                if let Some((pkg, imports)) = pkg.and_then(|p| Some((p, p.imports.as_ref()?))) {
+                    let request = Request {
                         file,
-                        pkg,
-                        imports,
-                        spec,
-                        import_kind,
-                        true,
-                        sources,
-                        candidates,
-                    ) {
+                        subpath: spec,
+                        kind: import_kind,
+                        published,
+                        types_only: true,
+                        guessed: &guessed,
+                    };
+                    if self.resolve_subpath_map(request, pkg, imports, true, sources, candidates)
+                        && !guessed.get()
+                    {
                         return Ok(());
                     }
                 }
-            }
-            // Fallback: some repos alias `#*` in tsconfig paths.
-            if let Some(ts) = self.nearest_tsconfig(file) {
-                if self.resolve_ts_paths(ts, spec, sources, candidates) {
+                let guess = std::mem::take(candidates);
+                if let Some(ts) = self.nearest_tsconfig(file).filter(|_| !published) {
+                    if self.resolve_ts_paths(ts, spec, sources, candidates) {
+                        return Ok(());
+                    }
+                }
+                if !guess.is_empty() {
+                    *candidates = guess;
                     return Ok(());
                 }
             }
@@ -594,11 +760,34 @@ impl JsResolver {
         }
 
         // 3. Check workspace and self `package.json` definitions.
-        if self.resolve_package_spec(file, spec, import_kind, sources, candidates) {
+        let guessed = Cell::new(false);
+        let request = Request {
+            file,
+            subpath: spec,
+            kind: import_kind,
+            published: false,
+            types_only: true,
+            guessed: &guessed,
+        };
+        if self.resolve_package_spec(request, spec, sources, candidates) {
             return Ok(());
         }
 
         Err("package_or_alias")
+    }
+
+    /// Whether `import { type X } from` in this file disappears before it runs.
+    pub fn drops_inline_types(&self, file: &str) -> bool {
+        let mut cur = dir(file);
+        loop {
+            if let Some(drops) = self.drops_types.get(cur) {
+                return *drops;
+            }
+            if cur.is_empty() {
+                return false;
+            }
+            cur = dir(cur);
+        }
     }
 
     fn nearest_tsconfig(&self, file: &str) -> Option<&EffectiveTsConfig> {
@@ -693,9 +882,8 @@ impl JsResolver {
 
     fn resolve_package_spec<'a>(
         &self,
-        file: &str,
+        from: Request,
         spec: &str,
-        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> bool {
@@ -704,7 +892,7 @@ impl JsResolver {
             return false;
         };
 
-        let enclosing_dir = self.nearest_package(file).map(|p| p.dir.as_str());
+        let enclosing_dir = self.nearest_package(from.file).map(|p| p.dir.as_str());
         let selected_dirs: Vec<&String> = if dirs.len() == 1 {
             dirs.iter().collect()
         } else if enclosing_dir.is_some_and(|enc| dirs.iter().any(|d| d == enc)) {
@@ -722,131 +910,127 @@ impl JsResolver {
             }
         };
 
+        let mut exact = false;
         for pkg_dir in selected_dirs {
             let Some(pkg) = self.packages_by_dir.get(pkg_dir) else {
                 continue;
             };
-            self.resolve_in_package(file, pkg, &subpath, import_kind, sources, candidates);
+            // Apart, so that a match in one package cannot hide another one.
+            let mut found = Set::new();
+            for published in [false, true] {
+                let request = Request {
+                    subpath: &subpath,
+                    published,
+                    types_only: true,
+                    ..from
+                };
+                if found.is_empty() {
+                    self.resolve_in_package(request, pkg, sources, &mut found);
+                    exact |= !published && !found.is_empty();
+                }
+            }
+            candidates.extend(found);
         }
+        from.guessed.set(!exact && !candidates.is_empty());
         !candidates.is_empty()
     }
 
     fn resolve_in_package<'a>(
         &self,
-        file: &str,
+        request: Request,
         pkg: &PackageInfo,
-        subpath: &str,
-        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) {
         if let Some(exports) = &pkg.exports {
-            self.resolve_exports(
-                file,
-                pkg,
-                exports,
-                subpath,
-                import_kind,
-                sources,
-                candidates,
-            );
+            self.resolve_exports(request, pkg, exports, sources, candidates);
             return;
         }
-        if subpath == "." {
-            let fields = if import_kind == "require" {
-                [&pkg.main, &pkg.module, &pkg.types]
-            } else {
-                [&pkg.module, &pkg.main, &pkg.types]
-            };
-            for field in fields.into_iter().flatten() {
-                self.resolve_pkg_target(pkg, field, sources, candidates);
-                if !candidates.is_empty() {
-                    return;
-                }
-            }
-            for fallback in ["src/index", "index"] {
-                self.resolve_pkg_target(pkg, fallback, sources, candidates);
-                if !candidates.is_empty() {
-                    return;
-                }
-            }
+        if request.subpath != "." {
+            self.resolve_pkg_target(request, pkg, request.subpath, sources, candidates);
+            return;
+        }
+        let fields = if request.kind == "require" {
+            [&pkg.main, &pkg.module, &pkg.types]
         } else {
-            self.resolve_pkg_target(pkg, subpath, sources, candidates);
+            [&pkg.module, &pkg.main, &pkg.types]
+        };
+        let request = Request {
+            types_only: ![&pkg.main, &pkg.module]
+                .into_iter()
+                .flatten()
+                .any(|target| names_code(target)),
+            ..request
+        };
+        for field in fields.into_iter().flatten() {
+            self.resolve_pkg_target(request, pkg, field, sources, candidates);
+            if !candidates.is_empty() {
+                break;
+            }
+        }
+        // A bundle is named after its source or after the package, so the usual
+        // entry settles several sources but only competes with a single one.
+        if request.published {
+            let exact = Request {
+                published: false,
+                ..request
+            };
+            for fallback in ["src/index", "index"] {
+                let mut found = Set::new();
+                self.resolve_pkg_target(exact, pkg, fallback, sources, &mut found);
+                if !found.is_empty() {
+                    if found.is_subset(candidates) {
+                        candidates.clear();
+                    }
+                    candidates.extend(found);
+                    return;
+                }
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_exports<'a>(
         &self,
-        file: &str,
+        request: Request,
         pkg: &PackageInfo,
         exports: &Value,
-        subpath: &str,
-        import_kind: &str,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) {
         match exports {
             Value::String(_) | Value::Array(_) => {
-                if subpath == "." {
+                if request.subpath == "." {
                     self.resolve_condition_value(
-                        file,
-                        pkg,
-                        exports,
-                        None,
-                        import_kind,
-                        false,
-                        sources,
-                        candidates,
-                        0,
+                        request, pkg, exports, None, false, sources, candidates, 0,
                     );
                 }
             }
             Value::Object(map) => {
                 let is_subpath_map = map.keys().any(|k| k.starts_with('.'));
                 if !is_subpath_map {
-                    if subpath == "." {
+                    if request.subpath == "." {
                         self.resolve_condition_value(
-                            file,
-                            pkg,
-                            exports,
-                            None,
-                            import_kind,
-                            false,
-                            sources,
-                            candidates,
-                            0,
+                            request, pkg, exports, None, false, sources, candidates, 0,
                         );
                     }
                     return;
                 }
-                self.resolve_subpath_map(
-                    file,
-                    pkg,
-                    exports,
-                    subpath,
-                    import_kind,
-                    false,
-                    sources,
-                    candidates,
-                );
+                self.resolve_subpath_map(request, pkg, exports, false, sources, candidates);
             }
             _ => (),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_subpath_map<'a>(
         &self,
-        file: &str,
+        request: Request,
         pkg: &PackageInfo,
         map_val: &Value,
-        subpath: &str,
-        import_kind: &str,
         allow_package_targets: bool,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> bool {
+        let subpath = request.subpath;
         let Some(map) = map_val.as_object() else {
             return false;
         };
@@ -855,11 +1039,10 @@ impl JsResolver {
                 return false;
             }
             self.resolve_condition_value(
-                file,
+                request,
                 pkg,
                 exact,
                 None,
-                import_kind,
                 allow_package_targets,
                 sources,
                 candidates,
@@ -909,11 +1092,10 @@ impl JsResolver {
             return false;
         }
         self.resolve_condition_value(
-            file,
+            request,
             pkg,
             target_val,
             Some(&matched),
-            import_kind,
             allow_package_targets,
             sources,
             candidates,
@@ -925,17 +1107,24 @@ impl JsResolver {
     #[allow(clippy::too_many_arguments)]
     fn resolve_condition_value<'a>(
         &self,
-        file: &str,
+        request: Request,
         pkg: &PackageInfo,
         val: &Value,
         matched: Option<&str>,
-        import_kind: &str,
         allow_package_targets: bool,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
         depth: usize,
     ) {
         if depth > MAX_CONDITION_DEPTH {
+            return;
+        }
+        let request = Request {
+            types_only: request.types_only && (depth > 0 || only_declarations(val)),
+            ..request
+        };
+        // An alias that can mean another package is not surely this file.
+        if request.published && allow_package_targets && depth == 0 && names_package(val) {
             return;
         }
         match val {
@@ -951,17 +1140,17 @@ impl JsResolver {
                         && !target.starts_with('#')
                         && !target.is_empty()
                     {
-                        self.resolve_package_spec(file, &target, import_kind, sources, candidates);
+                        self.resolve_package_spec(request, &target, sources, candidates);
                     }
                     return;
                 }
-                self.resolve_pkg_target(pkg, &target, sources, candidates);
+                self.resolve_pkg_target(request, pkg, &target, sources, candidates);
                 if candidates.is_empty() {
                     if let Some(stem) = matched {
                         if s.contains('*') {
                             if let Some(alt_stem) = strip_js_extension(stem) {
                                 let alt = s.replacen('*', alt_stem, 1);
-                                self.resolve_pkg_target(pkg, &alt, sources, candidates);
+                                self.resolve_pkg_target(request, pkg, &alt, sources, candidates);
                             }
                         }
                     }
@@ -970,11 +1159,10 @@ impl JsResolver {
             Value::Array(arr) => {
                 for item in arr {
                     self.resolve_condition_value(
-                        file,
+                        request,
                         pkg,
                         item,
                         matched,
-                        import_kind,
                         allow_package_targets,
                         sources,
                         candidates,
@@ -986,20 +1174,37 @@ impl JsResolver {
                 }
             }
             Value::Object(obj) => {
-                let conditions = export_conditions(import_kind);
+                let conditions = export_conditions(request.kind);
                 for cond in conditions {
                     if let Some(sub) = obj.get(*cond) {
                         self.resolve_condition_value(
-                            file,
+                            request,
                             pkg,
                             sub,
                             matched,
-                            import_kind,
                             allow_package_targets,
                             sources,
                             candidates,
                             depth + 1,
                         );
+                        // Two platforms can have two sources: keep both.
+                        if let Some(other) = obj
+                            .get("browser")
+                            .filter(|_| request.published && *cond == "node")
+                        {
+                            let mut found = Set::new();
+                            self.resolve_condition_value(
+                                request,
+                                pkg,
+                                other,
+                                matched,
+                                allow_package_targets,
+                                sources,
+                                &mut found,
+                                depth + 1,
+                            );
+                            candidates.extend(found);
+                        }
                         if !candidates.is_empty() {
                             return;
                         }
@@ -1008,11 +1213,10 @@ impl JsResolver {
                 for (k, sub) in obj {
                     if !conditions.contains(&k.as_str()) {
                         self.resolve_condition_value(
-                            file,
+                            request,
                             pkg,
                             sub,
                             matched,
-                            import_kind,
                             allow_package_targets,
                             sources,
                             candidates,
@@ -1030,6 +1234,7 @@ impl JsResolver {
 
     fn resolve_pkg_target<'a>(
         &self,
+        request: Request,
         pkg: &PackageInfo,
         rel_target: &str,
         sources: &'a Map<String, (Lang, String)>,
@@ -1038,9 +1243,31 @@ impl JsResolver {
         let Some(joined) = join(&pkg.dir, rel_target) else {
             return;
         };
+        if request.published {
+            self.resolve_published(request, pkg, &joined, sources, candidates);
+            return;
+        }
         resolve_ts_target(&joined, sources, candidates);
         if !candidates.is_empty() {
             return;
+        }
+
+        // With `rootDir`, the compiler settings say where a declaration comes
+        // from. A bundler can ignore them, so code named beside it decides.
+        if let Some(ts) = self.tsconfigs.get(&pkg.dir).filter(|_| request.types_only) {
+            let out = ts.declaration_dir.as_ref().or(ts.out_dir.as_ref());
+            let tail = out.and_then(|out| strip_dir_prefix(&joined, out));
+            let root = ts.root_dir.as_ref().zip(tail.filter(|t| t.contains(".d.")));
+            // A `rootDir` shared by the repository can lead out of the package.
+            let origin = root
+                .and_then(|(root, tail)| join(root, tail))
+                .filter(|o| pkg.dir.is_empty() || strip_dir_prefix(o, &pkg.dir).is_some());
+            if let Some(origin) = origin {
+                resolve_ts_target(&origin, sources, candidates);
+                if !candidates.is_empty() {
+                    return;
+                }
+            }
         }
 
         // If the target points into a compiled output directory (outDir or dist/build),
@@ -1068,8 +1295,141 @@ impl JsResolver {
             }
         }
         if let Some(alt) = rewritten {
+            // `dist/types` usually holds the declarations of all of `src`.
+            let types = join(&pkg.dir, "src/types").filter(|_| !request.names("types"));
+            let whole = types
+                .and_then(|types| strip_dir_prefix(&alt, &types))
+                .filter(|_| alt.contains(".d."))
+                .and_then(strip_js_extension)
+                .zip(join(&pkg.dir, "src"));
+            if whole.is_some_and(|(tail, src)| {
+                !source_files(&src, tail, SOURCE_EXTENSIONS, sources).is_empty()
+            }) {
+                return;
+            }
             resolve_ts_target(&alt, sources, candidates);
         }
+    }
+
+    /// Find the source of a compiled file whose extension, format folder or
+    /// format suffix differs. Equally good sources are all kept as candidates.
+    fn resolve_published<'a>(
+        &self,
+        request: Request,
+        pkg: &PackageInfo,
+        target: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) {
+        let (Some(src), Some(stem)) = (join(&pkg.dir, "src"), strip_js_extension(target)) else {
+            return;
+        };
+        let mut outputs = Vec::new();
+        if let Some((Some(out_dir), root_dir)) = self.tsconfig_dirs.get(&pkg.dir) {
+            // A `rootDir` above the package says nothing about this package.
+            let root = root_dir.as_deref().filter(|root| {
+                *root == pkg.dir || pkg.dir.is_empty() || strip_dir_prefix(root, &pkg.dir).is_some()
+            });
+            outputs.push((out_dir.clone(), root));
+        }
+        let usual = BUILD_DIRS.iter().filter_map(|d| join(&pkg.dir, d));
+        outputs.extend(usual.map(|d| (d, None)));
+
+        let find = |root: Option<&str>, tail: &str| {
+            let mut found = source_files(&src, tail, SOURCE_EXTENSIONS, sources);
+            if let Some(root) = root {
+                // At the package root, a JavaScript file is often a mere stub.
+                let exts = if root == pkg.dir {
+                    &["ts", "tsx", "mts", "cts"][..]
+                } else {
+                    SOURCE_EXTENSIONS
+                };
+                found.extend(source_files(root, tail, exts, sources));
+            }
+            found
+        };
+        for (out_dir, root) in &outputs {
+            let Some(tail) = strip_dir_prefix(stem, out_dir) else {
+                continue;
+            };
+            let mut tails = vec![tail];
+            let mut rival = None;
+            if let Some((format, rest)) = tail.split_once('/') {
+                let folder = format!("{src}/{format}/");
+                let real = sources
+                    .range(folder.clone()..)
+                    .next()
+                    .is_some_and(|(name, _)| name.starts_with(&folder));
+                if FORMAT_DIRS.contains(&format) && !request.names(format) {
+                    if real {
+                        rival = Some(rest);
+                    } else {
+                        tails.push(rest);
+                    }
+                }
+            }
+            for suffix in FORMAT_SUFFIXES {
+                tails.extend(tail.strip_suffix(suffix));
+            }
+            for tail in tails {
+                let mut found = find(*root, tail);
+                if !found.is_empty() {
+                    // `types/x` can be a real folder or a mere format.
+                    if let Some(rest) = rival {
+                        found.extend(find(*root, rest));
+                    }
+                    candidates.extend(found);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Every source that can stand behind a compiled file: a file before a folder.
+fn source_files<'a>(
+    root: &str,
+    tail: &str,
+    exts: &[&str],
+    sources: &'a Map<String, (Lang, String)>,
+) -> Set<&'a str> {
+    let mut found = Set::new();
+    for index in ["", "/index"] {
+        for ext in exts {
+            let file = join(root, &format!("{tail}{index}.{ext}"));
+            let known = file.and_then(|file| sources.get_key_value(&file));
+            found.extend(known.map(|(name, _)| name.as_str()));
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
+/// Whether a manifest target is code, unlike declarations, styles or data.
+fn names_code(target: &str) -> bool {
+    let other = [".css", ".scss", ".sass", ".less", ".json"];
+    !target.is_empty() && !target.contains(".d.") && !other.iter().any(|e| target.ends_with(e))
+}
+
+/// Whether a manifest value leads to declarations and never to code.
+fn only_declarations(val: &Value) -> bool {
+    match val {
+        Value::String(target) => !names_code(target),
+        Value::Array(items) => items.iter().all(only_declarations),
+        Value::Object(conditions) => conditions.values().all(only_declarations),
+        _ => true,
+    }
+}
+
+/// Whether an `imports` value has a target outside its own package.
+fn names_package(val: &Value) -> bool {
+    match val {
+        Value::String(target) => !target.starts_with("./"),
+        Value::Array(items) => items.iter().any(names_package),
+        Value::Object(conditions) => conditions.values().any(names_package),
+        _ => false,
     }
 }
 
