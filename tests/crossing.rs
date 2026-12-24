@@ -330,6 +330,12 @@ fn a_dependency_that_leads_back_is_a_risk() {
             vec![],
             "a.ts",
         ),
+        ("export const e = () => void\n  a();", vec![], "a.ts"),
+        (
+            "export const e = () => {}\ndeclare const g: () => void\ndeclare function f(): void\ne.Header = a",
+            vec![],
+            "a.ts",
+        ),
         (
             "let x: Array<string>\nconst h = () => a()\nexport const e = () => h()",
             vec![],
@@ -407,6 +413,7 @@ fn neighbours_and_types_are_not_a_risk() {
         "import type { T } from './gone';\nexport const e = (x: T) => x;",
         "import type { e } from './a';\nexport { e };",
         "export type { e } from './a';",
+        "export { type e, a as f } from './a';",
         "export const e = () => 1;\ne.displayName = 'e';",
         "/* a() */ export const e = 'a'; // a()",
     ] {
@@ -527,6 +534,25 @@ fn names_that_are_only_types_are_set_apart() {
         "U type_only",
     ];
     assert_eq!(names("{}"), expected);
+    // Exported again at once.
+    let files = [
+        (
+            "a.ts",
+            "export { type T, f } from './b';\nexport { type U } from './b';\n",
+        ),
+        ("b.ts", b),
+        ("tsconfig.json", "{}"),
+    ];
+    let link = cut(&files, "a.ts", "b.ts");
+    let expected = json!([
+        {"name":"f","status":"no_loop_found"},
+        {"name":"T","status":"type_only"},
+        {"name":"U","status":"type_only"},
+    ]);
+    assert_eq!(
+        (&link["elements"], &link["unnamed"]),
+        (&expected, &json!(0))
+    );
     // The same name taken twice, as a type and as a value.
     let files = [
         (
@@ -750,4 +776,93 @@ fn unread_settings_leave_a_doubt_on_packages() {
     };
     assert_eq!(status("{}"), "no_loop_found");
     assert_eq!(status("{ not json"), "unknown");
+}
+
+#[test]
+fn a_merge_before_the_cut_is_taken_into_account() {
+    let files = [
+        (
+            "a.ts",
+            "import { e, f } from './b';\nexport const a = () => e(f);\n",
+        ),
+        (
+            "b.ts",
+            "import { a } from './a';\nimport { c } from './c';\nimport { g } from './g';\nexport const z = a;\nexport const e = () => c;\nexport const f = () => g;\n",
+        ),
+        ("c.ts", "export const c = 1;\n"),
+        (
+            "d.ts",
+            "import { a } from './a';\nimport { x } from '@/x';\nexport const d = () => a(x);\n",
+        ),
+        ("g.ts", "export const g = 1;\n"),
+        ("main.ts", "import './a';\nimport './d';\n"),
+    ];
+    let raw = arch_capture::capture(project(&files).path()).unwrap();
+    let id = |file: &str| {
+        raw["graph"]["fileModules"][file]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let [a, b, c, d, g] = ["a.ts", "b.ts", "c.ts", "d.ts", "g.ts"].map(id);
+    // Merge one module into another, then cut a -> b.
+    let status = |merged: (&str, &str), extra: Vec<(String, String)>| {
+        let (from, into) = merged;
+        let mut config = Config::load(None, None, None).unwrap();
+        config.cat.discover = false;
+        let edges = raw["graph"]["edges"].as_array().unwrap();
+        let pair = |e: &Value| {
+            (
+                e["from"].as_str().unwrap().to_owned(),
+                e["to"].as_str().unwrap().to_owned(),
+            )
+        };
+        config.cat.actions = vec![
+            Action {
+                id: "merge".into(),
+                kind: "merge_modules".into(),
+                subject: from.into(),
+                targets: vec![into.into()],
+                files: files.iter().map(|f| f.0.to_owned()).collect(),
+                remove_edges: edges
+                    .iter()
+                    .map(pair)
+                    .filter(|(x, y)| x == from || y == from)
+                    .collect(),
+                add_edges: extra,
+                retire: vec![from.into()],
+                ..Default::default()
+            },
+            Action {
+                id: "cut".into(),
+                kind: "introduce_port".into(),
+                subject: b.clone(),
+                targets: vec![a.clone(), b.clone()],
+                files: vec!["a.ts".into(), "b.ts".into(), "port.ts".into()],
+                create: [("port".to_owned(), "port.ts".to_owned())].into(),
+                remove_edges: vec![(a.clone(), b.clone())],
+                add_edges: vec![(a.clone(), "port".into()), (b.clone(), "port".into())],
+                requires: vec!["merge".into()],
+                ..Default::default()
+            },
+        ];
+        let report = plan::compute(&config, &raw, 10, "maintenance", 50, true).unwrap();
+        let options = report["recommendations"]["options"].as_array().unwrap();
+        let both = options
+            .iter()
+            .find(|o| o["steps"].as_array().unwrap().len() == 2);
+        both.unwrap_or_else(|| panic!("{report}"))["steps"][1]["crossing"][0].clone()
+    };
+    // What `e` needs is now in a module that leads back.
+    let link = status((&c, &d), vec![(b.clone(), d.clone())]);
+    assert_eq!(
+        link["elements"],
+        json!([
+            {"name":"e","status":"may_loop","through":["d.ts"]},
+            {"name":"f","status":"no_loop_found"},
+        ])
+    );
+    // The names of the merged file are not those that the facts give.
+    let link = status((&g, &b), vec![]);
+    assert_eq!((&link["known"], &link["count"]), (&json!(false), &json!(0)));
 }

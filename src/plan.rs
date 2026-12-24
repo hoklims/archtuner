@@ -1017,7 +1017,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             if !named
                 && ["introduce_port", "move_symbol", "split_module"].contains(&action.kind.as_str())
             {
-                steps[i]["crossing"] = crossing::crossing(raw, action, &graph);
+                steps[i]["crossing"] = crossing::crossing(raw, &actions[..i], action, &graph);
             }
         }
         options.push(json!({"selected":is_selected,"actions":actions,"steps":steps,

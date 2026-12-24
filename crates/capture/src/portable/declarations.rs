@@ -7,6 +7,9 @@ use super::lex::Token;
 use super::scan::{opens, scan};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
+/// Kind of a path behind `export { type X } from`. The settings decide.
+pub(super) const INLINE_TYPE: &str = "inline_type";
+
 /// One name taken from another file. Without `symbol`, the whole module.
 pub(super) struct Binding<'a> {
     /// Position of the statement, shared by all its names.
@@ -80,6 +83,10 @@ fn starts(v: &[Token], from: usize, i: usize) -> bool {
     let types = word(v, from) == "type"
         || matches!(word(v, from), "export" | "declare") && word(v, from + 1) == "type";
     let ends = previous.ends || previous.word() == ">" && (declares || types);
+    // `void` ends a type, or waits for a value.
+    if previous.word() == "void" && !declares && !types && !matches!(before, "." | ":") {
+        return false;
+    }
     if declares {
         return ends && (line || previous.word() == "}");
     }
@@ -375,10 +382,10 @@ impl<'a> Declarations<'a> {
             }
             return true;
         }
-        for (local, exported, _) in braces(v, at) {
+        for (local, exported, inline_type) in braces(v, at) {
             if let Some(path) = path {
-                self.bind((from, path, kind), Some(local), None, false);
-                self.reexport(exported, kind, path);
+                self.bind((from, path, kind), Some(local), None, inline_type);
+                self.reexport(exported, if inline_type { INLINE_TYPE } else { kind }, path);
             } else if local != exported && name(exported) {
                 self.items.entry(exported).or_default().uses.insert(local);
             }

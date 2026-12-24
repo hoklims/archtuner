@@ -669,8 +669,11 @@ fn describe<'a>(
                 if erased {
                     import["type"] = json!(true);
                 } else {
-                    statements.entry(b.statement).or_insert((to, true)).1 &= b.symbol.is_some();
                     locals.extend(b.local);
+                }
+                // The map counts `export { type X } from` as a runtime link.
+                if !erased || b.kind == "reexport" {
+                    statements.entry(b.statement).or_insert((to, true)).1 &= b.symbol.is_some();
                 }
                 imports.push(import);
             }
@@ -701,8 +704,12 @@ fn describe<'a>(
     for (name, item) in &found.items {
         let mut opaque = item.opaque;
         let mut paths = Map::<&str, usize>::new();
-        for (kind, path) in item.paths.iter().filter(|(kind, _)| *kind != "type") {
-            match find(path, kind) {
+        for &(kind, path) in &item.paths {
+            let inline = kind == declarations::INLINE_TYPE;
+            if kind == "type" || inline && drops_inline_types {
+                continue;
+            }
+            match find(path, if inline { "reexport" } else { kind }) {
                 Ok(Some(to)) => *paths.entry(&mapping[to]).or_default() += 1,
                 Ok(None) => (),
                 Err(()) => opaque = true,

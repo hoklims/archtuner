@@ -138,8 +138,18 @@ fn unnamed(raw: &J, from: &str, to: &str) -> u64 {
     others + whole.count() as u64
 }
 
+/// The module that holds this one after the merges of the steps before.
+fn holder<'a>(mut id: &'a str, earlier: &[&'a Action]) -> &'a str {
+    for step in earlier {
+        if step.retire.iter().any(|r| r == id) {
+            id = step.targets.first().map_or(id, String::as_str);
+        }
+    }
+    id
+}
+
 /// Describe each link that a step cuts, on the graph that this step leaves.
-pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
+pub(super) fn crossing(raw: &J, earlier: &[&Action], action: &Action, after: &Graph) -> J {
     // The Rust facts leave out functions, traits and constants. They can
     // reveal a loop but never rule one out.
     let rust = raw["relocation"].is_object();
@@ -150,7 +160,8 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
     };
     let runtime = after.runtime();
     let unsettled = list(&raw["declarations"]["unsettled"]).iter();
-    let doubtful = reaching(&runtime, unsettled.filter_map(J::as_str).collect());
+    let unsettled = unsettled.filter_map(J::as_str);
+    let doubtful = reaching(&runtime, unsettled.map(|id| holder(id, earlier)).collect());
     let created: Vec<_> = action.create.keys().collect();
     let mut back = Map::new();
     let mut sources = Map::new();
@@ -163,8 +174,14 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
             [] if action.add_edges.is_empty() => Some(from),
             _ => None,
         };
+        // The facts describe each file before a merge brought names to it.
+        let merged = earlier
+            .iter()
+            .filter(|a| !a.retire.is_empty())
+            .any(|a| a.targets.contains(from) || a.targets.contains(to));
+        let known = if merged { &J::Null } else { &facts[from] };
         let mut names = Map::new();
-        for import in list(&facts[from]["imports"]) {
+        for import in list(&known["imports"]) {
             if import["to"] == *to
                 && named(import)
                 && let Some(name) = import["symbol"].as_str()
@@ -184,6 +201,8 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
                     .entry(place)
                     .or_insert_with(|| reaching(&runtime, vec![place]));
                 found = source.trace(name, &mut followed);
+                found.needs = found.needs.iter().map(|id| holder(id, earlier)).collect();
+                found.sure &= found.needs.iter().all(|id| after.nodes.contains(*id));
                 found.sure &= found.needs.iter().all(|id| !doubtful.contains(id));
                 found.needs.retain(|id| *id != place && back.contains(id));
                 match (found.needs.is_empty(), found.sure && !rust) {
@@ -220,7 +239,7 @@ pub(super) fn crossing(raw: &J, action: &Action, after: &Graph) -> J {
                 element
             })
             .collect();
-        let unnamed = unnamed(raw, from, to);
+        let unnamed = if merged { 0 } else { unnamed(raw, from, to) };
         links.push(json!({"from":from,"to":to,"file":after.first_file(to),
             "known":count + unnamed as usize > 0,"elements":elements,"count":count,"unnamed":unnamed}));
     }
