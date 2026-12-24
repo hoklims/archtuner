@@ -63,9 +63,18 @@ struct PathRule {
     targets: Vec<String>,
 }
 
+/// Options that keep `import { type X } from` in the compiled program.
+const KEEPS_TYPES: [&str; 3] = [
+    "verbatimModuleSyntax",
+    "preserveValueImports",
+    "importsNotUsedAsValues",
+];
+
 #[derive(Clone, Debug, Default)]
 struct RawTsConfig {
     extends: Vec<String>,
+    references: Vec<String>,
+    keeps_types: [Option<bool>; 3],
     base_url: Option<String>,
     paths: Option<Vec<PathRule>>,
     out_dir: Option<String>,
@@ -75,6 +84,10 @@ struct RawTsConfig {
 
 #[derive(Clone, Debug, Default)]
 struct EffectiveTsConfig {
+    /// Whether each of `KEEPS_TYPES` is on.
+    keeps_types: [Option<bool>; 3],
+    /// Some inherited settings could not be read.
+    partial: bool,
     base_url: Option<String>,
     paths_base: String,
     paths: Vec<PathRule>,
@@ -124,6 +137,8 @@ pub(super) struct JsResolver {
     packages_by_dir: Map<String, PackageInfo>,
     packages_by_name: Map<String, Vec<String>>,
     tsconfig_dirs: Map<String, (Option<String>, Option<String>)>,
+    /// For each directory with settings, whether `import { type X } from` disappears.
+    drops_types: Map<String, bool>,
 }
 
 /// Strip JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`.
@@ -270,7 +285,18 @@ fn parse_raw_tsconfig(val: &Value) -> RawTsConfig {
             }
         }
     }
+    if let Some(list) = val.get("references").and_then(Value::as_array) {
+        cfg.references = list
+            .iter()
+            .filter_map(|r| r.get("path").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .collect();
+    }
     if let Some(co) = val.get("compilerOptions").and_then(Value::as_object) {
+        cfg.keeps_types = KEEPS_TYPES.map(|name| {
+            let value = co.get(name).filter(|v| !v.is_null())?;
+            Some(*value != Value::Bool(false) && value.as_str() != Some("remove"))
+        });
         cfg.base_url = co
             .get("baseUrl")
             .and_then(Value::as_str)
@@ -416,11 +442,15 @@ fn resolve_effective_tsconfig(
     depth: usize,
     visited: &mut Set<String>,
 ) -> EffectiveTsConfig {
+    let unread = EffectiveTsConfig {
+        partial: true,
+        ..Default::default()
+    };
     let Some(raw) = raw_configs.get(path) else {
-        return EffectiveTsConfig::default();
+        return unread;
     };
     if depth > MAX_EXTENDS_DEPTH || !visited.insert(path.to_owned()) {
-        return EffectiveTsConfig::default();
+        return unread;
     }
     let cfg_dir = dir(path);
     let mut effective = EffectiveTsConfig {
@@ -448,7 +478,16 @@ fn resolve_effective_tsconfig(
             if parent.declaration_dir.is_some() {
                 effective.declaration_dir = parent.declaration_dir;
             }
+            for (own, inherited) in effective.keeps_types.iter_mut().zip(parent.keeps_types) {
+                *own = inherited.or(*own);
+            }
+            effective.partial |= parent.partial;
+        } else {
+            effective.partial = true;
         }
+    }
+    for (own, set) in effective.keeps_types.iter_mut().zip(raw.keeps_types) {
+        *own = set.or(*own);
     }
 
     if let Some(base_url) = &raw.base_url {
@@ -487,8 +526,45 @@ fn resolve_effective_tsconfig(
     effective
 }
 
+/// Whether `import { type X } from` disappears under the settings in `path`.
+/// Any doubt, including about the other settings used beside it, means no.
+fn drops_types(path: &str, raw_configs: &Map<String, RawTsConfig>, unread: &Set<String>) -> bool {
+    let cfg_dir = dir(path);
+    let is_settings = |p: &str| {
+        dir(p) == cfg_dir && {
+            let name = p.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            name.starts_with("tsconfig.") && name.ends_with(".json")
+        }
+    };
+    if !is_settings(path) || unread.iter().any(|p| is_settings(p)) {
+        return false;
+    }
+    // Often an empty `tsconfig.json` points to `tsconfig.app.json`. A reference
+    // to a directory or its `tsconfig.json` concerns another project.
+    let named = raw_configs[path].references.iter().filter(|p| {
+        let name = p.rsplit('/').next().unwrap_or("");
+        name.ends_with(".json") && name != "tsconfig.json"
+    });
+    let mut used: Set<Option<String>> = named.map(|p| join(cfg_dir, p)).collect();
+    used.extend(
+        raw_configs
+            .keys()
+            .filter(|p| is_settings(p))
+            .cloned()
+            .map(Some),
+    );
+    used.iter().all(|p| {
+        p.as_ref().is_some_and(|p| {
+            let eff = resolve_effective_tsconfig(p, raw_configs, 0, &mut Set::new());
+            !eff.partial && !eff.keeps_types.contains(&Some(true))
+        })
+    })
+}
+
 impl JsResolver {
-    pub fn build(manifests: &Map<String, String>) -> Self {
+    /// `unread` names the settings files found but not read.
+    pub fn build(manifests: &Map<String, String>, unread: &Set<String>) -> Self {
+        let mut unread = unread.clone();
         let mut raw_tsconfigs = Map::new();
         let mut raw_packages = Vec::new();
         let mut workspace_globs = Vec::new();
@@ -542,6 +618,8 @@ impl JsResolver {
             } else if name.ends_with(".json") {
                 if let Some(val) = parse_jsonc(text) {
                     raw_tsconfigs.insert(path.clone(), parse_raw_tsconfig(&val));
+                } else {
+                    unread.insert(path.clone());
                 }
             }
         }
@@ -561,12 +639,18 @@ impl JsResolver {
             }
         }
         for (cfg_dir, path) in primary_by_dir {
+            let drops = drops_types(&path, &raw_tsconfigs, &unread);
+            resolver.drops_types.insert(cfg_dir.clone(), drops);
             let mut visited = Set::new();
             let eff = resolve_effective_tsconfig(&path, &raw_tsconfigs, 0, &mut visited);
             resolver
                 .tsconfig_dirs
                 .insert(cfg_dir.clone(), (eff.out_dir.clone(), eff.root_dir.clone()));
             resolver.tsconfigs.insert(cfg_dir, eff);
+        }
+
+        for path in &unread {
+            resolver.drops_types.insert(dir(path).to_owned(), false);
         }
 
         for mut pkg in raw_packages {
@@ -663,6 +747,20 @@ impl JsResolver {
         }
 
         Err("package_or_alias")
+    }
+
+    /// Whether `import { type X } from` in this file disappears before it runs.
+    pub fn drops_inline_types(&self, file: &str) -> bool {
+        let mut cur = dir(file);
+        loop {
+            if let Some(drops) = self.drops_types.get(cur) {
+                return *drops;
+            }
+            if cur.is_empty() {
+                return false;
+            }
+            cur = dir(cur);
+        }
     }
 
     fn nearest_tsconfig(&self, file: &str) -> Option<&EffectiveTsConfig> {

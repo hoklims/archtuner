@@ -66,12 +66,129 @@ fn runtime_or_doubtful_links_still_close_a_cycle() {
         // A default import whose local name is `type`.
         "import type from './b';",
         "import type, { b } from './b';",
-        // Whether this statement survives compilation depends on the settings.
+        // Without a tsconfig.json, nothing says that this statement disappears.
         "import { type B } from './b';",
         // One runtime import is enough.
         "import type { B } from './b';\nimport { b } from './b';",
     ] {
         assert_eq!(cycles(back), 2, "{back}");
+    }
+}
+
+/// Modules in cycles when `a.ts` runs `back` and `b.ts` imports it for real.
+fn cycles_in(back: &str, configs: &[(&str, &str)]) -> Value {
+    let mut files = vec![("src/a.ts", back), ("src/b.ts", "import { a } from './a';")];
+    files.extend_from_slice(configs);
+    let v = scan(&files);
+    assert_eq!(v["edges"], 2, "both links stay visible: {back} {configs:?}");
+    v["cycle_modules"].clone()
+}
+
+const INLINE: &str = "import { type B } from './b';";
+const KEEP: &str = r#"{"compilerOptions":{"verbatimModuleSyntax":true}}"#;
+
+#[test]
+fn inline_type_imports_disappear_when_the_settings_say_so() {
+    let plain = [("tsconfig.json", "{}")];
+    for back in [
+        INLINE,
+        "import { type B, type C as D, } from './b';",
+        "import {\n  type B, // note\n  type C,\n} from './b';",
+        // A type named `as`, then the same type renamed.
+        "import { type as } from './b';",
+        "import { type as as x } from './b';",
+        r#"import { type "a-b" as x } from './b';"#,
+    ] {
+        assert_eq!(cycles_in(back, &plain), 0, "{back}");
+    }
+    for back in [
+        "import { type B, c } from './b';",
+        "import { c, type B } from './b';",
+        "import d, { type B } from './b';",
+        "import {} from './b';",
+        // Values named `type` or `as`.
+        "import { type } from './b';",
+        "import { type, type B } from './b';",
+        "import { type as x } from './b';",
+        "import { type as as } from './b';",
+        // Bundlers disagree on this one.
+        "export { type B } from './b';",
+        "import { type B } from './b';\nimport './b';",
+    ] {
+        assert_eq!(cycles_in(back, &plain), 2, "{back}");
+    }
+    // Plain JavaScript has no such syntax.
+    let v = scan(&[
+        ("tsconfig.json", "{}"),
+        ("a.js", INLINE),
+        ("b.js", "import './a';"),
+    ]);
+    assert_eq!(v["cycle_modules"], 2);
+}
+
+#[test]
+fn inline_type_imports_follow_the_effective_settings() {
+    let off = r#"{"extends":"./base.json","compilerOptions":{"verbatimModuleSyntax":false}}"#;
+    let gone: &[&[(&str, &str)]] = &[
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"isolatedModules":true}}"#,
+        )],
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"importsNotUsedAsValues":"remove"}}"#,
+        )],
+        &[
+            ("tsconfig.json", r#"{"extends":"./base.json"}"#),
+            ("base.json", "{}"),
+        ],
+        // The closest value wins.
+        &[("tsconfig.json", off), ("base.json", KEEP)],
+        &[("tsconfig.json", KEEP), ("src/tsconfig.json", "{}")],
+        // A project reference to another package says nothing about this one.
+        &[
+            (
+                "src/tsconfig.json",
+                r#"{"references":[{"path":"../other"}]}"#,
+            ),
+            ("other/tsconfig.json", KEEP),
+        ],
+    ];
+    for configs in gone {
+        assert_eq!(cycles_in(INLINE, configs), 0, "{configs:?}");
+    }
+    let app = r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#;
+    let far = r#"{"files":[],"references":[{"path":"./config/app.json"}]}"#;
+    let large = format!("{{}}{}", " ".repeat(512 * 1024));
+    let kept: &[&[(&str, &str)]] = &[
+        &[("tsconfig.json", KEEP)],
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"preserveValueImports":true}}"#,
+        )],
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"importsNotUsedAsValues":"error"}}"#,
+        )],
+        &[
+            ("tsconfig.json", r#"{"extends":"./base.json"}"#),
+            ("base.json", KEEP),
+        ],
+        // Settings that cannot be read leave a doubt.
+        &[("tsconfig.json", r#"{"extends":"@acme/tsconfig"}"#)],
+        &[("tsconfig.json", r#"{"extends":"./missing.json"}"#)],
+        &[("tsconfig.json", "{}"), ("src/tsconfig.json", "{ broken")],
+        &[("tsconfig.json", "{}"), ("src/tsconfig.json", &large)],
+        &[("jsconfig.json", "{}")],
+        // The application settings often live beside an empty tsconfig.json.
+        &[("tsconfig.json", app), ("tsconfig.app.json", KEEP)],
+        &[("tsconfig.json", "{}"), ("tsconfig.app.json", KEEP)],
+        &[("tsconfig.json", "{}"), ("tsconfig.app.json", "{ broken")],
+        &[("tsconfig.json", far)],
+    ];
+    for configs in kept {
+        let names: Vec<_> = configs.iter().map(|c| c.0).collect();
+        assert_eq!(cycles_in(INLINE, configs), 2, "{names:?}");
     }
 }
 
