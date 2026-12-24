@@ -70,6 +70,52 @@ fn projection(out: &mut String, p: &J) {
     }
 }
 
+/// What an option changes, without any time.
+fn effects(out: &mut String, o: &J, before: &J) {
+    out.push_str(
+        "\n| Périmètre | Fichiers concernés (minimum) | Modules en cycle |\n|---|---:|---:|\n",
+    );
+    let actions = o["actions"].as_array().unwrap();
+    for (key, name, n) in [
+        ("plan", "Plan complet", actions.len()),
+        ("first_step", "Première étape", 1),
+    ] {
+        let files = actions[..n]
+            .iter()
+            .flat_map(|a| a["files"].as_array().unwrap())
+            .filter_map(J::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        writeln!(
+            out,
+            "| {name} | {} | {before} → {} |",
+            files.len(),
+            o[key]["cycle_modules"]
+        )
+        .unwrap();
+    }
+}
+
+fn economics(out: &mut String, o: &J) {
+    out.push_str("\n| Périmètre | Migration maximale | Risque | Gain net estimé | Modules en cycle |\n|---|---:|---:|---:|---:|\n");
+    for (key, name) in [("plan", "Plan complet"), ("first_step", "Première étape")] {
+        let e = &o[key];
+        writeln!(
+            out,
+            "| {name} | {} min | {} min | **{}** | {} |",
+            e["migration_max_min"],
+            e["risk_min"],
+            minutes(&e["net_milli_min"]),
+            e["cycle_modules"]
+        )
+        .unwrap();
+    }
+    if o["plan"]["meets_threshold"] == true {
+        writeln!(out,"\nUn surcoût de {} min dans chaque scénario suffirait à faire échouer le critère de gain du plan.",o["plan"]["extra_cost_to_miss_min"]).unwrap();
+    } else {
+        out.push_str("\nLe gain du plan ne satisfait pas le seuil requis.\n");
+    }
+}
+
 pub(crate) fn recommendations(report: &J) -> String {
     let search = &report["search"];
     let r = &report["recommendations"];
@@ -82,11 +128,21 @@ pub(crate) fn recommendations(report: &J) -> String {
         search["reason"].as_str().unwrap()
     )
     .unwrap();
+    // Nobody stated how often this project changes: show no time.
+    let assumed = r["default_forecast"] == true;
+    if assumed {
+        out.push_str("Le choix et l’ordre des options reposent sur des hypothèses par défaut, qui ne viennent pas de ce projet. Aucun temps n’est donc affiché. Pour estimer des gains, indiquer la fréquence des changements et leur coût dans un fichier passé avec `--forecast`, sous un nouveau `forecast_id`.\n\n");
+    } else {
+        write!(
+            out,
+            "Horizon de {} jours · Seuil de gain de {} min · ",
+            r["horizon_days"], r["minimum_gain_min"]
+        )
+        .unwrap();
+    }
     writeln!(
         out,
-        "Horizon de {} jours · Seuil de gain de {} min · {} états évalués sur {} · {}\n",
-        r["horizon_days"],
-        r["minimum_gain_min"],
+        "{} états évalués sur {} · {}\n",
         search["evaluated"],
         r["limit"],
         code(r["stop"].as_str().unwrap())
@@ -127,7 +183,17 @@ pub(crate) fn recommendations(report: &J) -> String {
     } else {
         "admissibilité non établie"
     };
-    writeln!(out,"**Conserver l’existant** · {state} · {} modules en cycle · Gain net de référence de 0 min.\n",keep["cycle_modules"]).unwrap();
+    writeln!(
+        out,
+        "**Conserver l’existant** · {state} · {} modules en cycle{}.\n",
+        keep["cycle_modules"],
+        if assumed {
+            ""
+        } else {
+            " · Gain net de référence de 0 min"
+        }
+    )
+    .unwrap();
     if keep["admissible"] != true {
         writeln!(
             out,
@@ -172,23 +238,10 @@ pub(crate) fn recommendations(report: &J) -> String {
                 .unwrap();
             }
         }
-        out.push_str("\n| Périmètre | Migration maximale | Risque | Gain net estimé | Modules en cycle |\n|---|---:|---:|---:|---:|\n");
-        for (key, name) in [("plan", "Plan complet"), ("first_step", "Première étape")] {
-            let e = &o[key];
-            writeln!(
-                out,
-                "| {name} | {} min | {} min | **{}** | {} |",
-                e["migration_max_min"],
-                e["risk_min"],
-                minutes(&e["net_milli_min"]),
-                e["cycle_modules"]
-            )
-            .unwrap();
-        }
-        if o["plan"]["meets_threshold"] == true {
-            writeln!(out,"\nUn surcoût de {} min dans chaque scénario suffirait à faire échouer le critère de gain du plan.",o["plan"]["extra_cost_to_miss_min"]).unwrap();
+        if assumed {
+            effects(&mut out, o, &keep["cycle_modules"]);
         } else {
-            out.push_str("\nLe gain du plan ne satisfait pas le seuil requis.\n");
+            economics(&mut out, o);
         }
         if !o["blockers"].as_array().unwrap().is_empty() {
             writeln!(out, "\nExécution bloquée · {}", reasons(&o["blockers"])).unwrap();
@@ -235,6 +288,10 @@ pub(crate) fn recommendations(report: &J) -> String {
             }
         }
         out.push('\n');
+    }
+    if assumed {
+        out.push_str("Le nombre de fichiers est un minimum · un fichier qui déclare ou réexporte un module peut s’y ajouter. Les hypothèses et les fichiers connus figurent dans `decision.json`.\n");
+        return out;
     }
     out.push_str("Ces estimations dépendent des scénarios et des liens observés. Le gain net intègre la migration, le risque et les paramètres de prudence. Le temps réellement économisé reste à mesurer. Les hypothèses et les fichiers concernés figurent dans `decision.json`.\n");
     out

@@ -2,18 +2,18 @@ use arch_engine::{J, model::Config, plan};
 use serde_json::json;
 use std::path::Path;
 
-#[test]
-fn cli_exports_the_modeled_gain_and_its_breakpoint() {
+/// `simulate` on the historical graph, with or without a forecast.
+fn simulate(forecast: Option<&Path>) -> (J, String) {
     let tmp = tempfile::tempdir().unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_archtuner"))
-        .args([
-            "simulate",
-            "--graph",
-            "docs/self/before.json",
-            "--catalog",
-            "examples/self-catalog.json",
-            "--out",
-        ])
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_archtuner"));
+    if let Some(file) = forecast {
+        command.arg("simulate").arg("--forecast").arg(file);
+    } else {
+        command.arg("simulate");
+    }
+    let out = command
+        .args(["--graph", "docs/self/before.json"])
+        .args(["--catalog", "examples/self-catalog.json", "--out"])
         .arg(tmp.path())
         .output()
         .unwrap();
@@ -29,6 +29,13 @@ fn cli_exports_the_modeled_gain_and_its_breakpoint() {
         serde_json::from_slice::<J>(&out.stdout).unwrap()
     );
     let md = std::fs::read_to_string(tmp.path().join("recommendations.md")).unwrap();
+    (report, md)
+}
+
+#[test]
+fn cli_exports_the_modeled_gain_and_its_breakpoint() {
+    let (report, md) = simulate(Some(Path::new("examples/self-forecast.json")));
+    assert_eq!(report["recommendations"]["default_forecast"], false);
     for text in [
         "126,5 min",
         "81,5 min",
@@ -39,6 +46,49 @@ fn cli_exports_the_modeled_gain_and_its_breakpoint() {
     ] {
         assert!(md.contains(text), "{text}");
     }
+}
+
+#[test]
+fn times_are_hidden_under_the_default_forecast() {
+    let (own, _) = simulate(Some(Path::new("examples/self-forecast.json")));
+    let (report, md) = simulate(None);
+    assert_eq!(report["recommendations"]["default_forecast"], true);
+    let mut words = md.split(|c: char| !c.is_alphanumeric());
+    assert!(!words.any(|word| word == "min"), "{md}");
+    for text in ["Gain net", "Horizon", "surcoût", "seuil"] {
+        assert!(!md.contains(text), "{text}: {md}");
+    }
+    let cycles = &report["recommendations"]["keep"]["cycle_modules"];
+    let first = &report["recommendations"]["options"][0];
+    let row = |name: &str, files: usize, key: &str| {
+        let after = &first[key]["cycle_modules"];
+        format!("| {name} | {files} | {cycles} → {after} |")
+    };
+    assert!(md.contains(&row("Plan complet", 8, "plan")), "{md}");
+    assert!(md.contains(&row("Première étape", 4, "first_step")), "{md}");
+    assert!(md.contains("--forecast"));
+    // Advice, order and figures for other tools do not depend on the display.
+    assert_eq!(
+        report["recommendations"]["options"],
+        own["recommendations"]["options"]
+    );
+
+    // The file written by `archtuner init` holds the same values.
+    let copy = tempfile::tempdir().unwrap();
+    let file = copy.path().join("forecast.json");
+    std::fs::write(&file, include_str!("../examples/default-forecast.json")).unwrap();
+    assert_eq!(simulate(Some(&file)).1, md);
+
+    // Any stated frequency or cost makes it a forecast of the project.
+    let mut forecast = Config::load(None, None, None).unwrap().f;
+    assert!(forecast.is_default());
+    forecast.source_id = Some("src_1".into());
+    forecast.previous_drift_bp = Some(10);
+    assert!(forecast.is_default());
+    forecast.scenarios[0]
+        .frequency
+        .insert("all_modules".into(), 3);
+    assert!(!forecast.is_default());
 }
 
 fn historical() -> (Config, J) {

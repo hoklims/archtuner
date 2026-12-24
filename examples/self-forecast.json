@@ -1,0 +1,19 @@
+{
+  "forecast_id": "self",
+  "domain_id": "local-graph-v1",
+  "intent_id": "maintain",
+  "horizon_days": 90,
+  "per_consumer_min": 5,
+  "per_edge_min": 3,
+  "per_cycle_min": 12,
+  "scenarios": [
+    {
+      "id": "central",
+      "mass_bp": 10000,
+      "frequency": {
+        "all_modules": 2
+      }
+    }
+  ],
+  "observed_only": true
+}

@@ -1013,7 +1013,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             "plan":review::economics(&full,min)?,"first_step":review::economics(&step,min)?,"blockers":blockers}));
     }
     let (pre, term, why) = d.gate(&d.start, &[]);
-    let recommendations = json!({"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
+    let recommendations = json!({"default_forecast":c.f.is_default(),"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
         "cut_bp":c.p.cut_bp,"lambda_bp":c.p.lambda_bp,"tail_bp":c.p.tail_bp,
         "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"omitted_unranked":omitted.unranked,"generated_targets":omitted.generated.len(),"oversized_merges":omitted.merges.len(),
         "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
