@@ -223,19 +223,17 @@ fn discover(
             let mut batch = proposals(raw, base, c, &index, link, &mut details, &mut skipped);
             batch.retain(|a| filter.accepts(a));
             batch.retain(|a| spares(a, &generated, &mut seen.generated));
-            batch.retain(|a| {
-                let short = a.kind != "merge_modules"
-                    || index.lines(&link.0) + index.lines(&link.1) <= MAX_MERGED_LINES;
-                if !short {
-                    let (a, b) = link;
-                    let pair = if a < b { (a, b) } else { (b, a) };
-                    seen.merges.insert((pair.0.clone(), pair.1.clone()));
-                }
-                short
-            });
+            let found_here = batch.len();
+            batch.retain(|a| a.kind != "merge_modules" || merges_short(a, &index.lines));
+            let long = batch.len() < found_here;
             if out.len() + batch.len() > room {
                 seen.links = list.len() - i;
                 break;
+            }
+            if long {
+                let (a, b) = link;
+                let pair = if a < b { (a, b) } else { (b, a) };
+                seen.merges.insert((pair.0.clone(), pair.1.clone()));
             }
             seen.actions += skipped;
             details.retain(|id, _| batch.iter().any(|a| a.id == *id));
@@ -388,6 +386,26 @@ fn proposals(
     out
 }
 
+/// Lines of each module. An unknown length counts as zero.
+fn lengths(raw: &J) -> Map<&str, u64> {
+    let modules = raw["graph"]["modules"].as_array();
+    modules
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m["id"].as_str()?, m["loc"].as_u64()?)))
+        .collect()
+}
+/// Lines of the module that a merge creates.
+fn merged(action: &Action, lines: &Map<&str, u64>) -> u64 {
+    let parts = action.targets.iter().take(1).chain(&action.retire);
+    parts.fold(0, |sum, id| {
+        sum.saturating_add(lines.get(id.as_str()).copied().unwrap_or(0))
+    })
+}
+fn merges_short(action: &Action, lines: &Map<&str, u64>) -> bool {
+    merged(action, lines) <= MAX_MERGED_LINES
+}
+
 /// Facts read once for all links.
 struct Index<'a> {
     /// Pairs joined by exactly one import.
@@ -410,12 +428,6 @@ impl<'a> Index<'a> {
         for id in base.edges.iter().flat_map(|(a, b)| [a, b]) {
             *degree.entry(id.as_str()).or_default() += 1;
         }
-        let modules = raw["graph"]["modules"].as_array();
-        let lines = modules
-            .into_iter()
-            .flatten()
-            .filter_map(|m| Some((m["id"].as_str()?, m["loc"].as_u64()?)))
-            .collect();
         let listed = raw["files"].as_object();
         let names = base
             .owners
@@ -426,7 +438,7 @@ impl<'a> Index<'a> {
         Self {
             single,
             degree,
-            lines,
+            lines: lengths(raw),
             names,
         }
     }
@@ -434,10 +446,6 @@ impl<'a> Index<'a> {
         let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
         let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
         format!("{folder}/{stem}").to_lowercase()
-    }
-    /// Unknown lengths count as zero.
-    fn lines(&self, id: &str) -> u64 {
-        self.lines.get(id).copied().unwrap_or(0)
     }
     fn taken(&self, file: &str) -> bool {
         let name = Self::name(file);
@@ -584,6 +592,7 @@ fn available(
 }
 
 struct Domain<'a> {
+    lines: Map<&'a str, u64>,
     ctx: EvaluationContext<'a>,
     start: Evaluation,
     ops: Vec<Action>,
@@ -728,6 +737,11 @@ impl Problem for Domain<'_> {
             graph = graph.apply(&self.ops[i]).ok_or("bad prefix")?;
         }
         let prior = path.iter().map(|&i| &self.ops[i]).collect::<Vec<_>>();
+        let mut lines = self.lines.clone();
+        for a in prior.iter().filter(|a| a.kind == "merge_modules") {
+            let total = merged(a, &lines);
+            lines.insert(&a.targets[0], total);
+        }
         Ok(self
             .ops
             .iter()
@@ -759,6 +773,10 @@ impl Problem for Domain<'_> {
                         .iter()
                         .any(|&j| j > *i && self.ops[j].id.starts_with("generated.share."))
                 {
+                    return false;
+                }
+                // Merges of one plan add up in the module they share.
+                if a.id.starts_with("generated.merge.") && !merges_short(a, &lines) {
                     return false;
                 }
                 graph.apply(a).is_some()
@@ -825,6 +843,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         &json!([c.f.domain_id, mode, c.p.depth, c.p.radius, &ops]),
     );
     let d = Domain {
+        lines: lengths(raw),
         ctx,
         start,
         ops,

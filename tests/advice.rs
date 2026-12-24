@@ -398,3 +398,62 @@ fn large_modules_are_never_merged() {
             .any(|a| a["kind"] == "introduce_port")
     );
 }
+
+#[test]
+fn merges_of_one_plan_share_the_limit() {
+    let star = |lines: usize| {
+        let rest = "// line\n".repeat(lines - 1);
+        let side = format!("import './hub';\n{rest}");
+        let hub = "import './s1';\nimport './s2';\n".to_owned();
+        advise(&[
+            ("hub.ts".into(), hub),
+            ("s1.ts".into(), side.clone()),
+            ("s2.ts".into(), side),
+        ])
+        .0
+    };
+    let most = |report: &Value| {
+        let options = report["options"].as_array().unwrap();
+        let merges = |o: &Value| {
+            let list = o["actions"].as_array().unwrap();
+            list.iter().filter(|a| a["kind"] == "merge_modules").count()
+        };
+        options.iter().map(merges).max().unwrap()
+    };
+    assert_eq!(most(&star(300)), 2);
+    // Each merge alone stays under the limit.
+    let report = star(700);
+    assert_eq!(report["oversized_merges"], 0);
+    assert!(most(&report) < 2, "{report}");
+}
+
+#[test]
+fn handwritten_merges_have_no_length_limit() {
+    let mut raw = dense(&names("m", 2), "ts");
+    // Any length is valid in an imported graph.
+    for module in raw["graph"]["modules"].as_array_mut().unwrap() {
+        module["loc"] = json!(1u64 << 63);
+    }
+    let mut c = Config::load(None, None, None).unwrap();
+    let merges = |c: &Config| {
+        let r = plan::compute(c, &raw, 10, "maintenance", 50, true).unwrap();
+        let list = r["proof"]["catalogue"].as_array().unwrap().clone();
+        let n = list.iter().filter(|a| a["kind"] == "merge_modules").count();
+        let kept = r["proof"]["pareto"].to_string().contains("by_hand");
+        (n, kept, r["recommendations"]["oversized_merges"].clone())
+    };
+    assert_eq!(merges(&c), (0, false, json!(1)));
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    c.cat.actions.push(arch_engine::model::Action {
+        id: "by_hand".into(),
+        kind: "merge_modules".into(),
+        subject: "m00".into(),
+        targets: vec!["m01".into()],
+        files: vec!["src/m00.ts".into(), "src/m01.ts".into()],
+        remove_edges: vec![pair("m00", "m01"), pair("m01", "m00")],
+        retire: vec!["m00".into()],
+        cost_min: 1,
+        ..Default::default()
+    });
+    assert_eq!(merges(&c), (1, true, json!(1)));
+}
