@@ -332,6 +332,22 @@ fn a_dependency_that_leads_back_is_a_risk() {
         ),
         ("export const e = () => void\n  a();", vec![], "a.ts"),
         (
+            "export function e(): {} extends X ? Y : Z { return a(); }",
+            vec![],
+            "a.ts",
+        ),
+        ("export const e = (x) => x.if(1) / a() / 3;", vec![], "a.ts"),
+        (
+            "const K = async\nimport { a as h } from './a'\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "import { a as h } from\n  './a'\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
             "export const e = () => 1; function f() {} e.run = a;",
             vec![],
             "a.ts",
@@ -489,6 +505,11 @@ fn missing_facts_are_reported_and_never_assumed() {
         "export * from './c';",
         "module.exports.e = a;",
         // Nothing certain can be said of these files.
+        "export async function e() { await /\"/.test('x'); a(); await /\"/.test('x'); }",
+        "export const e = (x) => x / \"/\".length + a() + \"/\".length;",
+        "export const e = (x) => x of /[//]/.test(a());",
+        "export function* e() { yield <p>it's {a()} it's</p>; }",
+        "export const e = () => 1;\nconst x = it's a 'word';",
         "export const e = () => 1;\nconst x = 'open;\n// '",
         "export const e = () => 1;\nconst x = (1;",
         "export const e = () => 1;\nconst x = (1];",

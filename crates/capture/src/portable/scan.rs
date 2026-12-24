@@ -45,6 +45,25 @@ fn newline(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+/// Words that wait for a value, or name one.
+fn doubtful(word: &str) -> bool {
+    matches!(word, "await" | "yield" | "void" | "of" | "async" | "let")
+}
+
+/// Words that can come before a string.
+fn introduces(word: &str) -> bool {
+    doubtful(word)
+        || matches!(
+            word,
+            "from" | "as" | "is" | "satisfies" | "assert" | "static" | "get" | "set"
+        )
+        || matches!(
+            word,
+            "readonly" | "declare" | "abstract" | "override" | "accessor" | "module"
+        )
+        || matches!(word, "public" | "private" | "protected" | "keyof")
+}
+
 fn part(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
@@ -121,6 +140,17 @@ impl<'a> Scan<'a> {
     fn word(&self) -> &'a str {
         let rest = self.rest();
         &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())]
+    }
+
+    /// Whether this division could open a regular expression that holds a quote
+    /// or a comment mark, and so hide code when read as a division.
+    fn hides(&self) -> bool {
+        let rest = &self.rest()[1..];
+        let end = rest.find(|c| c == '/' || newline(c)).unwrap_or(rest.len());
+        let (inside, after) = rest.split_at(end);
+        after.starts_with('/')
+            && (inside.contains(['\'', '"', '`'])
+                || inside.contains('[') && matches!(after.as_bytes().get(1), Some(b'/' | b'*')))
     }
 
     fn comment(&mut self) -> Option<bool> {
@@ -225,15 +255,26 @@ impl<'a> Scan<'a> {
         let last = self.out.last().copied();
         let ends = last.is_some_and(|t| t.ends);
         let next = self.rest()[c.len_utf8()..].chars().next();
+        let word = last.map_or("", |t| t.word());
+        let member = self.out.len() > 1 && self.out[self.out.len() - 2].word() == ".";
         match c {
-            '\'' | '"' => return self.string(c),
+            '\'' | '"' => {
+                // Two values in a row: this is text, or was not read well.
+                let row = last.is_some_and(|t| t.ends && t.line == self.line);
+                if row && word != "}" && (member || !introduces(word)) {
+                    return None;
+                }
+                return self.string(c);
+            }
             '`' => {
                 self.open(Mode::Template);
                 self.skip(1);
             }
-            // After `}` only the grammar can tell.
-            '/' if last.is_some_and(|t| t.word() == "}") => return None,
+            // Here only the grammar can tell.
+            '/' if matches!(word, "}" | ">") || doubtful(word) && !member => return None,
+            '<' if self.jsx && doubtful(word) && !member && next.is_some_and(part) => return None,
             '/' if !ends => return self.regex(),
+            '/' if self.hides() => return None,
             '<' if self.element() => self.tag(),
             '(' | '[' | '{' => {
                 let after = last.filter(|t| !t.ends).map_or("", |t| t.word());
@@ -272,9 +313,9 @@ impl<'a> Scan<'a> {
                 self.push(1, ends && glued && next != Some('='))
             }
             c if part(c) => {
+                let last = word;
                 let word = self.word();
-                let after = last.map_or("", |t| t.word());
-                let done = after == "." || word == "const" && after == "as";
+                let done = last == "." || word == "const" && last == "as";
                 self.push(word.len(), done || !opens(word));
             }
             // An escaped name, or no code at all.

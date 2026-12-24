@@ -70,14 +70,15 @@ fn starts(v: &[Token], from: usize, i: usize) -> bool {
         return true;
     }
     // A brace can also belong to the type that a function returns.
-    if previous.word() == "}" && block(v, from) {
+    let infix = matches!(this.word(), "extends" | "in" | "instanceof");
+    if previous.word() == "}" && block(v, from) && !infix {
         return this.quoted
             || name(this.word())
             || matches!(this.word(), "(" | "@" | "!" | "++" | "--");
     }
     // These words wait for more, unless they name a member or a value.
     let before = if i > from + 1 { word(v, i - 2) } else { "" };
-    let infix = matches!(
+    let waits = matches!(
         previous.word(),
         "as" | "satisfies" | "of" | "is" | "implements"
     ) && i > from + 1
@@ -89,7 +90,7 @@ fn starts(v: &[Token], from: usize, i: usize) -> bool {
         previous.word(),
         "keyof" | "readonly" | "infer" | "unique" | "asserts"
     );
-    if before != "." && (infix || prefix) {
+    if before != "." && (waits || prefix || previous.word() == "from" && this.quoted) {
         return false;
     }
     let next = word(v, i + 1);
@@ -289,11 +290,16 @@ impl<'a> Declarations<'a> {
         self.declare(&names, v, from, to);
     }
 
-    /// Declarations glued to the statement before them, whose needs are lost.
+    /// Declarations glued to the statement before them, whose needs are lost, and
+    /// imports in the same case.
     fn recover(&mut self, v: &[Token<'a>]) {
+        let known: Set<_> = self.bindings.iter().map(|b| b.statement).collect();
         let mut depth = 0usize;
         for i in 0..v.len() {
             let before = if i > 0 { word(v, i - 1) } else { "" };
+            if depth == 0 && word(v, i) == "import" && !known.contains(&i) {
+                self.import(v, i, v.len().min(i + 4096));
+            }
             let names = match word(v, i) {
                 _ if depth > 0 => vec![],
                 "const" if before == "as" => vec![],

@@ -1349,6 +1349,9 @@ fn portable_declarations_stay_small() {
         "const as ",
         "@a class ",
         "async\n",
+        "a/",
+        "a[/",
+        "import ",
     ] {
         declarations(&word.repeat(60_000), false).unwrap();
     }
