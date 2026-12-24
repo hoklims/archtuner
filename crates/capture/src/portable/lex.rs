@@ -24,6 +24,8 @@ pub(super) struct Token<'a> {
     pub text: &'a str,
     pub quoted: bool,
     pub dynamic: bool,
+    /// Text that JavaScript cannot quote this way: the scan lost its place.
+    pub broken: bool,
 }
 
 impl<'a> Token<'a> {
@@ -103,6 +105,7 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             let value_start = at;
             let mut dynamic = regex || triple || (b == 0x60 && lang != "go");
             let mut closed = false;
+            let mut broken = false;
             while at < s.len() {
                 if s[at] == b && (!triple || s[at..].starts_with(&[b, b, b])) {
                     closed = true;
@@ -111,6 +114,8 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
                 if s[at] == b'\\' && at + 1 < s.len() {
                     dynamic = true;
                     at += 1
+                } else {
+                    broken |= s[at] == b'\n' && b != 0x60;
                 }
                 if s[at] == b'\n' {
                     line += 1;
@@ -127,6 +132,7 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
                 text: value,
                 quoted: true,
                 dynamic: dynamic || !closed,
+                broken: broken || !closed,
             });
             continue;
         }
@@ -146,6 +152,7 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             text: &text[start..at],
             quoted: false,
             dynamic: false,
+            broken: false,
         })
     }
     Ok(v)

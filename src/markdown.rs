@@ -70,6 +70,89 @@ fn projection(out: &mut String, p: &J) {
     }
 }
 
+fn names(items: &[&J]) -> String {
+    let items = items
+        .iter()
+        .map(|e| code(e["name"].as_str().unwrap_or("?")));
+    items.collect::<Vec<_>>().join(", ")
+}
+
+/// The names behind the links to cut, and what is known of their move.
+fn crossing(out: &mut String, links: &[J]) {
+    let (known, unknown): (Vec<_>, Vec<_>) = links.iter().partition(|l| l["known"] == true);
+    for link in known.iter().take(6) {
+        let elements = link["elements"].as_array().unwrap();
+        let with = |status: &str| -> Vec<&J> {
+            elements.iter().filter(|e| e["status"] == status).collect()
+        };
+        let file = code(link["file"].as_str().unwrap_or("?"));
+        if !elements.is_empty() {
+            let all: Vec<_> = elements.iter().collect();
+            let more = link["count"].as_u64().unwrap_or(0) - all.len() as u64;
+            let more = if more > 0 {
+                format!(" et {more} de plus")
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "  - Éléments de {file} qui passent par ce lien · {}{more}.",
+                names(&all)
+            )
+            .unwrap();
+        }
+        for e in with("may_loop") {
+            writeln!(out, "  - **Risque de recréer une boucle** si {} est déplacé · il dépend de {}. Prévoir une autre solution.", names(&[e]), reasons(&e["through"])).unwrap();
+        }
+        let list = with("unknown");
+        if !list.is_empty() {
+            writeln!(out, "  - Impossible de savoir si le déplacement recréerait une boucle · {}. À vérifier dans le code.", names(&list)).unwrap();
+        }
+        let (helped, alone): (Vec<_>, Vec<_>) = with("no_loop_found")
+            .into_iter()
+            .partition(|e| e["with"].is_array());
+        if !alone.is_empty() {
+            writeln!(
+                out,
+                "  - Aucune boucle repérée en cas de déplacement · {}.",
+                names(&alone)
+            )
+            .unwrap();
+        }
+        for e in helped {
+            let more =
+                e["with_count"].as_u64().unwrap_or(0) - e["with"].as_array().unwrap().len() as u64;
+            let more = if more > 0 {
+                format!(" et {more} de plus")
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "  - Aucune boucle repérée si {} est déplacé avec {}{more}.",
+                names(&[e]),
+                reasons(&e["with"])
+            )
+            .unwrap();
+        }
+        let list = with("type_only");
+        if !list.is_empty() {
+            writeln!(
+                out,
+                "  - Types sans effet sur la boucle · {}.",
+                names(&list)
+            )
+            .unwrap();
+        }
+        if link["unnamed"] != 0 {
+            writeln!(out, "  - Usages de {file} dont l’élément n’est pas connu · {}. À vérifier dans le code.", link["unnamed"]).unwrap();
+        }
+    }
+    if !unknown.is_empty() {
+        writeln!(out, "  - Liens à couper dont les éléments ne sont pas connus · {}. Chercher dans le code ce qui passe par ces liens et ce qui recréerait une boucle.", unknown.len()).unwrap();
+    }
+}
+
 /// What an option changes, without any time.
 fn effects(out: &mut String, o: &J, before: &J) {
     out.push_str(
@@ -236,6 +319,10 @@ pub(crate) fn recommendations(report: &J) -> String {
                     code(loc["to"].as_str().unwrap())
                 )
                 .unwrap();
+            }
+            // Reports stored by an earlier version lack this field.
+            if let Some(links) = step["crossing"].as_array() {
+                crossing(&mut out, links);
             }
         }
         if assumed {

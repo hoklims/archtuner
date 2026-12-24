@@ -1,4 +1,5 @@
 //! Recherche sur des transitions déclaratives du graphe, avec espace et preuve explicites.
+mod crossing;
 mod links;
 mod review;
 mod shared;
@@ -1004,10 +1005,20 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             "baseline_metric_coverage",
         );
         let mut steps = review::explanation(raw, &actions);
+        let mut graph = base.clone();
         for (i, action) in actions.iter().enumerate() {
             steps[i]["projection"] = projections.details.get(&action.id).cloned().unwrap_or_else(
                 || json!({"mode":if action.reviewed {"reviewed_catalog"} else {"graph_only"}}),
             );
+            graph = graph.apply(action).ok_or("INVALID_PROJECTION")?;
+            // The other projections already name what they move.
+            let named =
+                projections.details.contains_key(&action.id) && raw["relocation"].is_object();
+            if !named
+                && ["introduce_port", "move_symbol", "split_module"].contains(&action.kind.as_str())
+            {
+                steps[i]["crossing"] = crossing::crossing(raw, action, &graph);
+            }
         }
         options.push(json!({"selected":is_selected,"actions":actions,"steps":steps,
             "plan":review::economics(&full,min)?,"first_step":review::economics(&step,min)?,"blockers":blockers}));

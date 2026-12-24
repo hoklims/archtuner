@@ -108,6 +108,8 @@ struct PackageInfo {
     main: Option<String>,
     module: Option<String>,
     types: Option<String>,
+    /// Packages it installs from a registry.
+    dependencies: Set<String>,
     in_workspace: bool,
 }
 
@@ -571,6 +573,45 @@ fn drops_types(
     true
 }
 
+fn installed(manifest: &Value) -> Set<String> {
+    [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ]
+    .iter()
+    .filter_map(|key| manifest.get(key)?.as_object())
+    .flatten()
+    .filter(|(_, version)| {
+        // The others point to local folders.
+        version.as_str().is_some_and(|v| {
+            !["workspace:", "file:", "link:", "portal:"]
+                .iter()
+                .any(|p| v.starts_with(p))
+        })
+    })
+    .map(|(name, _)| name.clone())
+    .collect()
+}
+
+/// Modules that ship with Node.js, besides the `node:` prefix.
+fn builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" | "crypto"
+    ) || matches!(
+        name,
+        "dns" | "events" | "fs" | "http" | "http2" | "https" | "module" | "net" | "os" | "path"
+    ) || matches!(
+        name,
+        "perf_hooks" | "process" | "querystring" | "readline" | "stream" | "string_decoder"
+    ) || matches!(
+        name,
+        "timers" | "tls" | "tty" | "url" | "util" | "v8" | "vm" | "worker_threads" | "zlib"
+    )
+}
+
 fn is_tsconfig(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
     name.starts_with("tsconfig.") && name.ends_with(".json")
@@ -628,6 +669,7 @@ impl JsResolver {
                         .or_else(|| val.get("typings"))
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
+                    dependencies: installed(&val),
                     in_workspace: false,
                 });
             } else if name.ends_with(".json") {
@@ -785,6 +827,30 @@ impl JsResolver {
             }
             if cur.is_empty() {
                 return false;
+            }
+            cur = dir(cur);
+        }
+    }
+
+    /// Whether an unresolved package name belongs to an installed package, and
+    /// not to an alias that could not be read.
+    pub fn installs(&self, file: &str, spec: &str) -> bool {
+        if spec.starts_with("node:") {
+            return true;
+        }
+        let parts = if spec.starts_with('@') { 2 } else { 1 };
+        let name = spec.split('/').take(parts).collect::<Vec<_>>().join("/");
+        if self.packages_by_name.contains_key(&name) {
+            return false;
+        }
+        let mut cur = dir(file);
+        loop {
+            let package = self.packages_by_dir.get(cur);
+            if package.is_some_and(|p| p.dependencies.contains(&name)) {
+                return true;
+            }
+            if cur.is_empty() {
+                return builtin(&name);
             }
             cur = dir(cur);
         }
