@@ -1352,6 +1352,8 @@ fn portable_declarations_stay_small() {
     ] {
         declarations(&word.repeat(60_000), false).unwrap();
     }
+    let modifiers = "export ".repeat(60_000) + &"{}".repeat(40_000);
+    declarations(&modifiers, false).unwrap();
     let decorated = format!("@a\n{}", "type\n".repeat(150_000));
     declarations(&decorated, false).unwrap();
 

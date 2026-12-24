@@ -45,12 +45,35 @@ fn name(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
+/// Whether the statement declares a function, a class or another block, which
+/// ends with its brace.
+fn block(v: &[Token], from: usize) -> bool {
+    let modifier = |i: &usize| {
+        let w = word(v, *i);
+        matches!(
+            w,
+            "export" | "default" | "declare" | "abstract" | "async" | "const"
+        )
+    };
+    let head = (from..from + 8).find(|i| !modifier(i)).unwrap_or(from);
+    matches!(
+        word(v, head),
+        "function" | "class" | "interface" | "enum" | "namespace" | "module"
+    ) && word(v, head + 1) != "."
+}
+
 /// Whether a statement starts here, at the top level. Glue rather than cut on
 /// doubt: a declaration then needs too much, never too little.
 fn starts(v: &[Token], from: usize, i: usize) -> bool {
     let (previous, this) = (v[i - 1], v[i]);
     if previous.word() == ";" {
         return true;
+    }
+    // A brace can also belong to the type that a function returns.
+    if previous.word() == "}" && block(v, from) {
+        return this.quoted
+            || name(this.word())
+            || matches!(this.word(), "(" | "@" | "!" | "++" | "--");
     }
     // These words wait for more, unless they name a member or a value.
     let before = if i > from + 1 { word(v, i - 2) } else { "" };

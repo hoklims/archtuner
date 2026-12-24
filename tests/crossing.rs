@@ -332,6 +332,31 @@ fn a_dependency_that_leads_back_is_a_risk() {
         ),
         ("export const e = () => void\n  a();", vec![], "a.ts"),
         (
+            "export const e = () => 1; function f() {} e.run = a;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export const e = () => 1; export default class f<T = {}> {} (e as any).run = a;",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export function e(): { x: 1 } {\n  return a();\n}",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export function e(x) { if (x) /\"/.test('x'); a(); if (x) /\"/.test('x'); }",
+            vec![],
+            "a.ts",
+        ),
+        (
+            "export function e(x) { while (x) /\"/.test('x'); a(); for (;;) /\"/.test('x'); }",
+            vec![],
+            "a.ts",
+        ),
+        (
             "export const e = () => {}\ndeclare const g: () => void\ndeclare function f(): void\ne.Header = a",
             vec![],
             "a.ts",
@@ -410,6 +435,7 @@ fn neighbours_and_types_are_not_a_risk() {
         "export const e = (s) => /a/.test(s) ? 'a()' : `a() ${s}`;",
         "export class e { #a = 1; get() { return this.#a; } }",
         "const d = 1, f = a;\nexport const e = 2;",
+        "export const e = (x) => x.if(1) / 2 / 3;\nmodule.exports.f = a;",
         "import type { T } from './gone';\nexport const e = (x: T) => x;",
         "import type { e } from './a';\nexport { e };",
         "export type { e } from './a';",

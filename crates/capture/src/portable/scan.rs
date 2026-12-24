@@ -16,6 +16,8 @@ const MAX_NAME: usize = 256;
 enum Mode {
     /// Between brackets, up to this one.
     Code(u8),
+    /// Between the parentheses of `if ()`, which give no value.
+    Condition,
     /// Between backticks.
     Template,
     /// `${}` in a template, `{}` in JSX.
@@ -234,17 +236,23 @@ impl<'a> Scan<'a> {
             '/' if !ends => return self.regex(),
             '<' if self.element() => self.tag(),
             '(' | '[' | '{' => {
-                self.stack.push(Mode::Code(match c {
-                    '(' => b')',
-                    '[' => b']',
-                    _ => b'}',
-                }));
+                let after = last.filter(|t| !t.ends).map_or("", |t| t.word());
+                self.stack.push(match c {
+                    '(' if matches!(after, "if" | "while" | "for") => Mode::Condition,
+                    '(' => Mode::Code(b')'),
+                    '[' => Mode::Code(b']'),
+                    _ => Mode::Code(b'}'),
+                });
                 self.push(1, false);
             }
             ')' | ']' | '}' => match self.stack.last()? {
                 Mode::Code(end) if *end as char == c => {
                     self.stack.pop();
                     self.push(1, true);
+                }
+                Mode::Condition if c == ')' => {
+                    self.stack.pop();
+                    self.push(1, false);
                 }
                 Mode::Hole if c == '}' => {
                     self.close();
