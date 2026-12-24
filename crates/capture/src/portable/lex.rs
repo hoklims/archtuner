@@ -24,6 +24,8 @@ pub(super) struct Token<'a> {
     pub text: &'a str,
     pub quoted: bool,
     pub dynamic: bool,
+    /// Whether an expression can end here. Only `scan` tells.
+    pub ends: bool,
 }
 
 impl<'a> Token<'a> {
@@ -56,6 +58,11 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
         if b.is_ascii_whitespace() {
             line += usize::from(b == b'\n');
             at += 1;
+            continue;
+        }
+        // Some editors start a file with an invisible mark.
+        if text[at..].starts_with('\u{feff}') {
+            at += '\u{feff}'.len_utf8();
             continue;
         }
         if (hashes && b == b'#') || (slash && s[at..].starts_with(b"//")) {
@@ -127,6 +134,7 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
                 text: value,
                 quoted: true,
                 dynamic: dynamic || !closed,
+                ends: false,
             });
             continue;
         }
@@ -146,6 +154,7 @@ pub(super) fn tokens(text: &str, lang: Lang) -> Result<Vec<Token<'_>>, String> {
             text: &text[start..at],
             quoted: false,
             dynamic: false,
+            ends: false,
         })
     }
     Ok(v)

@@ -108,6 +108,8 @@ struct PackageInfo {
     main: Option<String>,
     module: Option<String>,
     types: Option<String>,
+    /// Packages it installs from a registry.
+    dependencies: Set<String>,
     in_workspace: bool,
 }
 
@@ -142,6 +144,8 @@ pub(super) struct JsResolver {
     tsconfig_dirs: Map<String, (Option<String>, Option<String>)>,
     /// For each directory with settings, whether `import { type X } from` disappears.
     drops_types: Map<String, bool>,
+    /// Directories whose main settings could not be read.
+    unread: Set<String>,
 }
 
 /// Strip JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`.
@@ -571,6 +575,55 @@ fn drops_types(
     true
 }
 
+fn installed(manifest: &Value) -> Set<String> {
+    [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ]
+    .iter()
+    .filter_map(|key| manifest.get(key)?.as_object())
+    .flatten()
+    .filter(|(_, version)| {
+        // The others point to local folders.
+        version.as_str().is_some_and(|v| {
+            !["workspace:", "file:", "link:", "portal:", ".", "/", "~/"]
+                .iter()
+                .any(|p| v.starts_with(p))
+        })
+    })
+    .map(|(name, _)| name.clone())
+    .collect()
+}
+
+/// Modules that ship with Node.js, besides the `node:` prefix.
+fn builtin(name: &str) -> bool {
+    let subpath = matches!(
+        name,
+        "assert/strict" | "dns/promises" | "fs/promises" | "path/posix" | "path/win32"
+    ) || matches!(
+        name,
+        "readline/promises" | "stream/consumers" | "stream/promises" | "stream/web"
+    ) || matches!(name, "timers/promises" | "util/types");
+    if subpath {
+        return true;
+    }
+    matches!(
+        name,
+        "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" | "crypto"
+    ) || matches!(
+        name,
+        "dns" | "events" | "fs" | "http" | "http2" | "https" | "module" | "net" | "os" | "path"
+    ) || matches!(
+        name,
+        "perf_hooks" | "process" | "querystring" | "readline" | "stream" | "string_decoder"
+    ) || matches!(
+        name,
+        "timers" | "tls" | "tty" | "url" | "util" | "v8" | "vm" | "worker_threads" | "zlib"
+    )
+}
+
 fn is_tsconfig(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
     name.starts_with("tsconfig.") && name.ends_with(".json")
@@ -628,6 +681,7 @@ impl JsResolver {
                         .or_else(|| val.get("typings"))
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
+                    dependencies: installed(&val),
                     in_workspace: false,
                 });
             } else if name.ends_with(".json") {
@@ -678,6 +732,10 @@ impl JsResolver {
 
         for path in &unread {
             resolver.drops_types.insert(dir(path).to_owned(), false);
+            let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if name == "tsconfig.json" || name == "jsconfig.json" {
+                resolver.unread.insert(dir(path).to_owned());
+            }
         }
 
         for mut pkg in raw_packages {
@@ -785,6 +843,52 @@ impl JsResolver {
             }
             if cur.is_empty() {
                 return false;
+            }
+            cur = dir(cur);
+        }
+    }
+
+    /// Whether the settings may give this name another meaning. The pattern
+    /// `*` alone does not count.
+    fn aliases(&self, file: &str, spec: &str) -> bool {
+        let mut cur = dir(file);
+        while !self.tsconfigs.contains_key(cur) && !cur.is_empty() && !self.unread.contains(cur) {
+            cur = dir(cur);
+        }
+        if self.unread.contains(cur) {
+            return true;
+        }
+        let rules = self.tsconfigs.get(cur).map_or(&[][..], |ts| &ts.paths);
+        rules.iter().any(|rule| {
+            if !rule.wildcard {
+                return spec == rule.prefix;
+            }
+            rule.prefix.len() + rule.suffix.len() > 0
+                && spec.len() >= rule.prefix.len() + rule.suffix.len()
+                && spec.starts_with(&rule.prefix)
+                && spec.ends_with(&rule.suffix)
+        })
+    }
+
+    /// Whether an unresolved package name belongs to an installed package, and
+    /// not to an alias that could not be read.
+    pub fn installs(&self, file: &str, spec: &str) -> bool {
+        if spec.starts_with("node:") {
+            return true;
+        }
+        let parts = if spec.starts_with('@') { 2 } else { 1 };
+        let name = spec.split('/').take(parts).collect::<Vec<_>>().join("/");
+        if self.packages_by_name.contains_key(&name) || self.aliases(file, spec) {
+            return false;
+        }
+        let mut cur = dir(file);
+        loop {
+            let package = self.packages_by_dir.get(cur);
+            if package.is_some_and(|p| p.dependencies.contains(&name)) {
+                return true;
+            }
+            if cur.is_empty() {
+                return builtin(spec);
             }
             cur = dir(cur);
         }

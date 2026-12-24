@@ -18,6 +18,18 @@ On the historical graph with the supplied catalog and forecast, the model estima
 
 Rust scans also recognize local enum wildcards backed by active, unshadowed variant uses, external aliases and named re-exports. `import_coverage` separates local, external and unresolved imports. Check `limitations` even if all listed imports resolve. Build scripts and block-local bindings can still prevent a strict pass.
 
+### What moves with a cut
+
+For TypeScript, JavaScript and Rust, an option that cuts a link names what passes through it. For each name, the report tells whether moving it could close a loop again:
+
+- **Risk of a new loop.** The name depends on a module that leads back to its new place. Find another way, such as moving it next to the code that uses it.
+- **No loop found.** Nothing the scan saw leads back. If the name needs other declarations of the same file, they are listed and must move with it.
+- **Impossible to tell.** An import on the way is unresolved, the name uses a `let` that other code can change, it is not declared in the file, or the file could not be read with certainty. Check the code.
+
+This reads the text of the files, without a compiler. A local variable that shares the name of an import counts as a use, so a risk can be a false alarm. No loop found is only as complete as the map, and does not mean that the code compiles after the move. An import without a name, such as `import "./setup"`, stays where it is: check whether the moved code relies on it. A value that other code fills in through a function or another variable, such as a registry, is not followed, nor is code started in a worker. For Rust, functions, traits and constants are not described: a loop can be reported but never ruled out. For other languages and imported graphs, the report says that the names are unknown. Merges cut no link and name nothing. The names never change which options are proposed, nor their order.
+
+In `decision.json`, each step carries `crossing`, one entry per link. `elements` lists at most 40 names per step with a `status` of `may_loop`, `no_loop_found`, `unknown` or `type_only`, and `count` gives the total. `unnamed` counts the uses whose name is not known, such as `import * as`, and `known` is false when nothing is known of the link.
+
 ## Checking a forecast against a copy
 
 Keep the original project in `before`, edit a separate copy in `after`, and keep the state and report directories outside both trees. Generate a forecast first.

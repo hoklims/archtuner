@@ -17,10 +17,10 @@ fn add(out: &mut Vec<Import>, line: usize, kind: &'static str, path: Option<&str
         inline_types: false,
     });
 }
-fn word<'a>(v: &[Token<'a>], i: usize) -> &'a str {
+pub(super) fn word<'a>(v: &[Token<'a>], i: usize) -> &'a str {
     v.get(i).map_or("", |t| t.word())
 }
-fn literal<'a>(v: &[Token<'a>], i: usize) -> Option<&'a str> {
+pub(super) fn literal<'a>(v: &[Token<'a>], i: usize) -> Option<&'a str> {
     v.get(i)?.literal()
 }
 fn ident(s: &str) -> bool {
@@ -30,7 +30,7 @@ fn ident(s: &str) -> bool {
 
 /// `import type X from`, `import type { X } from`, `export type * from`…
 /// A local name can also be `type`, as in `import type from` or `import type, {`.
-fn type_only(v: &[Token], i: usize) -> bool {
+pub(super) fn type_only(v: &[Token], i: usize) -> bool {
     word(v, i + 1) == "type"
         && match word(v, i + 2) {
             "," => false,

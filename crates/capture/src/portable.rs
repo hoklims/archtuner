@@ -10,11 +10,13 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+mod declarations;
 mod extract;
 mod js_config;
 mod lex;
 mod paths;
 mod resolve;
+mod scan;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +27,9 @@ const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 const MAX_EVIDENCE: usize = 5;
 const MAX_UNKNOWN: usize = 1_000;
+/// Imported names, declarations and uses described for one project. Files that
+/// do not fit keep only their links.
+const MAX_DETAILS: usize = 200_000;
 
 fn skip(name: &str) -> bool {
     name.starts_with('.')
@@ -586,6 +591,141 @@ struct Evidence {
     examples: Vec<Value>,
 }
 
+type Links<'a> = Map<(&'a str, &'a str), Evidence>;
+
+/// Files that can belong to a runtime cycle: peel off those that nothing
+/// imports or that import nothing.
+fn looping<'a>(links: &Links<'a>) -> Set<&'a str> {
+    let mut near = Map::<&str, [Vec<&str>; 2]>::new();
+    for ((a, b), _) in links.iter().filter(|(_, e)| e.count > e.type_only) {
+        near.entry(a).or_default()[0].push(b);
+        near.entry(b).or_default()[1].push(a);
+    }
+    let mut left: Map<_, _> = near
+        .iter()
+        .map(|(f, [o, i])| (*f, [o.len(), i.len()]))
+        .collect();
+    let mut open: Vec<_> = near.keys().copied().collect();
+    while let Some(file) = open.pop() {
+        if !left.get(file).is_some_and(|n| n.contains(&0)) {
+            continue;
+        }
+        left.remove(file);
+        for (side, others) in near[file].iter().enumerate() {
+            for other in others {
+                if let Some(n) = left.get_mut(other) {
+                    n[1 - side] -= 1;
+                    open.push(other);
+                }
+            }
+        }
+    }
+    left.into_keys().collect()
+}
+
+/// Files that hold no code, such as styles or images.
+fn asset(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    matches!(
+        ext,
+        "css" | "scss" | "sass" | "less" | "json" | "svg" | "png" | "jpg" | "jpeg"
+    ) || matches!(
+        ext,
+        "gif" | "webp" | "avif" | "ico" | "woff" | "woff2" | "ttf" | "otf"
+    ) || matches!(
+        ext,
+        "mp3" | "mp4" | "webm" | "wav" | "txt" | "md" | "html" | "wasm"
+    )
+}
+
+/// The names one file takes from others and what its declarations need, with
+/// the number of entries. `find` gives a module, nothing for code outside the
+/// project, or an error.
+fn describe<'a>(
+    file: &str,
+    found: &declarations::Declarations,
+    links: &Links,
+    mapping: &Map<String, String>,
+    drops_inline_types: bool,
+    find: impl Fn(&str, &'static str) -> Result<Option<&'a str>, ()>,
+) -> (Value, usize) {
+    let mut known = Map::new();
+    let mut find = |path, kind| {
+        *known
+            .entry((path, kind))
+            .or_insert_with(|| find(path, kind))
+    };
+    let mut imports = Vec::new();
+    let mut unknown = Set::new();
+    let mut locals = Set::new();
+    // Whether every name of a statement is known.
+    let mut statements = Map::<usize, (&str, bool)>::new();
+    for b in &found.bindings {
+        let erased = b.kind == "type" || b.inline_type && drops_inline_types;
+        match find(b.path, b.kind) {
+            Ok(Some(to)) => {
+                let mut import = json!({"to":mapping[to],"symbol":b.symbol,"local":b.local});
+                if erased {
+                    import["type"] = json!(true);
+                } else {
+                    locals.extend(b.local);
+                }
+                // The map counts `export { type X } from` as a runtime link.
+                if !erased || b.kind == "reexport" {
+                    statements.entry(b.statement).or_insert((to, true)).1 &= b.symbol.is_some();
+                }
+                imports.push(import);
+            }
+            Err(()) if !erased => {
+                unknown.extend(b.local);
+                locals.extend(b.local);
+            }
+            _ => (),
+        }
+    }
+    let mut named = Map::<&str, usize>::new();
+    for (to, _) in statements.values().filter(|(_, named)| *named) {
+        *named.entry(to).or_default() += 1;
+    }
+    let mut unnamed = Map::new();
+    for ((_, to), e) in links
+        .range((file, "")..)
+        .take_while(|((from, _), _)| *from == file)
+    {
+        let count = named.get(to).copied().unwrap_or(0);
+        let others = (e.count - e.type_only).saturating_sub(count);
+        if others > 0 {
+            unnamed.insert(&mapping[*to], others);
+        }
+    }
+    let mut size = imports.len() + unknown.len() + found.items.len();
+    let mut items = Map::new();
+    for (name, item) in &found.items {
+        let mut opaque = item.opaque;
+        let mut paths = Map::<&str, usize>::new();
+        for &(kind, path) in &item.paths {
+            let inline = kind == declarations::INLINE_TYPE;
+            if kind == "type" || inline && drops_inline_types {
+                continue;
+            }
+            match find(path, if inline { "reexport" } else { kind }) {
+                Ok(Some(to)) => *paths.entry(&mapping[to]).or_default() += 1,
+                Ok(None) => (),
+                Err(()) => opaque = true,
+            }
+        }
+        let mut uses = item.uses.clone();
+        uses.retain(|id| id != name && (found.items.contains_key(id) || locals.contains(id)));
+        size += uses.len();
+        items.insert(name, json!({"uses":uses,"paths":paths,"opaque":opaque}));
+    }
+    (
+        json!({"items":items,"imports":imports,"unknown":unknown,"unnamed":unnamed}),
+        size,
+    )
+}
+
 /// The caller selects the root. No commands, interpreters or package managers
 /// are invoked. Resolution uses only the already inventoried relative names.
 pub fn capture(root: &Path) -> Result<Value, String> {
@@ -656,8 +796,13 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         *languages.entry(*lang).or_default() += 1;
         index.add(file, lang, text)?;
     }
-    let mut links = Map::<(&str, &str), Evidence>::new();
+    let mut links = Links::new();
     let mut resolved = 0usize;
+    // Files with an import that can lead anywhere in the project.
+    let mut unsettled = Set::new();
+    let outside = |file: &str, path: &str, reason: &str| {
+        reason == "package_or_alias" && js_resolver.installs(file, path) || asset(path)
+    };
     for (file, lang, imports) in &extracted {
         for import in imports {
             let result = index.resolve(
@@ -697,6 +842,13 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 }
                 other => {
                     let reason = other.err().unwrap_or("self_reference");
+                    if other.is_err()
+                        && matches!(*lang, "javascript" | "typescript")
+                        && import.kind != "type"
+                        && !outside(file, &import.path, reason)
+                    {
+                        unsettled.insert(&mapping[file]);
+                    }
                     *unknown_reasons.entry(reason).or_insert(0usize) += 1;
                     if unknown.len() < MAX_UNKNOWN {
                         // Keep two opaque imports distinct when their line numbers move.
@@ -705,6 +857,40 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                     }
                 }
             }
+        }
+    }
+    let mut described = Map::new();
+    let mut room = MAX_DETAILS;
+    for file in looping(&links) {
+        let (lang, text) = &analyzed_sources[file];
+        if !matches!(*lang, "javascript" | "typescript") {
+            continue;
+        }
+        // Type assertions look like elements, so these files cannot hold any.
+        let jsx = !file.ends_with(".ts") && !file.ends_with(".mts") && !file.ends_with(".cts");
+        let Some(found) = declarations::declarations(text, jsx) else {
+            continue;
+        };
+        let find = |path: &str, kind| {
+            let import = extract::Import {
+                kind,
+                line: 0,
+                path: path.to_owned(),
+                member: None,
+                inline_types: false,
+            };
+            let roots = &inv.go_roots;
+            match index.resolve(file, lang, &import, &analyzed_sources, roots, &js_resolver) {
+                Ok(to) if to != file => Ok(Some(to)),
+                Err(reason) if outside(file, path, reason) => Ok(None),
+                _ => Err(()),
+            }
+        };
+        let drops = js_resolver.drops_inline_types(file);
+        let (facts, size) = describe(file, &found, &links, &mapping, drops, find);
+        if size <= room {
+            room -= size;
+            described.insert(&mapping[file], facts);
         }
     }
     let mut degree = Map::<&str, (usize, usize)>::new();
@@ -777,6 +963,9 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             "syntax_complete":false,"semantic_complete":false,
             "limitations":limitations}
     });
+    if !described.is_empty() {
+        report["declarations"] = json!({"modules":described,"unsettled":unsettled});
+    }
     if !generated_files.is_empty() {
         report["coverage"]["generated_files"] = json!(generated_files);
     }
