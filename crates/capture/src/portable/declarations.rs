@@ -267,7 +267,8 @@ impl<'a> Declarations<'a> {
             let names = match word(v, i) {
                 _ if depth > 0 => vec![],
                 "const" if before == "as" => vec![],
-                "const" | "let" | "var" | "using" => variables(v, i + 1, v.len()).0,
+                // Each scan stops at the next of these words.
+                "const" | "let" | "var" => variables(v, i + 1, v.len()).0,
                 // An expression can have a name of its own.
                 "function" | "class" if matches!(before, "=" | "(" | "=>" | ",") => vec![],
                 "function" if word(v, i + 1) == "*" => vec![word(v, i + 2)],

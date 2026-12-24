@@ -1341,6 +1341,17 @@ fn portable_declarations_stay_small() {
     assert!(declarations(&long, true).is_none());
     let nested = format!("f({}{})", "var{".repeat(40_000), "}".repeat(40_000));
     declarations(&nested, false).unwrap();
+    for word in [
+        "using,",
+        "let ",
+        "let,",
+        "var a,",
+        "const as ",
+        "@a class ",
+        "async\n",
+    ] {
+        declarations(&word.repeat(60_000), false).unwrap();
+    }
     let decorated = format!("@a\n{}", "type\n".repeat(150_000));
     declarations(&decorated, false).unwrap();
 

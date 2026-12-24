@@ -331,6 +331,11 @@ fn a_dependency_that_leads_back_is_a_risk() {
             "a.ts",
         ),
         (
+            "let x: Array<string>\nconst h = () => a()\nexport const e = () => h()",
+            vec![],
+            "a.ts",
+        ),
+        (
             "export const e = await\n  a()\nexport const d = 1",
             vec![],
             "a.ts",
