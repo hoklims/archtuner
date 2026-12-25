@@ -422,6 +422,9 @@ fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<Strin
             },
             Some(TokenTree::Group(g)) => {
                 let given = before.2.is_some();
+                // The text of another file can declare anything.
+                let any = before.2.as_ref().is_some_and(|id| id == "include");
+                out.extend(any.then(|| "*".into()));
                 out.extend(before.2.map(|id| id + "!"));
                 open.push((g.stream().into_iter(), all || given));
             }

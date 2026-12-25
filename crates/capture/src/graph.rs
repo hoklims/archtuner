@@ -3491,16 +3491,21 @@ pub(super) fn project(
                             continue;
                         }
                         let k = (mapping[file].clone(), mapping[target].clone());
-                        if let Some((name, source)) = index.outside(base, r, &symbol, p, &aliases) {
+                        let source = index.outside(base, r, &symbol, p, &aliases);
+                        if imports_pass || source.is_some() {
+                            // An import from the project counts as another meaning.
+                            let (name, source) = match source {
+                                Some((name, source)) => (name, Some(source)),
+                                None => (r.path.last().cloned().unwrap_or_default(), None),
+                            };
                             let found = outside.entry(k.0.clone()).or_default();
                             let found = found.entry(k.1.clone()).or_default();
-                            let source = Some(source);
                             let known = found.names.entry(name).or_insert_with(|| source.clone());
                             if *known != source {
                                 *known = None;
-                            } else if imports_pass {
+                            } else if source.is_some() && imports_pass {
                                 found.imports += 1;
-                            } else {
+                            } else if source.is_some() {
                                 found.paths += 1;
                             }
                         }
@@ -3669,6 +3674,7 @@ pub(super) fn project(
             .remove(id)
             .unwrap_or_default()
             .into_iter()
+            .filter(|(_, o)| o.imports + o.paths > 0)
             .map(|(to, o)| {
                 let names: Map<_, _> = o
                     .names

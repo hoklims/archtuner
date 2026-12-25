@@ -3735,6 +3735,16 @@ fn names_passed_on_from_outside_keep_their_source() {
     );
     assert_eq!(found["names"], json!({"Map":map}));
     assert!(!all);
+    // A name of the project and one from outside are not confused.
+    for a in [
+        "use super::BTreeMap as Local; use super::collections::BTreeMap;",
+        "use super::collections::BTreeMap; use super::BTreeMap as Local;",
+    ] {
+        let lib = "mod a; use std::collections; pub struct BTreeMap;";
+        let (found, all) = outside(lib, a, &[]);
+        assert!(found.is_null() || found["names"] == json!({}), "{a}");
+        assert!(!all, "{a}");
+    }
     // So does an import whose path starts with a new name.
     let (found, all) = outside(
         "mod a; use std::collections as kit;",
@@ -3858,6 +3868,10 @@ fn a_doubt_on_the_source_gives_no_name() {
         ),
         (
             "mod a; use serde::Map; macro_rules! declare { () => { pub fn Map() {} } } use declare as first; use first as emit; emit!();",
+            plain,
+        ),
+        (
+            "mod a; use serde::Map; macro_rules! load { () => { include!(\"more.rs\"); } } load!();",
             plain,
         ),
         // The same when a wildcard already gives the first element.
