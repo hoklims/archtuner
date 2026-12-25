@@ -1106,8 +1106,12 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
                 if actions.clone().any(|a| by_hand.contains(&a.id)) {
                     return review::Effort::ByHand;
                 }
-                let add = |n: u64, a| Some(n.saturating_add(links::cut_uses(a, &uses)?));
-                let sum = actions.try_fold(0, add);
+                let sum = actions.try_fold((0u64, 0u64), |(moved, all), a| {
+                    let n = links::cut_uses(a, &uses)?;
+                    // Importing at the source moves no code.
+                    let code = if a.kind == "import_directly" { 0 } else { n };
+                    Some((moved.saturating_add(code), all.saturating_add(n)))
+                });
                 sum.map_or(review::Effort::Unknown, review::Effort::Uses)
             },
             |path| {

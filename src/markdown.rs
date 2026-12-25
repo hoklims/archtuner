@@ -339,7 +339,7 @@ pub(crate) fn recommendations(report: &J) -> String {
     )
     .unwrap();
     if r["by_uses"] == true {
-        out.push_str("Ordre des options · le gain calculé décide, avec une exception. Parmi les coupes découvertes et évaluées qui laissent autant de modules en cycle, celle qui a le moins d’usages observés dans le code passe devant, même si le calcul en retient une autre.\n\n");
+        out.push_str("Ordre des options · le gain calculé décide, avec une exception. Parmi les coupes découvertes et évaluées qui laissent autant de modules en cycle, celle qui ne demande que de changer des imports passe devant, puis celle qui a le moins d’usages observés dans le code, même si le calcul en retient une autre.\n\n");
     }
     if r["omitted_extractions"] != 0 {
         writeln!(out,"Le plafond du catalogue écarte {} extractions. Le résultat ne couvre que les actions retenues.\n",r["omitted_extractions"]).unwrap();

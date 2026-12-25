@@ -64,8 +64,9 @@ pub(super) fn shortlist(
 
 /// What the choice of the options needs to know of a plan.
 pub(super) enum Effort {
-    /// It only makes discovered cuts, with this many observed uses.
-    Uses(u64),
+    /// It only makes discovered cuts, with this many observed uses: on the
+    /// links whose code has to move, then on all of them.
+    Uses((u64, u64)),
     /// Nothing tells its uses, as for a merge.
     Unknown,
     /// Someone wrote one of its steps.
@@ -74,7 +75,7 @@ pub(super) enum Effort {
 
 /// The options to show. Gain decides how many modules each place leaves in a
 /// cycle. Among all the examined cuts that leave as many, the one with the
-/// fewest uses takes it, then one without a name that could loop again, then
+/// least effort takes it, then one without a name that could loop again, then
 /// one with a first step not shown yet, then the best gain. Those that leave as
 /// many never start with the same step. A path without a known effort keeps its
 /// place. The selected path is always shown, in last place if need be, but never
@@ -276,7 +277,7 @@ mod tests {
         let effort = |path: &[usize]| match plans.iter().find(|p| p.0 == path).unwrap().3 {
             _ if path.contains(&by_hand) => Effort::ByHand,
             0 => Effort::Unknown,
-            n => Effort::Uses(n),
+            n => Effort::Uses((n, n)),
         };
         let selected = Some(&paths[0]);
         let sure = |_: &[usize]| Ok(false);

@@ -855,18 +855,6 @@ pub struct Local;
 pub fn run(m: &Map<u8, Set<u8>>) { read::all(m) }
 ";
 
-/// The option that only imports elements at their source, shown after the cut of
-/// the other link, which has a single use.
-fn direct(report: &Value) -> &Value {
-    let options = report["options"].as_array().unwrap();
-    assert_eq!(options[0]["steps"][0]["uses"], 1, "{report}");
-    assert_eq!(
-        options[0]["actions"][0]["remove_edges"],
-        json!([["lib", "read"]])
-    );
-    &options[1]
-}
-
 /// What the advice says of the link from `read` to `lib`.
 fn crossing(report: &Value) -> Value {
     let options = report["options"].as_array().unwrap();
@@ -883,7 +871,7 @@ pub fn all(_: &Map<u8, Set<u8>>) { Map::<u8, u8>::new(); }
 ";
     let project = [CRATE, ("src/lib.rs", PASSING_ON), ("src/read.rs", read)];
     let (report, graph, text) = advise(&owned(&project));
-    let option = direct(&report);
+    let option = &report["options"][0];
     let action = &option["actions"][0];
     assert_eq!(action["kind"], "import_directly", "{report}");
     assert_eq!(files(action), ["src/read.rs"]);
@@ -1058,8 +1046,7 @@ fn an_older_policy_and_long_lists_stay_readable() {
         report["recommendations"].clone()
     };
     let report = advice(&c);
-    let option = direct(&report);
-    let (action, step) = (&option["actions"][0], &option["steps"][0]);
+    let (action, step) = (actions(&report)[0], &report["options"][0]["steps"][0]);
     assert_eq!(action["kind"], "import_directly");
     assert_eq!(step["projection"]["count"], 45);
     assert_eq!(step["projection"]["elements"].as_array().unwrap().len(), 40);
