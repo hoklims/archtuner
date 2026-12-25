@@ -3937,6 +3937,13 @@ fn a_doubt_on_the_source_gives_no_name() {
     let plain = format!("{lib} {}", modules.collect::<String>());
     assert_eq!(names(&plain, &many(50)), known);
     assert_eq!(names(&plain, &many(70)), Value::Null);
+    // Many macros.
+    let macros = |n: usize| {
+        let calls = (0..n).map(|i| format!("macro_rules! n{i} {{ () => {{}} }} n{i}!();"));
+        format!("{lib} {}", calls.collect::<String>())
+    };
+    assert_eq!(names(&macros(50), a), known);
+    assert_eq!(names(&macros(70), a), Value::Null);
     // One name with two sources.
     let (found, all) = outside(
         "mod a; pub mod x { pub use serde::Map; } pub mod y { pub use std::fmt as Map; }",
