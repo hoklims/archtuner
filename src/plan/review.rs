@@ -8,9 +8,13 @@ use arch_search::{Check, Report};
 use serde_json::json;
 use std::{cmp::Reverse, collections::BTreeSet};
 
-/// Keep the selected path first. Prefer different first interventions to
-/// permutations of the same operations. A single exploratory option may
-/// illustrate the cost of a structural improvement even when keeping wins.
+/// Options shown in a report.
+pub(super) const MAX_OPTIONS: usize = 3;
+
+/// Every distinct option by gain, the selected path first. Prefer different
+/// first interventions to permutations of the same operations. A single
+/// exploratory option may illustrate the cost of a structural improvement even
+/// when keeping wins.
 pub(super) fn shortlist(
     report: &Report,
     ops: &[Action],
@@ -45,8 +49,49 @@ pub(super) fn shortlist(
             let steps = path.iter().copied().collect::<BTreeSet<_>>();
             !first.contains(&key) && seen.insert(steps) && first.insert(key)
         })
-        .take(3)
         .collect()
+}
+
+/// The options to show. Gain decides how many modules each place leaves in a
+/// cycle. Among cuts that leave as many, the one with the fewest uses takes it,
+/// then one without a name that could loop again, then the best gain. A path
+/// without a known effort keeps its place. The selected path is always shown,
+/// in last place if need be.
+pub(super) fn by_effort(
+    paths: &[Vec<usize>],
+    selected: Option<&Vec<usize>>,
+    effort: impl Fn(&[usize]) -> Option<(u64, u64)>,
+    risky: impl Fn(&[usize]) -> R<bool>,
+) -> R<Vec<Vec<usize>>> {
+    let efforts: Vec<_> = paths.iter().map(|path| effort(path)).collect();
+    let mut shown = Vec::new();
+    for (i, place) in efforts.iter().enumerate().take(MAX_OPTIONS) {
+        let mut pick = i;
+        if let Some((left, _)) = place {
+            let same = |j: &usize| efforts[*j].is_some_and(|(n, _)| n == *left);
+            let free = (0..paths.len()).filter(|j| same(j) && !shown.contains(j));
+            let least = free.clone().map(|j| efforts[j]).min();
+            let ties: Vec<_> = free.filter(|&j| Some(efforts[j]) == least).collect();
+            pick = ties[0];
+            // Following names is slow: only do it to settle a tie.
+            if ties.len() > 1 {
+                for j in ties {
+                    if !risky(&paths[j])? {
+                        pick = j;
+                        break;
+                    }
+                }
+            }
+        }
+        shown.push(pick);
+    }
+    if let Some(chosen) = paths.iter().position(|path| Some(path) == selected)
+        && !shown.contains(&chosen)
+        && let Some(last) = shown.iter_mut().rfind(|j| efforts[**j].is_some())
+    {
+        *last = chosen;
+    }
+    Ok(shown.into_iter().map(|i| paths[i].clone()).collect())
 }
 
 pub(super) fn clears(e: &Evaluation, min: i64) -> R<bool> {

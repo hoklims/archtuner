@@ -251,6 +251,61 @@ fn economics(out: &mut String, o: &J) {
     }
 }
 
+/// The cuts that leave no loop, the most useful for their uses first.
+fn cut_plan(out: &mut String, p: &J) {
+    const SHOWN: usize = 12;
+    // Without a loop, or in a report stored by an earlier version.
+    let Some(steps) = p["steps"].as_array() else {
+        return;
+    };
+    let (cycle, remaining) = (&p["cycle_modules"], &p["remaining"]);
+    out.push_str("## Aller jusqu’à zéro boucle\n\n");
+    if p["status"] == "too_large" {
+        writeln!(out, "Le graphe est trop grand pour calculer toutes les coupes nécessaires. Les {cycle} modules en cycle restent à traiter.\n").unwrap();
+        return;
+    }
+    if p["status"] == "partial" {
+        writeln!(out, "**Impossible d’aller jusqu’au bout.** {remaining} modules restent en cycle · leurs boucles passent par des fichiers produits automatiquement, que le rapport ne propose jamais de modifier.\n").unwrap();
+    }
+    if steps.is_empty() {
+        return;
+    }
+    writeln!(
+        out,
+        "Liens à couper · {}. Usages à reprendre · {} (minimum observé). Modules en cycle · {cycle} → {remaining}.\n",
+        p["links"], p["uses"]
+    )
+    .unwrap();
+    out.push_str("| Étape | Lien à couper | Premier endroit | Usages (minimum observé) | Modules encore en cycle |\n|---:|---|---|---:|---:|\n");
+    for (i, s) in steps.iter().take(SHOWN).enumerate() {
+        let name = |key: &str| code(s[key].as_str().unwrap_or("?"));
+        writeln!(
+            out,
+            "| {} | {} → {} | {} | {} | {} |",
+            i + 1,
+            name("from"),
+            name("to"),
+            code(&format!(
+                "{}:{}",
+                s["file"].as_str().unwrap_or("?"),
+                s["line"]
+            )),
+            s["uses"],
+            s["cycle_modules"]
+        )
+        .unwrap();
+    }
+    out.push_str("\nL’ordre compte · une étape peut ne libérer aucun module et préparer la suivante. Le calcul suppose que chaque lien disparaît sans en créer un autre, et ne garantit pas que ce chemin soit le plus court. Un usage n’est pas une durée.\n\n");
+    if steps.len() > SHOWN {
+        writeln!(
+            out,
+            "Étapes suivantes · {}. Elles figurent dans `decision.json`, sous `recommendations.cut_plan`.\n",
+            steps.len() - SHOWN
+        )
+        .unwrap();
+    }
+}
+
 pub(crate) fn recommendations(report: &J) -> String {
     let search = &report["search"];
     let r = &report["recommendations"];
@@ -265,8 +320,12 @@ pub(crate) fn recommendations(report: &J) -> String {
     .unwrap();
     // Nobody stated how often this project changes: show no time.
     let assumed = r["default_forecast"] == true;
+    let looped = keep["cycle_modules"] != 0;
     if assumed {
         out.push_str("Le choix et l’ordre des options reposent sur des hypothèses par défaut, qui ne viennent pas de ce projet. Aucun temps n’est donc affiché. Pour estimer des gains, indiquer la fréquence des changements et leur coût dans un fichier passé avec `--forecast`, sous un nouveau `forecast_id`.\n\n");
+        if looped {
+            out.push_str("Exception · parmi les coupes découvertes qui laissent autant de modules en cycle, celle qui a le moins d’usages observés dans le code passe devant, même si le calcul en retient une autre.\n\n");
+        }
     } else {
         write!(
             out,
@@ -359,6 +418,11 @@ pub(crate) fn recommendations(report: &J) -> String {
             )
             .unwrap();
             projection(&mut out, &step["projection"]);
+            // Reports stored by an earlier version lack this field. Without a loop,
+            // no link has to go.
+            if let Some(n) = step["uses"].as_u64().filter(|_| looped) {
+                writeln!(out, "  - Usages à reprendre · {n} (minimum observé).").unwrap();
+            }
             for loc in step["locations"].as_array().unwrap().iter().take(6) {
                 writeln!(
                     out,
@@ -387,6 +451,7 @@ pub(crate) fn recommendations(report: &J) -> String {
         }
         out.push('\n');
     }
+    cut_plan(&mut out, &r["cut_plan"]);
     if let Some(excluded) = r["excluded"].as_array().filter(|v| !v.is_empty()) {
         writeln!(
             out,
@@ -434,4 +499,56 @@ pub(crate) fn recommendations(report: &J) -> String {
     }
     out.push_str("Ces estimations dépendent des scénarios et des liens observés. Le gain net intègre la migration, le risque et les paramètres de prudence. Le temps réellement économisé reste à mesurer. Les hypothèses et les fichiers concernés figurent dans `decision.json`.\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arch_engine::{
+        model::{Action, Config},
+        plan,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn a_path_that_was_not_computed_is_never_shown_as_complete() {
+        let mut out = String::new();
+        let steps = json!({"status":"too_large","links":0,"uses":0,"cycle_modules":900,"remaining":900,"steps":[]});
+        cut_plan(&mut out, &steps);
+        assert!(out.contains("trop grand"), "{out}");
+        assert!(out.contains("Les 900 modules en cycle restent"), "{out}");
+        assert!(!out.contains("Liens à couper"), "{out}");
+    }
+
+    #[test]
+    fn without_a_loop_the_report_shows_neither_uses_nor_a_path() {
+        let mut c = Config::load(None, None, None).unwrap();
+        c.cat.actions.push(Action {
+            id: "by_hand".into(),
+            kind: "move_symbol".into(),
+            subject: "thing".into(),
+            files: vec!["src/a.rs".into()],
+            remove_edges: vec![("a".into(), "b".into())],
+            ..Action::default()
+        });
+        let report = |edges: J| {
+            let raw = json!({"graph":{"modules":[{"id":"a"},{"id":"b"}],"edges":edges,
+                "fileModules":{"src/a.rs":"a","src/b.rs":"b"}},"files":{},
+                "coverage":{"complete":true,"imports_complete":true}});
+            let r = plan::compute(&c, &raw, 10, "maintenance", 500, true).unwrap();
+            let text = recommendations(&r);
+            assert!(text.contains("<code>thing</code>"), "{text}");
+            (r["recommendations"]["cut_plan"].is_null(), text)
+        };
+        let (none, text) = report(json!([{"from":"a","to":"b"}]));
+        assert!(
+            none && !text.contains("Usages à reprendre") && !text.contains("zéro boucle"),
+            "{text}"
+        );
+        let (none, text) = report(json!([{"from":"a","to":"b"},{"from":"b","to":"a"}]));
+        assert!(
+            !none && text.contains("Usages à reprendre") && text.contains("zéro boucle"),
+            "{text}"
+        );
+    }
 }

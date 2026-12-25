@@ -120,6 +120,15 @@ impl Forecast {
     fn built_in() -> Self {
         serde_json::from_str(include_str!("../examples/default-forecast.json")).unwrap()
     }
+    /// Whether the values are the built-in ones, whatever the `forecast_id`.
+    pub fn default_values(&self) -> bool {
+        let forecast_id = Self::built_in().forecast_id;
+        Self {
+            forecast_id,
+            ..self.clone()
+        }
+        .is_default()
+    }
     /// Whether nobody stated these assumptions for the project. A new
     /// `forecast_id` is enough to adopt them.
     pub fn is_default(&self) -> bool {

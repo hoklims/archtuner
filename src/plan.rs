@@ -1,5 +1,6 @@
 //! Recherche sur des transitions déclaratives du graphe, avec espace et preuve explicites.
 mod crossing;
+mod cuts;
 mod links;
 mod review;
 mod shared;
@@ -135,6 +136,14 @@ fn generated_files(raw: &J) -> Set<&str> {
     let list = raw["coverage"]["generated_files"].as_array();
     list.into_iter().flatten().filter_map(J::as_str).collect()
 }
+/// The file that stands for each module.
+fn owned(base: &Graph) -> Map<&str, &str> {
+    let mut owned = Map::new();
+    for (file, id) in &base.owners {
+        owned.entry(id.as_str()).or_insert(file.as_str());
+    }
+    owned
+}
 /// Whether an action leaves generated files alone. Records those it would edit.
 fn spares(action: &Action, generated: &Set<&str>, found: &mut Set<String>) -> bool {
     let n = found.len();
@@ -187,15 +196,13 @@ impl Filter<'_> {
 fn discover(
     raw: &J,
     filter: &Filter,
+    uses: &Map<links::Link, u64>,
     ports: &mut Map<String, J>,
     omitted: &mut Omitted,
 ) -> Vec<Action> {
     let (base, c) = (filter.base, filter.c);
     let generated = generated_files(raw);
-    let mut owned = Map::<&str, &str>::new();
-    for (file, id) in &base.owners {
-        owned.entry(id).or_insert(file);
-    }
+    let owned = owned(base);
     let runtime = base.runtime();
     let index = Index::new(raw, base);
     let room = MAX_DISCOVERED.saturating_sub(c.cat.actions.len());
@@ -254,7 +261,7 @@ fn discover(
         return out;
     }
     // Too many links for one catalogue: keep those that free the most modules.
-    let (list, ranked) = links::ranked(&runtime, links::MAX_WORK);
+    let (list, ranked) = links::ranked(&runtime, uses, links::MAX_WORK);
     let (out, _) = fill(list);
     omitted.unranked = !ranked;
     omitted.oversized = true;
@@ -499,6 +506,7 @@ fn available(
     c: &Config,
     mode: &str,
     only_ticket: bool,
+    uses: &Map<links::Link, u64>,
     ports: &mut Map<String, J>,
 ) -> R<(Vec<Action>, Omitted)> {
     let mut out = c.cat.actions.clone();
@@ -521,7 +529,7 @@ fn available(
         .iter()
         .any(|kind| c.p.operators.iter().any(|op| op == kind))
         {
-            out.extend(discover(raw, &filter, ports, &mut omitted));
+            out.extend(discover(raw, &filter, uses, ports, &mut omitted));
         }
         // Never displace the existing domain to make room for a new family.
         if c.p.operators.iter().any(|op| op == "split_module") {
@@ -634,8 +642,9 @@ struct Domain<'a> {
     ops: Vec<Action>,
     admissible: Cell<usize>,
     rejected: RefCell<Map<String, usize>>,
-    // Keep feasible one-step proposals even if the no-op dominates them.
-    singles: RefCell<Vec<(i128, usize)>>,
+    /// Gain and modules left in a cycle for each feasible plan. One-step
+    /// proposals stay available even if the no-op dominates them.
+    feasible: RefCell<Map<Vec<usize>, (i128, u64)>>,
 }
 impl Domain<'_> {
     fn at(&self, path: &[usize]) -> R<(Graph, Evaluation)> {
@@ -734,9 +743,10 @@ impl Problem for Domain<'_> {
         let ok = prefix == Check::Pass && terminal == Check::Pass;
         if ok {
             self.admissible.set(self.admissible.get() + 1);
-            if let [i] = path {
-                self.singles.borrow_mut().push((e.gain, *i));
-            }
+            let left = e.details["geometry"]["cycle_modules"].as_u64().unwrap_or(0);
+            self.feasible
+                .borrow_mut()
+                .insert(path.to_vec(), (e.gain, left));
         }
         // Tous les coûts absolus sont positifs, les coûts déjà engagés sont irréversibles.
         let committed: i128 = path
@@ -866,7 +876,8 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
                 .all(|row| row.frequency.get(s).is_some_and(|freq| *freq > 0))
         });
     let mut ports = Map::new();
-    let (mut ops, omitted) = available(raw, &base, c, mode, ticket, &mut ports)?;
+    let uses = links::uses(raw);
+    let (mut ops, omitted) = available(raw, &base, c, mode, ticket, &uses, &mut ports)?;
     let mut projections = shared::refine(
         raw,
         &base,
@@ -915,7 +926,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         ops,
         admissible: Cell::new(0),
         rejected: RefCell::new(Map::new()),
-        singles: RefCell::new(Vec::new()),
+        feasible: RefCell::new(Map::new()),
     };
     let mut limit = budget.min(c.p.max_nodes);
     if omitted.oversized {
@@ -1032,7 +1043,55 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
     };
     let mut options = Vec::new();
     let min = c.p.minimum_gain_min;
-    for path in review::shortlist(&r, &d.ops, d.singles.take()) {
+    let crossings = |actions: &[&Action]| -> R<Vec<J>> {
+        let mut graph = base.clone();
+        let mut found = Vec::new();
+        for (i, action) in actions.iter().enumerate() {
+            graph = graph.apply(action).ok_or("INVALID_PROJECTION")?;
+            // The other projections already name what they move.
+            let named =
+                projections.details.contains_key(&action.id) && raw["relocation"].is_object();
+            found.push(if !named && links::cuts(action) {
+                crossing::crossing(raw, &actions[..i], action, &graph)
+            } else {
+                J::Null
+            });
+        }
+        Ok(found)
+    };
+    let feasible = d.feasible.take();
+    let singles = feasible
+        .iter()
+        .filter_map(|(path, (gain, _))| match path[..] {
+            [i] => Some((*gain, i)),
+            _ => None,
+        });
+    let mut paths = review::shortlist(&r, &d.ops, singles.collect());
+    // The default costs know nothing of the project: let observed uses settle
+    // the order. Costs stated by the user decide alone.
+    if c.f.default_values() {
+        let by_hand: Set<_> = c.cat.actions.iter().map(|a| &a.id).collect();
+        paths = review::by_effort(
+            &paths,
+            r.best.as_ref().map(|b| &b.path),
+            |path| {
+                let mut n = 0u64;
+                for a in path.iter().map(|&i| &d.ops[i]) {
+                    if by_hand.contains(&a.id) {
+                        return None;
+                    }
+                    n = n.saturating_add(links::cut_uses(a, &uses)?);
+                }
+                Some((feasible[path].1, n))
+            },
+            |path| {
+                let actions = path.iter().map(|&i| &d.ops[i]).collect::<Vec<_>>();
+                Ok(crossings(&actions)?.iter().any(crossing::risky))
+            },
+        )?;
+    }
+    paths.truncate(review::MAX_OPTIONS);
+    for path in paths {
         let actions = path.iter().map(|&i| &d.ops[i]).collect::<Vec<_>>();
         let is_selected = r.best.as_ref().is_some_and(|b| b.path == path);
         let (_, full) = d.at(&path)?;
@@ -1059,37 +1118,29 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             "baseline_metric_coverage",
         );
         let mut steps = review::explanation(raw, &actions);
-        let mut graph = base.clone();
-        for (i, action) in actions.iter().enumerate() {
+        for (i, (action, crossing)) in actions.iter().zip(crossings(&actions)?).enumerate() {
             steps[i]["projection"] = projections.details.get(&action.id).cloned().unwrap_or_else(
                 || json!({"mode":if action.reviewed {"reviewed_catalog"} else {"graph_only"}}),
             );
-            graph = graph.apply(action).ok_or("INVALID_PROJECTION")?;
-            // The other projections already name what they move.
-            let named =
-                projections.details.contains_key(&action.id) && raw["relocation"].is_object();
-            if !named
-                && [
-                    "import_directly",
-                    "introduce_port",
-                    "move_symbol",
-                    "split_module",
-                ]
-                .contains(&action.kind.as_str())
-            {
-                steps[i]["crossing"] = crossing::crossing(raw, &actions[..i], action, &graph);
+            if let Some(n) = links::cut_uses(action, &uses) {
+                steps[i]["uses"] = json!(n);
+            }
+            if !crossing.is_null() {
+                steps[i]["crossing"] = crossing;
             }
         }
         options.push(json!({"selected":is_selected,"actions":actions,"steps":steps,
             "plan":review::economics(&full,min)?,"first_step":review::economics(&step,min)?,"blockers":blockers}));
     }
     let (pre, term, why) = d.gate(&d.start, &[]);
+    let (generated, owned) = (generated_files(raw), owned(&base));
+    let fixed = |id: &str| owned.get(id).is_some_and(|file| generated.contains(file));
     let recommendations = json!({"default_forecast":c.f.is_default(),"horizon_days":c.p.horizon_days,"minimum_gain_min":min,
         "cut_bp":c.p.cut_bp,"lambda_bp":c.p.lambda_bp,"tail_bp":c.p.tail_bp,
         "basis":d.start.details["basis"],"stop":r.stop,"limit":limit,"omitted_extractions":omitted.actions,"omitted_links":omitted.links,"omitted_unranked":omitted.unranked,"generated_targets":omitted.generated.len(),"oversized_merges":omitted.merges.len(),
         "keep":{"selected":r.best.as_ref().is_some_and(|b|b.path.is_empty()),"net_milli_min":0,
             "cycle_modules":d.start.details["geometry"]["cycle_modules"],"admissible":pre==Check::Pass&&term==Check::Pass,"blockers":why},
-        "options":options,"excluded":projections.excluded});
+        "options":options,"cut_plan":cuts::plan(raw, &uses, fixed, links::MAX_WORK),"excluded":projections.excluded});
     let denom = d.start.den;
     let conflicts = if r.status == solver::Status::Infeasible {
         d.rejected

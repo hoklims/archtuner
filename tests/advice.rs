@@ -1,7 +1,11 @@
 //! Advice must be usable in the project it is given for.
 use arch_engine::{model::Config, plan};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap as Map, fs, process::Command};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet},
+    fs,
+    process::Command,
+};
 use tempfile::tempdir;
 
 fn advise(files: &[(String, String)]) -> (Value, Value, String) {
@@ -243,6 +247,50 @@ fn a_large_project_gets_its_most_useful_advice_and_the_omissions() {
         let blockers = option["blockers"].as_array().unwrap();
         assert!(blockers.contains(&json!("discovery_limit")));
     }
+}
+
+#[test]
+fn the_report_gives_the_whole_path_to_no_loop() {
+    // Fifteen pairs: fifteen links to cut, more than the table shows.
+    let mut project = Vec::new();
+    for i in 0..15 {
+        project.push((format!("a{i:02}.ts"), format!("import './b{i:02}';\n")));
+        project.push((format!("b{i:02}.ts"), format!("import './a{i:02}';\n")));
+    }
+    let (report, _, text) = advise(&project);
+    let plan = &report["cut_plan"];
+    assert_eq!(plan["status"], "complete", "{plan}");
+    assert_eq!((&plan["links"], &plan["uses"]), (&json!(15), &json!(15)));
+    assert_eq!(plan["steps"][0]["file"], "b00.ts");
+    assert_eq!(plan["steps"][14]["cycle_modules"], 0);
+    assert!(text.contains("Modules en cycle · 30 → 0."), "{text}");
+    assert!(text.contains("<code>b00.ts:1</code> | 1 | 28 |"), "{text}");
+    assert_eq!(text.matches("</code> | 1 | ").count(), 12, "{text}");
+    assert!(text.contains("Étapes suivantes · 3."), "{text}");
+
+    // Two generated files tied together: the report says that it cannot finish.
+    project.extend(owned(&[
+        ("x.gen.ts", "import './y.gen';\n"),
+        ("y.gen.ts", "import './x.gen';\n"),
+    ]));
+    let (report, _, text) = advise(&project);
+    let plan = &report["cut_plan"];
+    assert_eq!(plan["status"], "partial", "{plan}");
+    assert_eq!(
+        (&plan["links"], &plan["remaining"]),
+        (&json!(15), &json!(2))
+    );
+    assert!(
+        text.contains("**Impossible d’aller jusqu’au bout.** 2 modules"),
+        "{text}"
+    );
+
+    let (report, _, text) = advise(&owned(&[
+        ("a.ts", "import './b';\n"),
+        ("b.ts", "export const b = 1;\n"),
+    ]));
+    assert!(report["cut_plan"].is_null() && report.get("cut_plan").is_some());
+    assert!(!text.contains("zéro boucle"), "{text}");
 }
 
 /// Modules that all import each other.
@@ -494,6 +542,171 @@ fn a_discovered_merge_never_joins_a_long_handwritten_one() {
     assert_eq!(longest(&raw), Some(1));
     raw["graph"]["modules"][2]["loc"] = json!(300);
     assert_eq!(longest(&raw), Some(2));
+}
+
+/// Links cut by each option, named after their two ends.
+fn cuts(report: &Value) -> Vec<String> {
+    let options = report["options"].as_array().unwrap();
+    let links = |o: &Value| {
+        let list = o["actions"].as_array().unwrap().iter();
+        let links = list.flat_map(|a| a["remove_edges"].as_array().unwrap());
+        links
+            .map(|l| format!("{}{}", l[0].as_str().unwrap(), l[1].as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+    options.iter().map(links).collect()
+}
+
+/// A map with these links, where many modules reach many others through `ab`:
+/// the default costs give this cut the best gain.
+fn weighted(links: &[(&str, &str, u64)]) -> Value {
+    let others = names("m", 40);
+    let (users, used) = others.split_at(35);
+    let mut raw = dense(&others, "ts");
+    let mut links = links.to_vec();
+    let ids: BTreeSet<_> = links.iter().map(|(a, ..)| *a).collect();
+    for id in ids {
+        let modules = raw["graph"]["modules"].as_array_mut().unwrap();
+        modules.push(json!({"id":id}));
+        raw["graph"]["fileModules"][format!("src/{id}.ts")] = json!(id);
+    }
+    links.extend(users.iter().map(|m| (m.as_str(), "a", 1)));
+    links.extend(used.iter().map(|m| ("b", m.as_str(), 1)));
+    let edges = links.iter();
+    let edges = edges.map(|(a, b, n)| json!({"from":a,"to":b,"weight":n,"kinds":{"import":n}}));
+    raw["graph"]["edges"] = edges.collect();
+    raw
+}
+/// One cut at a time.
+fn ports_only() -> Config {
+    let mut c = Config::load(None, None, None).unwrap();
+    c.p.operators = vec!["introduce_port".into()];
+    c.p.depth = 1;
+    c
+}
+
+#[test]
+fn cuts_that_free_as_many_modules_start_with_the_fewest_uses() {
+    let raw = weighted(&[("a", "b", 9), ("b", "a", 8), ("c", "d", 2), ("d", "c", 1)]);
+    let mut c = ports_only();
+    let advice = |c: &Config| {
+        let r = plan::compute(c, &raw, 10, "maintenance", 500, true).unwrap();
+        r["recommendations"].clone()
+    };
+    let report = advice(&c);
+    for option in report["options"].as_array().unwrap() {
+        assert_eq!(option["plan"]["cycle_modules"], 2, "{option}");
+    }
+    // The plan with the best gain stays among the options, after cheaper cuts.
+    assert_eq!(cuts(&report), ["dc", "cd", "ab"]);
+    assert_eq!(report["options"][2]["selected"], true);
+    for (i, uses) in [1, 2, 9].into_iter().enumerate() {
+        assert_eq!(report["options"][i]["steps"][0]["uses"], uses);
+    }
+
+    // The same values under another name say nothing more of the project.
+    let mut renamed = c.clone();
+    renamed.f.forecast_id = "ours".into();
+    assert_eq!(cuts(&advice(&renamed)), ["dc", "cd", "ab"]);
+
+    // Costs stated for the project decide alone.
+    let mut stated = c.clone();
+    stated.f.per_cycle_min += 1;
+    assert_eq!(cuts(&advice(&stated)), ["ab", "cd", "dc"]);
+
+    // A step written by hand keeps its cost and its place.
+    c.cat.actions.push(arch_engine::model::Action {
+        id: "by_hand".into(),
+        kind: "introduce_port".into(),
+        subject: "b".into(),
+        targets: vec!["a".into(), "b".into()],
+        files: vec!["src/a.ts".into()],
+        remove_edges: vec![("a".into(), "b".into())],
+        cost_min: 1,
+        ..Default::default()
+    });
+    let report = advice(&c);
+    assert_eq!(report["options"][0]["actions"][0]["id"], "by_hand");
+    assert_eq!(report["options"][0]["actions"][0]["cost_min"], 1);
+    assert_eq!(cuts(&report), ["ab", "dc", "cd"]);
+}
+
+#[test]
+fn equal_uses_leave_the_order_to_gain() {
+    // Cutting the ring frees more modules, but the default costs prefer `ab`.
+    let ring = [("c", "d", 1), ("d", "e", 1), ("e", "c", 1)];
+    let raw = weighted(&[&[("a", "b", 1), ("b", "a", 1)], &ring[..]].concat());
+    let r = plan::compute(&ports_only(), &raw, 10, "maintenance", 500, true).unwrap();
+    let report = &r["recommendations"];
+    let options = report["options"].as_array().unwrap().iter();
+    let left: Vec<_> = options.map(|o| &o["plan"]["cycle_modules"]).collect();
+    assert_eq!(cuts(report), ["ab", "cd", "de"]);
+    assert_eq!(left, [3, 2, 2]);
+    assert_eq!(report["options"][0]["selected"], true);
+}
+
+#[test]
+fn a_light_cut_is_proposed_even_when_the_catalogue_overflows() {
+    // 552 links for 512 places, and the lightest comes last by name.
+    let mut raw = dense(&names("m", 24), "ts");
+    let edges = raw["graph"]["edges"].as_array_mut().unwrap();
+    for edge in edges.iter_mut() {
+        edge["weight"] = json!(2);
+    }
+    edges.last_mut().unwrap()["weight"] = json!(1);
+    let r = plan::compute(&ports_only(), &raw, 10, "maintenance", 4, true).unwrap();
+    let report = &r["recommendations"];
+    assert_eq!(report["omitted_links"], 552 - 512);
+    assert_eq!(cuts(report)[0], "m23m22");
+}
+
+#[test]
+fn a_cut_gives_its_uses_and_a_merge_has_none() {
+    let (report, _, text) = advise(&owned(&[
+        (
+            "a.ts",
+            "import { x } from './b';\nimport { y } from './b';\nimport { z } from './b';\n",
+        ),
+        ("b.ts", "import './a';\nexport const x = 1, y = 2, z = 3;\n"),
+    ]));
+    let options = report["options"].as_array().unwrap().iter();
+    let uses = options.map(|o| (o["actions"][0]["kind"].as_str(), o["steps"][0].get("uses")));
+    let port = Some("introduce_port");
+    assert_eq!(
+        uses.collect::<Vec<_>>(),
+        [
+            (port, Some(&json!(1))),
+            (Some("merge_modules"), None),
+            (port, Some(&json!(3)))
+        ]
+    );
+    for n in [1, 3] {
+        let line = format!("  - Usages à reprendre · {n} (minimum observé).\n");
+        assert_eq!(text.matches(&line).count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn at_equal_uses_a_cut_without_a_risky_name_comes_first() {
+    // `x` needs `y`: moved out of `b`, it would import `a` again.
+    let (report, _, _) = advise(&owned(&[
+        (
+            "a.ts",
+            "import { x } from './b';\nexport const y = () => 1;\nexport const z = () => x();\n",
+        ),
+        (
+            "b.ts",
+            "import { y } from './a';\nimport './c';\nimport './d';\nexport const x = () => y();\n",
+        ),
+        ("c.ts", ""),
+        ("d.ts", ""),
+    ]));
+    let risky = |o: &Value| o["steps"].to_string().contains("may_loop");
+    let options = report["options"].as_array().unwrap();
+    let port = |o: &&Value| o["actions"][0]["kind"] == "introduce_port";
+    let ports: Vec<_> = options.iter().filter(port).map(risky).collect();
+    assert_eq!(ports, [false, true], "{report}");
 }
 
 const CRATE: (&str, &str) = (
