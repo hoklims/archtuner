@@ -536,8 +536,8 @@ pub fn all(_: &Map<u8, Set<u8>>) { Map::<u8, u8>::new(); }
     assert_eq!(
         step["projection"],
         json!({"mode":"direct","count":2,"elements":[
-            {"name":"Map","source":"std::collections::BTreeMap"},
-            {"name":"Set","source":"std::collections::BTreeSet"},
+            {"name":"Map","source":"::std::collections::BTreeMap"},
+            {"name":"Set","source":"::std::collections::BTreeSet"},
         ]})
     );
     assert!(step["crossing"].is_null());
@@ -547,7 +547,7 @@ pub fn all(_: &Map<u8, Set<u8>>) { Map::<u8, u8>::new(); }
     let kinds: Vec<_> = list.iter().filter(cuts).map(|a| &a["kind"]).collect();
     assert!(kinds.iter().all(|k| **k == "import_directly"), "{kinds:?}");
     assert!(
-        text.contains("À importer directement · `Map` depuis `std::collections::BTreeMap`, `Set` depuis `std::collections::BTreeSet`."),
+        text.contains("À importer directement · `Map` depuis `::std::collections::BTreeMap`, `Set` depuis `::std::collections::BTreeSet`."),
         "{text}"
     );
     assert!(text.contains("| Première étape | 1 | 2 → 0 |"), "{text}");
@@ -616,13 +616,13 @@ pub fn all(_: &Map<u8, crate::Set<u8>>) { Map::<u8, Local>::new(); }
         link["elements"],
         json!([
             {"name":"Local","status":"unknown"},
-            {"name":"Map","status":"external","source":"std::collections::BTreeMap"},
-            {"name":"Set","status":"external","source":"std::collections::BTreeSet"},
+            {"name":"Map","status":"external","source":"::std::collections::BTreeMap"},
+            {"name":"Set","status":"external","source":"::std::collections::BTreeSet"},
         ])
     );
     assert_eq!(link["unnamed"], 0);
     assert!(
-        text.contains("Viennent de l’extérieur du projet, à importer directement · `Map` depuis `std::collections::BTreeMap`, `Set` depuis"),
+        text.contains("Viennent de l’extérieur du projet, à importer directement · `Map` depuis `::std::collections::BTreeMap`, `Set` depuis"),
         "{text}"
     );
 }

@@ -3661,8 +3661,8 @@ serde='1'
 
 #[test]
 fn names_passed_on_from_outside_keep_their_source() {
-    let map = "std::collections::BTreeMap";
-    let set = "std::collections::BTreeSet";
+    let map = "::std::collections::BTreeMap";
+    let set = "::std::collections::BTreeSet";
     let cases = [
         (
             "mod a; use std::collections::{BTreeMap as Map, BTreeSet as Set};",
@@ -3678,7 +3678,7 @@ fn names_passed_on_from_outside_keep_their_source() {
         (
             "mod a; pub mod kit { pub use serde::Serialize; }",
             "use crate::kit::Serialize; pub fn f(_: impl Serialize) {}",
-            json!({"imports":1,"paths":0,"names":{"Serialize":"serde::Serialize"}}),
+            json!({"imports":1,"paths":0,"names":{"Serialize":"::serde::Serialize"}}),
         ),
         // The import goes further than what is passed on.
         (
@@ -3707,7 +3707,7 @@ fn names_passed_on_from_outside_keep_their_source() {
         (
             "mod a; use serde::r#type::r#gen::X as Map; macro_rules! make { () => { { use b::c } Map::new(); use b::c; Map::new() } }",
             "use super::Map; pub fn f(_: Map) {}",
-            json!({"imports":1,"paths":0,"names":{"Map":"serde::r#type::r#gen::X"}}),
+            json!({"imports":1,"paths":0,"names":{"Map":"::serde::r#type::r#gen::X"}}),
         ),
         // Without an import, and inside a function.
         (
@@ -3741,7 +3741,7 @@ fn names_passed_on_from_outside_keep_their_source() {
         "use super::kit as k; use k::BTreeMap; pub fn f(_: BTreeMap<u8, u8>) {}",
         &[],
     );
-    assert_eq!(found["names"], json!({"kit":"std::collections"}));
+    assert_eq!(found["names"], json!({"kit":"::std::collections"}));
     assert!(!all);
 }
 
@@ -3749,7 +3749,6 @@ fn names_passed_on_from_outside_keep_their_source() {
 fn a_doubt_on_the_source_gives_no_name() {
     let long = format!("mod a; use std::{}::X as Map;", "x".repeat(300));
     let plain = "use super::Map; pub fn f(_: Map) {}";
-    let serde = "mod a; use serde::Serialize as Map;";
     let cases = [
         // Defined here, even when it only renames something else.
         ("mod a; pub struct Map;", plain),
@@ -3843,49 +3842,11 @@ fn a_doubt_on_the_source_gives_no_name() {
         // The same when a wildcard already gives the first element.
         ("mod a; mod b; pub use b::*; elsewhere!();", plain),
         ("mod a; mod b; pub use b::*; make! { pub fn Map() {} }", plain),
-        // A wildcard of the file that uses the name can hide the crate.
-        (
-            "mod a; use std::fmt as Map;",
-            "use serde::*; use super::Map; pub fn f(_: Map) {}",
-        ),
-        (
-            "mod a; mod c { pub extern crate serde as std; } use std::fmt as Map;",
-            "use crate::c::*; use super::Map; pub fn f(_: Map) {}",
-        ),
-        (
-            "mod a; mod c { pub use serde::*; } use std::fmt as Map;",
-            "use crate::c::*; use super::Map; pub fn f(_: Map) {}",
-        ),
-        (
-            "mod a; mod b; mod c { #[cfg(feature=\"slow\")] pub use crate::b::*; } use std::fmt as Map;",
-            "use crate::c::*; use super::Map; pub fn f(_: Map) {}",
-        ),
-        (
-            "mod a; use std::fmt as Map;",
-            "pub fn f() { use serde::*; use super::Map; Map::x(); }",
-        ),
-        // The same first name is something else in one of the two files.
-        (serde, "mod serde {} use super::Map; pub fn f(_: Map) {}"),
-        (
-            "mod a; mod b; use serde::Serialize as Map;",
-            "use crate::b as serde; use super::Map; pub fn f(_: Map) {}",
-        ),
-        (
-            serde,
-            "use crate::nowhere as serde; use super::Map; pub fn f(_: Map) {}",
-        ),
-        (
-            serde,
-            "pub fn f() { use crate::b as serde; { use super::Map; Map::x(); } }",
-        ),
-        (
-            serde,
-            "#[cfg(feature=\"slow\")] mod serde {} use super::Map; pub fn f(_: Map) {}",
-        ),
+        // In the first file, the crate name is or could be something else.
         ("mod a; extern crate serde as std; use std::Map;", plain),
         (
-            "mod a; mod b; use serde::Serialize as Map;",
-            "use crate::b::nested::*; use super::Map; pub fn f(_: Map) {}",
+            "mod a; use serde::Serialize as Map; #[cfg(feature=\"slow\")] mod serde {}",
+            plain,
         ),
         ("mod a; use serde::de; use self::de::Map;", plain),
         (
@@ -3910,7 +3871,7 @@ fn a_doubt_on_the_source_gives_no_name() {
             DEPENDENCY,
             (
                 "src/b.rs",
-                "pub use serde::Map; pub struct Other; pub mod nested { pub mod serde {} }
+                "pub use serde::Map; pub struct Other;
                 use crate::kit as k; pub use k::Map as Far; pub use crate::nowhere::Lost;
                 macro_rules! elsewhere { () => { pub fn Map() {} } }",
             ),
@@ -3920,7 +3881,7 @@ fn a_doubt_on_the_source_gives_no_name() {
         let (found, _) = outside(&lib, &a, &others);
         assert_eq!(found, Value::Null, "{lib} / {a}");
     }
-    // Only recent editions read a path the same way everywhere.
+    // Only recent editions read `::serde` as the crate.
     let lib = "mod a; use serde::Map; pub struct Used;";
     let a = "use super::Map; pub fn f(_: Map, _: crate::Used) {}";
     for (edition, known) in [("2015", false), ("2018", true), ("2999", false)] {
@@ -3928,7 +3889,7 @@ fn a_doubt_on_the_source_gives_no_name() {
         let (found, _) = outside(lib, a, &[(DEPENDENCY.0, &manifest)]);
         assert_eq!(found.is_object(), known, "{edition}");
     }
-    // One wildcard after the other, then many in the file that uses the name.
+    // Many wildcards, one after the other.
     let chain = |n: usize| {
         let mut lib = format!("{lib} pub use m0::*;");
         for i in 0..n {
@@ -3939,18 +3900,10 @@ fn a_doubt_on_the_source_gives_no_name() {
         }
         lib + &format!("mod m{n} {{ pub struct Last; }}")
     };
-    let many = |n: usize| {
-        let wildcards = (0..n).map(|i| format!("use crate::m{i}::*;"));
-        format!("{} {a}", wildcards.collect::<String>())
-    };
     let names = |lib: &str, a: &str| outside(lib, a, &[DEPENDENCY]).0["names"].clone();
-    let known = json!({"Map":"serde::Map"});
+    let known = json!({"Map":"::serde::Map"});
     assert_eq!(names(&chain(50), a), known);
     assert_eq!(names(&chain(70), a), Value::Null);
-    let modules = (0..70).map(|i| format!("mod m{i} {{ pub struct S{i}; }}"));
-    let plain = format!("{lib} {}", modules.collect::<String>());
-    assert_eq!(names(&plain, &many(50)), known);
-    assert_eq!(names(&plain, &many(70)), Value::Null);
     // Many macros.
     let macros = |n: usize| {
         let calls = (0..n).map(|i| format!("macro_rules! n{i} {{ () => {{}} }} n{i}!();"));
@@ -3966,6 +3919,25 @@ fn a_doubt_on_the_source_gives_no_name() {
     );
     assert_eq!(found["names"], json!({}));
     assert!(!all);
+}
+
+#[test]
+fn nothing_in_the_file_that_uses_a_name_can_hide_the_crate() {
+    let hidden = [
+        "use serde::*;",
+        "use crate::b::*;",
+        "mod std {}",
+        "use crate::b as std;",
+        "#[cfg(feature=\"slow\")] mod std {}",
+        "macro_rules! make { () => { mod std {} } } make!();",
+    ];
+    for before in hidden {
+        let a = format!("{before} use super::Map; pub fn f(_: Map) {{}}");
+        let lib = "mod a; mod b; use std::fmt as Map;";
+        let b = ("src/b.rs", "pub mod std {} pub use crate::Map as Again;");
+        let (found, _) = outside(lib, &a, &[DEPENDENCY, b]);
+        assert_eq!(found["names"], json!({"Map":"::std::fmt"}), "{before}");
+    }
 }
 
 #[test]

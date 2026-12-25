@@ -38,9 +38,6 @@ struct Index {
     inner: Map<Parts, Parts>,
     /// Modules and names that could stand for something else as well.
     uncertain: Set<Parts>,
-    /// Modules reached through the `use x::*` of each one. Nothing when some
-    /// are unknown.
-    wildcards: Map<Parts, Option<Vec<Parts>>>,
     macros: Map<Parts, Option<String>>,
     variants: Map<Parts, Map<String, bool>>,
     no_std: Set<String>,
@@ -916,6 +913,7 @@ impl Index {
     /// Follow every `use x::*`. One can give an imported name a second meaning, as
     /// when a trait and the macro that derives it come from two places.
     fn follow_wildcards(&mut self, aliases: &Aliases) {
+        // Modules that each one reaches. Nothing when some are unknown.
         let conditional = self.uncertain.iter().filter_map(|path| {
             let (last, scope) = path.split_last()?;
             (last == "*").then(|| scope.to_vec())
@@ -955,7 +953,6 @@ impl Index {
             found.extend(self.imported(scope, aliases).filter(doubtful).cloned());
         }
         self.uncertain.extend(found);
-        self.wildcards = wildcards;
     }
 
     /// Follow an element that files of this crate only pass on to each other, up
@@ -981,48 +978,26 @@ impl Index {
         None
     }
 
-    /// Name and path of an outside element, when the file that uses it can
-    /// write the same path. Nothing on doubt.
+    /// Name and path of an outside element, for a file of the same crate. The path
+    /// starts with `::`, so that nothing in that file can hide the crate.
     fn outside(
         &self,
-        (file, parsed): (&str, &Parsed),
+        base: &Parts,
         r: &Reference,
         symbol: &Parts,
         p: &Package,
         aliases: &Aliases,
     ) -> Option<(String, String)> {
-        let (_, base) = &self.files[file];
         // Another crate can have other dependencies, or other versions.
         if symbol.first() != base.first() {
             return None;
         }
         let (first, mut source) = self.source(symbol, aliases)?;
         let root = source.first()?;
-        // Before edition 2018, a full path starts from the current module.
+        // Before edition 2018, such a path starts from the root of the project.
         let recent = matches!(p.edition.as_str(), "2018" | "2021" | "2024");
-        if !recent || !p.external.contains(root) {
+        if !recent || !p.external.contains(root) || self.has(&first[..first.len() - 1], root) {
             return None;
-        }
-        // In both files, the first name must mean the outside crate. An import
-        // that leads nowhere known can hide it too.
-        let hidden = |scope: &[String]| {
-            self.has(scope, root)
-                || match self.wildcards.get(scope) {
-                    Some(Some(sources)) => sources.iter().any(|from| self.has(from, root)),
-                    Some(None) => true,
-                    None => false,
-                }
-        };
-        if hidden(&joined(base, &r.scope)) || hidden(&first[..first.len() - 1]) {
-            return None;
-        }
-        let mut block = r.block;
-        while block != 0 {
-            let found = &parsed.blocks[block];
-            if found.names.contains_key(root) || !found.globs.is_empty() {
-                return None;
-            }
-            block = found.parent;
         }
         let mut name = symbol.last()?;
         if r.kind == "import" {
@@ -1030,8 +1005,8 @@ impl Index {
             name = r.path.last()?;
         }
         short(&source).then(|| {
-            let source: Vec<_> = source.iter().map(|s| written(s)).collect();
-            (name.clone(), source.join("::"))
+            let source = source.iter().map(|s| format!("::{}", written(s)));
+            (name.clone(), source.collect())
         })
     }
 }
@@ -3487,9 +3462,7 @@ pub(super) fn project(
                             continue;
                         }
                         let k = (mapping[file].clone(), mapping[target].clone());
-                        if let Some((name, source)) =
-                            index.outside((file, facts[file]), r, &symbol, p, &aliases)
-                        {
+                        if let Some((name, source)) = index.outside(base, r, &symbol, p, &aliases) {
                             let found = outside.entry(k.0.clone()).or_default();
                             let found = found.entry(k.1.clone()).or_default();
                             let source = Some(source);
