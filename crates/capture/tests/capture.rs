@@ -3811,6 +3811,10 @@ fn a_doubt_on_the_source_gives_no_name() {
             "use serde::*; use super::Map; pub fn f(_: Map) {}",
         ),
         (
+            "mod a; mod c { pub extern crate serde as std; } use std::fmt as Map;",
+            "use crate::c::*; use super::Map; pub fn f(_: Map) {}",
+        ),
+        (
             "mod a; mod c { pub use serde::*; } use std::fmt as Map;",
             "use crate::c::*; use super::Map; pub fn f(_: Map) {}",
         ),

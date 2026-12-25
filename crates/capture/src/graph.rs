@@ -846,7 +846,9 @@ impl Index {
     fn has(&self, module: &[String], name: &str) -> bool {
         let mut key = module.to_vec();
         key.push(name.to_owned());
-        self.symbols.contains_key(&key) || self.explicit.contains(&key)
+        self.symbols.contains_key(&key)
+            || self.explicit.contains(&key)
+            || self.externals.contains_key(&key)
     }
 
     /// Follow every `use x::*`. One can give an imported name a second meaning, as
@@ -949,10 +951,7 @@ impl Index {
         // In both files, the first name must mean the outside crate. An import
         // that leads nowhere known can hide it too.
         let hidden = |scope: &[String]| {
-            let mut key = scope.to_vec();
-            key.push(root.clone());
             self.has(scope, root)
-                || self.externals.contains_key(&key)
                 || match self.wildcards.get(scope) {
                     Some(Some(sources)) => sources.iter().any(|from| self.has(from, root)),
                     Some(None) => true,
