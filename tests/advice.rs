@@ -566,6 +566,40 @@ pub fn all(_: &Map<u8, Set<u8>>) { Map::<u8, u8>::new(); }
 }
 
 #[test]
+fn a_direct_import_replaces_the_moves_for_its_link() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let lib = "mod read; use std::collections::BTreeMap as Map; pub fn run() { read::all() }";
+    let read = "use super::Map; pub fn all() { let _: Option<Map<u8, u8>> = None; }";
+    for (file, text) in [CRATE, ("src/lib.rs", lib), ("src/read.rs", read)] {
+        fs::write(dir.path().join(file), text).unwrap();
+    }
+    let raw = arch_capture::capture(dir.path()).unwrap();
+    let mut c = Config::load(None, None, None).unwrap();
+    let kinds = |c: &Config| {
+        let report = plan::compute(c, &raw, 10, "maintenance", 500, true).unwrap();
+        let list = report["proof"]["catalogue"].as_array().unwrap().iter();
+        let mut kinds: Vec<_> = list
+            .map(|a| a["kind"].as_str().unwrap().to_owned())
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    // The port is for the link from `lib` to `read`.
+    let merges = ["merge_modules", "merge_modules"];
+    let expected = [&["import_directly", "introduce_port"][..], &merges].concat();
+    assert_eq!(kinds(&c), expected);
+    c.p.operators.retain(|op| op != "import_directly");
+    let expected = [
+        &["introduce_port", "introduce_port"][..],
+        &merges,
+        &["move_symbol"],
+    ]
+    .concat();
+    assert_eq!(kinds(&c), expected);
+}
+
+#[test]
 fn a_link_that_also_carries_project_code_is_not_simplified() {
     let read = "use super::{Local, Map};
 pub fn all(_: &Map<u8, crate::Set<u8>>) { Map::<u8, Local>::new(); }

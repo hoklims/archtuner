@@ -922,7 +922,7 @@ impl Index {
     ) -> Option<(String, String)> {
         let (_, base) = &self.files[file];
         // Another crate can have other dependencies, or other versions.
-        if r.is_glob() || symbol.first() != base.first() {
+        if symbol.first() != base.first() {
             return None;
         }
         let (first, mut source) = self.source(symbol, aliases)?;

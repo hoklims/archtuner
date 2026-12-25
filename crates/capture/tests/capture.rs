@@ -3777,6 +3777,14 @@ fn a_doubt_on_the_source_gives_no_name() {
         ),
         ("mod a; mod b; pub use b::*; use serde::Map;", plain),
         ("mod a; pub use serde::*; use serde::Map;", plain),
+        (
+            "mod a; mod c { pub use serde::*; } pub use c::*; use serde::Map;",
+            plain,
+        ),
+        (
+            "mod a; mod b; pub use b::*; pub use serde::Lost;",
+            "use super::Lost; pub fn f(_: Lost) {}",
+        ),
         ("mod a; use serde::Map; make! { pub fn Map() {} }", plain),
         (
             "mod a; use serde::Map; macro_rules! make { () => { pub fn Map() {} } } make!();",
@@ -3826,7 +3834,7 @@ fn a_doubt_on_the_source_gives_no_name() {
             (
                 "src/b.rs",
                 "pub use serde::Map; pub struct Other; pub mod nested { pub mod serde {} }
-                use crate::kit as k; pub use k::Map as Far;",
+                use crate::kit as k; pub use k::Map as Far; pub use crate::nowhere::Lost;",
             ),
         ];
         let lib = format!("{lib} pub struct Used;");
@@ -3840,15 +3848,30 @@ fn a_doubt_on_the_source_gives_no_name() {
     let a = "use super::Map; pub fn f(_: Map, _: crate::Used) {}";
     let (found, _) = outside(lib, a, &[(DEPENDENCY.0, &unknown)]);
     assert_eq!(found, Value::Null);
-    let wildcards = |n: usize| {
-        let mut lib = lib.to_owned();
+    // One wildcard after the other, then many in the file that uses the name.
+    let chain = |n: usize| {
+        let mut lib = format!("{lib} pub use m0::*;");
         for i in 0..n {
-            lib += &format!("mod m{i} {{ pub struct S{i}; }} pub use m{i}::*;");
+            lib += &format!(
+                "mod m{i} {{ pub struct S{i}; pub use crate::m{}::*; }}",
+                i + 1
+            );
         }
-        outside(&lib, a, &[DEPENDENCY]).0
+        lib + &format!("mod m{n} {{ pub struct Last; }}")
     };
-    assert_eq!(wildcards(60)["names"], json!({"Map":"serde::Map"}));
-    assert_eq!(wildcards(70), Value::Null);
+    let many = |n: usize| {
+        let wildcards = (0..n).map(|i| format!("use crate::m{i}::*;"));
+        format!("{} {a}", wildcards.collect::<String>())
+    };
+    let names = |lib: &str, a: &str| outside(lib, a, &[DEPENDENCY]).0["names"].clone();
+    let known = json!({"Map":"serde::Map"});
+    assert_eq!(names(&chain(50), a), known);
+    assert_eq!(names(&chain(70), a), Value::Null);
+    let plain = chain(70)
+        .replace("pub use", "use")
+        .replace("use m0::*;", "");
+    assert_eq!(names(&plain, &many(50)), known);
+    assert_eq!(names(&plain, &many(70)), Value::Null);
     // One name with two sources.
     let (found, all) = outside(
         "mod a; pub mod x { pub use serde::Map; } pub mod y { pub use std::fmt as Map; }",
