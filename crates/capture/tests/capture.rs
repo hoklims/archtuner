@@ -3856,6 +3856,10 @@ fn a_doubt_on_the_source_gives_no_name() {
             "#[macro_use] mod b; mod a; use serde::Map; wrap! { elsewhere!(); }",
             plain,
         ),
+        (
+            "mod a; use serde::Map; macro_rules! declare { () => { pub fn Map() {} } } use declare as first; use first as emit; emit!();",
+            plain,
+        ),
         // The same when a wildcard already gives the first element.
         ("mod a; mod b; pub use b::*; elsewhere!();", plain),
         ("mod a; mod b; pub use b::*; make! { pub fn Map() {} }", plain),

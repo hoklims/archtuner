@@ -874,9 +874,17 @@ impl Index {
     /// A macro can declare the same name as an import. Its text tells, or the
     /// words given to it when the project does not define it.
     fn follow_macros(&mut self, facts: &Facts, aliases: &Aliases) {
-        let known: Set<&str> = facts
-            .values()
-            .flat_map(|parsed| parsed.macro_declares.keys().map(String::as_str))
+        // An import can give a macro another name. It then stands for a macro whose
+        // text only calls the first one.
+        let imports = facts.values().flat_map(|parsed| &parsed.refs);
+        let renamed: Set<(&str, &str)> = imports
+            .filter_map(|r| Some((r.alias.as_deref()?, r.path.last()?.as_str())))
+            .filter(|(alias, name)| alias != name)
+            .collect();
+        let declares = facts.values().flat_map(|parsed| &parsed.macro_declares);
+        let known: Set<&str> = declares
+            .map(|(id, _)| id.as_str())
+            .chain(renamed.iter().map(|(alias, _)| *alias))
             .collect();
         // Macros of the project called there. One more than the limit is enough.
         let called = |words: &'_ Set<String>| -> Vec<&str> {
@@ -887,6 +895,11 @@ impl Index {
         let mut declared = Map::<&str, Vec<(&Set<String>, Vec<&str>)>>::new();
         for (id, words) in facts.values().flat_map(|parsed| &parsed.macro_declares) {
             declared.entry(id).or_default().push((words, called(words)));
+        }
+        let nothing = Set::new();
+        for (alias, name) in &renamed {
+            let text = (&nothing, vec![*name]);
+            declared.entry(alias).or_default().push(text);
         }
         let mut found = Vec::new();
         for (file, (_, base)) in &self.files {
@@ -906,7 +919,8 @@ impl Index {
                         continue;
                     };
                     if macros.insert(id, texts).is_none() {
-                        open.extend(texts.iter().flat_map(|(_, calls)| calls));
+                        let texts = texts.iter().take(MAX_FOLLOWED + 1);
+                        open.extend(texts.flat_map(|(_, calls)| calls));
                     }
                 }
                 let texts = macros.values().flat_map(|texts| texts.iter());
