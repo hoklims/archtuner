@@ -865,8 +865,23 @@ impl Index {
             || self.uncertain.contains(&key)
     }
 
-    /// A macro of the project can declare the same name as an import.
-    fn follow_macros(&mut self, facts: &Facts) {
+    /// Names that a module imports, wildcards included.
+    fn imported<'a>(
+        &'a self,
+        scope: &'a Parts,
+        aliases: &'a Aliases,
+    ) -> impl Iterator<Item = &'a Parts> {
+        let within = move |key: &&Parts| key.starts_with(scope);
+        let explicit = self.explicit.range(scope.clone()..).take_while(within);
+        let given = aliases.range(scope.clone()..).map(|(key, _)| key);
+        explicit
+            .chain(given.take_while(within))
+            .filter(move |key| key.len() == scope.len() + 1)
+    }
+
+    /// A macro can declare the same name as an import. Its text tells, or the
+    /// words given to it when the project does not define it.
+    fn follow_macros(&mut self, facts: &Facts, aliases: &Aliases) {
         let mut declared = Map::<&str, Set<&str>>::new();
         for parsed in facts.values() {
             for (id, names) in &parsed.macro_declares {
@@ -876,6 +891,7 @@ impl Index {
         }
         let mut found = Vec::new();
         for (file, (_, base)) in &self.files {
+            let given = &facts[file].macro_words;
             let mut calls = Map::<&Parts, Vec<&Set<&str>>>::new();
             for (scope, id) in &facts[file].macro_calls {
                 let names = declared.get(id.as_str());
@@ -883,15 +899,15 @@ impl Index {
             }
             for (scope, macros) in calls {
                 let scope = joined(base, scope);
-                let declares = |name: &str| macros.iter().any(|names| names.contains(name));
+                let declares = |name: &str| {
+                    given.contains(name) || macros.iter().any(|names| names.contains(name))
+                };
                 if macros.len() > MAX_FOLLOWED || declares("*") {
                     found.push(joined(&scope, &["*".into()]));
                     continue;
                 }
-                let within = |key: &&Parts| key.starts_with(&scope);
-                let explicit = self.explicit.range(scope.clone()..).take_while(within);
-                let explicit = explicit.filter(|key| key.len() == scope.len() + 1);
-                found.extend(explicit.filter(|key| declares(&key[scope.len()])).cloned());
+                let imported = self.imported(&scope, aliases);
+                found.extend(imported.filter(|key| declares(&key[scope.len()])).cloned());
             }
         }
         self.uncertain.extend(found);
@@ -929,21 +945,14 @@ impl Index {
         }
         let mut found = Vec::new();
         for (scope, sources) in &wildcards {
-            let own = |key: &&Parts| key.len() == scope.len() + 1;
-            let within = |key: &&Parts| key.starts_with(scope);
-            let explicit = self.explicit.range(scope.clone()..).take_while(within);
-            if let Some(sources) = sources {
-                let rival = |key: &&Parts| {
+            let doubtful = |key: &&Parts| {
+                sources.as_ref().is_none_or(|sources| {
+                    // A name that only a wildcard gives has no rival there.
                     let name = &key[scope.len()];
-                    sources.iter().any(|from| self.has(from, name))
-                };
-                found.extend(explicit.filter(own).filter(rival).cloned());
-                continue;
-            }
-            // Names that only a wildcard gives are in doubt as well.
-            let given = aliases.range(scope.clone()..).map(|(key, _)| key);
-            let given = given.take_while(within);
-            found.extend(explicit.chain(given).filter(own).cloned());
+                    self.explicit.contains(*key) && sources.iter().any(|from| self.has(from, name))
+                })
+            };
+            found.extend(self.imported(scope, aliases).filter(doubtful).cloned());
         }
         self.uncertain.extend(found);
         self.wildcards = wildcards;
@@ -3352,7 +3361,7 @@ pub(super) fn project(
     let mut local_paths = Map::<(String, String), Set<String>>::new();
     let mut opaque = Set::new();
     let (aliases, mut glob_errors) = index.bind_imports(facts, packages);
-    index.follow_macros(facts);
+    index.follow_macros(facts, &aliases);
     index.follow_wildcards(&aliases);
     let mut unknown_bindings = Map::<String, Set<String>>::new();
     let mut resolved = 0;

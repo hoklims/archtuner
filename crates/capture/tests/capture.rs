@@ -3829,6 +3829,14 @@ fn a_doubt_on_the_source_gives_no_name() {
             "mod a; use serde::Map; wrap! { pub use crate::b::*; }",
             plain,
         ),
+        (
+            "mod a; use serde::Map; #[cfg(feature=\"slow\")] pub fn Map() {}",
+            plain,
+        ),
+        ("mod a; use serde::Map; extern \"C\" { fn Map(); }", plain),
+        // The same when a wildcard already gives the first element.
+        ("mod a; mod b; pub use b::*; elsewhere!();", plain),
+        ("mod a; mod b; pub use b::*; make! { pub fn Map() {} }", plain),
         // A wildcard of the file that uses the name can hide the crate.
         (
             "mod a; use std::fmt as Map;",

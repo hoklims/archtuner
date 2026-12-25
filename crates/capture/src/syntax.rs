@@ -194,8 +194,10 @@ pub struct Parsed {
     /// Modules and imports that could stand for something else as well: under
     /// another condition, or because a macro uses the same name.
     pub rivals: Set<Parts>,
-    /// Names that each macro could declare, and the modules that call one.
+    /// Names that each macro could declare, those given to the calls, and the
+    /// modules that call one.
     pub macro_declares: Map<String, Set<String>>,
+    pub macro_words: Set<String>,
     pub macro_calls: Set<(Parts, String)>,
     pub exported_macros: Vec<(String, Line)>,
     pub macro_definitions: Vec<String>,
@@ -447,7 +449,6 @@ struct Collector<'a> {
     opaque_statement: bool,
     type_names: Set<String>,
     enclosing: Parts,
-    macro_words: Set<String>,
     expression: Option<String>,
     declaration: Option<String>,
 }
@@ -1020,7 +1021,7 @@ impl Collector<'_> {
                     words(tokens, true, found);
                     return;
                 }
-                words(tokens, false, &mut self.macro_words);
+                words(tokens, false, &mut self.facts.macro_words);
                 let call = m.mac.path.segments.last().map(|s| name(&s.ident));
                 let calls = call.map(|id| (self.scope.clone(), id));
                 self.facts.macro_calls.extend(calls);
@@ -1028,11 +1029,32 @@ impl Collector<'_> {
                     names.push("*".into());
                 }
             }
+            Item::ForeignMod(f) => {
+                for item in &f.items {
+                    match item {
+                        syn::ForeignItem::Fn(v) => names.push(name(&v.sig.ident)),
+                        syn::ForeignItem::Static(v) => names.push(name(&v.ident)),
+                        syn::ForeignItem::Type(v) => names.push(name(&v.ident)),
+                        _ => (),
+                    }
+                }
+            }
             _ if !item_attrs(item)
                 .iter()
                 .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) => {}
             Item::Use(u) => leaves(&u.tree, None, &mut names),
-            Item::Mod(m) => names.push(name(&m.ident)),
+            Item::Const(v) => names.push(name(&v.ident)),
+            Item::Enum(v) => names.push(name(&v.ident)),
+            Item::ExternCrate(v) => {
+                names.push(name(v.rename.as_ref().map_or(&v.ident, |(_, id)| id)))
+            }
+            Item::Fn(v) => names.push(name(&v.sig.ident)),
+            Item::Mod(v) => names.push(name(&v.ident)),
+            Item::Static(v) => names.push(name(&v.ident)),
+            Item::Struct(v) => names.push(name(&v.ident)),
+            Item::Trait(v) => names.push(name(&v.ident)),
+            Item::Type(v) => names.push(name(&v.ident)),
+            Item::Union(v) => names.push(name(&v.ident)),
             _ => (),
         }
         for name in names {
@@ -2345,7 +2367,6 @@ pub fn parse(
         opaque_statement: false,
         type_names: Set::new(),
         enclosing: vec![],
-        macro_words: Set::new(),
         expression: None,
         declaration: None,
     };
@@ -2364,19 +2385,5 @@ pub fn parse(
             .push((e.span().start().line.max(1), "parse_error")),
     }
     c.finish_globs();
-    if c.macro_words.contains("*") {
-        for (scope, _) in &c.facts.macro_calls {
-            let mut path = scope.clone();
-            path.push("*".into());
-            c.facts.rivals.insert(path);
-        }
-    }
-    for r in c.facts.refs.iter().filter(|r| r.block == 0) {
-        if let Some(alias) = r.alias.as_ref().filter(|a| c.macro_words.contains(*a)) {
-            let mut path = r.scope.clone();
-            path.push(alias.clone());
-            c.facts.rivals.insert(path);
-        }
-    }
     c.facts
 }
