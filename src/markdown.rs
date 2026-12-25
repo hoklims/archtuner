@@ -54,6 +54,17 @@ fn projection(out: &mut String, p: &J) {
             writeln!(out,"  - Hypothèse · déplacer {} et son implémentation dans le nouveau module. Clients dont les appels suivraient ce déplacement · {}.",code(p["symbol"].as_str().unwrap_or("?")),reasons(&p["method_clients"])).unwrap();
         }
         Some("graph_only") => out.push_str("  - Hypothèse structurelle. Vérifier les dépendances des symboles avant le déplacement.\n"),
+        Some("direct") => {
+            let elements = p["elements"].as_array().unwrap();
+            writeln!(out, "  - À importer directement · {}.", sources(elements)).unwrap();
+            let hidden = p["count"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(elements.len() as u64);
+            if hidden > 0 {
+                writeln!(out, "  - Autres éléments dans le même cas · {hidden}.").unwrap();
+            }
+        }
         Some("reviewed_catalog") => out.push_str("  - Liens déclarés dans le catalogue revu.\n"),
         Some("declarations" | "parameterized")=>{
             writeln!(out,"  - Types à extraire · {}. Les implémentations restent dans le module initial.",reasons(&p["moved"])).unwrap();
@@ -77,7 +88,7 @@ fn names(items: &[J]) -> String {
         let name = v.as_str().unwrap_or("?");
         if name
             .chars()
-            .all(|c| c.is_alphanumeric() || "_$".contains(c))
+            .all(|c| c.is_alphanumeric() || "_$:#".contains(c))
         {
             format!("`{name}`")
         } else {
@@ -85,6 +96,15 @@ fn names(items: &[J]) -> String {
         }
     };
     items.iter().map(show).collect::<Vec<_>>().join(", ")
+}
+
+/// Each element with the path to import it from.
+fn sources(elements: &[J]) -> String {
+    let show = |e: &J| {
+        let (name, source) = (names(&[e["name"].clone()]), names(&[e["source"].clone()]));
+        format!("{name} depuis {source}")
+    };
+    elements.iter().map(show).collect::<Vec<_>>().join(", ")
 }
 
 /// The names behind the links to cut, and what is known of their move.
@@ -108,6 +128,15 @@ fn crossing(out: &mut String, links: &[J]) {
         for e in with("may_loop") {
             let (name, causes) = (names(&[e["name"].clone()]), reasons(&e["through"]));
             writeln!(out, "  - **Risque de recréer une boucle** si {name} est déplacé · il dépend de {causes}. Prévoir une autre solution.").unwrap();
+        }
+        let outside: Vec<_> = with("external").cloned().collect();
+        if !outside.is_empty() {
+            writeln!(
+                out,
+                "  - Viennent de l’extérieur du projet, à importer directement · {}.",
+                sources(&outside)
+            )
+            .unwrap();
         }
         let doubtful = list("unknown");
         if !doubtful.is_empty() {

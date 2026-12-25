@@ -134,6 +134,7 @@ pub(super) fn explanation(raw: &J, actions: &[&Action]) -> J {
     let steps=actions.iter().map(|a| {
         let rationale=match a.kind.as_str(){
             "split_module"=>"Isoler la responsabilité commune si les imports réciproques portent sur la même définition. Vérifier la visibilité et les réexportations.",
+            "import_directly"=>"Prendre ces éléments à leur source, sans passer par ce module, dans les imports comme dans les chemins complets. Aucun fichier à créer, aucun code à déplacer. Vérifier que le projet compile.",
             "move_symbol"=>"Déplacer la définition vers son consommateur si les autres usages et le contrat public le permettent.",
             "merge_modules"=>"Regrouper les modules réciproques si leur responsabilité est commune. Vérifier les consommateurs à rediriger.",
             "introduce_port"=>"Séparer le contrat de son implémentation pour inverser le lien qui ferme le cycle.",

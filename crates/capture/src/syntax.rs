@@ -191,6 +191,14 @@ pub struct Parsed {
     pub declarations: Map<String, Declaration>,
     pub other_uses: Set<String>,
     pub externals: Vec<(Parts, String, Line, Access)>,
+    /// Modules and imports that could stand for something else as well: under
+    /// another condition, or because a macro uses the same name.
+    pub rivals: Set<Parts>,
+    /// Names that each macro could declare, those given to the calls, and the
+    /// modules that call one.
+    pub macro_declares: Map<String, Set<String>>,
+    pub macro_words: Set<String>,
+    pub macro_calls: Set<(Parts, String)>,
     pub exported_macros: Vec<(String, Line)>,
     pub macro_definitions: Vec<String>,
     pub macro_names: Set<String>,
@@ -347,6 +355,86 @@ fn inactive(attrs: &[Attribute], features: Profile<'_>) -> bool {
                     .and_then(|m| enabled(&m, features))
                     == Some(false))
     })
+}
+
+/// Names that a `use` brings in, `*` included.
+fn leaves(t: &UseTree, parent: Option<&syn::Ident>, out: &mut Vec<String>) {
+    match t {
+        UseTree::Group(g) => {
+            for child in &g.items {
+                leaves(child, parent, out)
+            }
+        }
+        UseTree::Path(p) => leaves(&p.tree, Some(&p.ident), out),
+        UseTree::Name(n) if n.ident == "self" => out.extend(parent.map(name)),
+        UseTree::Name(n) => out.push(name(&n.ident)),
+        UseTree::Rename(r) => out.push(name(&r.rename)),
+        UseTree::Glob(_) => out.push("*".into()),
+    }
+}
+
+/// Names that a macro could declare: all those given to it, and in its own
+/// text those that follow a word such as `fn`. `name!` stands for a call.
+fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<String>) {
+    use proc_macro2::TokenTree;
+    // Groups can be nested deeper than the call stack allows. The flag tells
+    // whether every name in the group counts.
+    let mut open = vec![(tokens.into_iter(), !definition)];
+    // Depth of the `use` being read: it can rename, and hold several names.
+    let mut import = None;
+    let (mut declares, mut last, mut call) = (false, None, None);
+    while let Some((tokens, all)) = open.last_mut() {
+        let all = *all;
+        let token = tokens.next();
+        let before = (
+            std::mem::take(&mut declares),
+            last.take(),
+            Option::<String>::take(&mut call),
+        );
+        match token {
+            Some(TokenTree::Ident(id)) => {
+                let id = name(&id);
+                declares = matches!(
+                    id.as_str(),
+                    "fn" | "struct"
+                        | "enum"
+                        | "union"
+                        | "trait"
+                        | "type"
+                        | "const"
+                        | "static"
+                        | "mod"
+                );
+                if id == "use" {
+                    import = Some(open.len());
+                } else if all || before.0 || import.is_some() {
+                    out.insert(id.clone());
+                }
+                last = Some(id);
+            }
+            Some(TokenTree::Punct(p)) => match p.as_char() {
+                ';' if import == Some(open.len()) => import = None,
+                '*' if import.is_some() => {
+                    out.insert("*".into());
+                }
+                '!' => call = before.1,
+                _ => (),
+            },
+            Some(TokenTree::Group(g)) => {
+                let given = before.2.is_some();
+                // The text of another file can declare anything.
+                let any = before.2.as_ref().is_some_and(|id| id == "include");
+                out.extend(any.then(|| "*".into()));
+                out.extend(before.2.map(|id| id + "!"));
+                open.push((g.stream().into_iter(), all || given));
+            }
+            Some(_) => (),
+            None => {
+                open.pop();
+                import = import.filter(|depth| *depth <= open.len());
+            }
+        }
+    }
 }
 
 fn conditional(attrs: &[Attribute], features: Profile<'_>) -> bool {
@@ -925,25 +1013,70 @@ impl Collector<'_> {
         }
     }
 
-    fn possible_use(&mut self, t: &UseTree, parent: Option<&syn::Ident>) {
-        let key = match t {
-            UseTree::Group(g) => {
-                for child in &g.items {
-                    self.possible_use(child, parent)
-                }
-                return;
-            }
-            UseTree::Path(p) => return self.possible_use(&p.tree, Some(&p.ident)),
-            UseTree::Name(n) if n.ident == "self" => parent.map(name).unwrap_or_default(),
-            UseTree::Name(n) => name(&n.ident),
-            UseTree::Rename(r) => name(&r.rename),
-            UseTree::Glob(_) => "*".into(),
-        };
+    fn possible_use(&mut self, t: &UseTree) {
+        let mut names = Vec::new();
+        leaves(t, None, &mut names);
         self.facts
             .conditional_uses
             .entry(self.scope.clone())
             .or_default()
-            .insert(key);
+            .extend(names);
+    }
+
+    /// Record what can give a second meaning to a name of this module, even when
+    /// the condition is not met here.
+    fn rival(&mut self, item: &Item) {
+        let mut names = Vec::new();
+        match item {
+            _ if self.block != 0 => (),
+            Item::Macro(m) => {
+                let tokens = m.mac.tokens.clone();
+                if let Some(id) = &m.ident {
+                    let found = self.facts.macro_declares.entry(name(id)).or_default();
+                    words(tokens, true, found);
+                    return;
+                }
+                words(tokens, false, &mut self.facts.macro_words);
+                let call = m.mac.path.segments.last().map(|s| name(&s.ident));
+                let calls = call.map(|id| (self.scope.clone(), id));
+                self.facts.macro_calls.extend(calls);
+                if m.mac.path.is_ident("include") {
+                    names.push("*".into());
+                }
+            }
+            Item::ForeignMod(f) => {
+                for item in &f.items {
+                    match item {
+                        syn::ForeignItem::Fn(v) => names.push(name(&v.sig.ident)),
+                        syn::ForeignItem::Static(v) => names.push(name(&v.ident)),
+                        syn::ForeignItem::Type(v) => names.push(name(&v.ident)),
+                        _ => (),
+                    }
+                }
+            }
+            _ if !item_attrs(item)
+                .iter()
+                .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) => {}
+            Item::Use(u) => leaves(&u.tree, None, &mut names),
+            Item::Const(v) => names.push(name(&v.ident)),
+            Item::Enum(v) => names.push(name(&v.ident)),
+            Item::ExternCrate(v) => {
+                names.push(name(v.rename.as_ref().map_or(&v.ident, |(_, id)| id)))
+            }
+            Item::Fn(v) => names.push(name(&v.sig.ident)),
+            Item::Mod(v) => names.push(name(&v.ident)),
+            Item::Static(v) => names.push(name(&v.ident)),
+            Item::Struct(v) => names.push(name(&v.ident)),
+            Item::Trait(v) => names.push(name(&v.ident)),
+            Item::Type(v) => names.push(name(&v.ident)),
+            Item::Union(v) => names.push(name(&v.ident)),
+            _ => (),
+        }
+        for name in names {
+            let mut path = self.scope.clone();
+            path.push(name);
+            self.facts.rivals.insert(path);
+        }
     }
 
     fn tree(&mut self, t: &UseTree, mut path: Parts, absolute: bool, access: Access) {
@@ -1039,6 +1172,7 @@ fn invalidate_bindings(tokens: proc_macro2::TokenStream, locals: &mut Locals) {
 
 impl<'s> Visit<'s> for Collector<'_> {
     fn visit_item(&mut self, item: &'s Item) {
+        self.rival(item);
         if let Item::Impl(i) = item {
             self.register_conversion(i);
             if let Some((_, path, _)) = &i.trait_ {
@@ -1105,7 +1239,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         if let Item::Use(u) = item {
             if conditional(&u.attrs, self.features) && !inactive(&u.attrs, self.features) {
-                self.possible_use(&u.tree, None);
+                self.possible_use(&u.tree);
                 if self.block == 0 {
                     self.facts.uncertain_import = true;
                 } else {

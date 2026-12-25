@@ -273,11 +273,28 @@ fn proposals(
 ) -> Vec<Action> {
     let mut out = Vec::new();
     let suffix = hash("edge", &(a, b))[5..17].to_owned();
+    // Nothing of the project goes through this link: no code has to move.
+    let direct = index.direct.contains(&(a.as_str(), b.as_str()))
+        && c.p.operators.iter().any(|op| op == "import_directly");
+    if direct {
+        out.push(Action {
+            id: format!("generated.direct.{suffix}"),
+            kind: "import_directly".into(),
+            subject: b.clone(),
+            targets: vec![a.clone(), b.clone()],
+            files: vec![base.first_file(a)],
+            remove_edges: vec![(a.clone(), b.clone())],
+            cost_min: c.cat.discovery_cost_min / 2,
+            evidence: vec!["only_outside_elements".into()],
+            ..Action::default()
+        });
+    }
     // Arête réciproque portant une seule référence importée. Déplacer la
     // déclaration est une option à examiner, pas une preuve d'équivalence.
     let fa = base.first_file(a);
     let fb = base.first_file(b);
-    if base.edges.contains(&(b.clone(), a.clone()))
+    if !direct
+        && base.edges.contains(&(b.clone(), a.clone()))
         && index.single.contains(&(a.as_str(), b.as_str()))
     {
         let names = raw["public_api"]
@@ -358,7 +375,7 @@ fn proposals(
             });
         }
     }
-    if !c.p.operators.iter().any(|op| op == "introduce_port") {
+    if direct || !c.p.operators.iter().any(|op| op == "introduce_port") {
         return out;
     }
     let port = format!("port_{suffix}");
@@ -411,6 +428,8 @@ fn merges_short(action: &Action, lines: &Map<&str, u64>) -> bool {
 struct Index<'a> {
     /// Pairs joined by exactly one import.
     single: Set<(&'a str, &'a str)>,
+    /// Pairs whose every use reaches an element from outside the project.
+    direct: Set<(&'a str, &'a str)>,
     degree: Map<&'a str, usize>,
     lines: Map<&'a str, u64>,
     /// Existing paths as an import sees them: no extension, no case.
@@ -419,11 +438,21 @@ struct Index<'a> {
 impl<'a> Index<'a> {
     fn new(raw: &'a J, base: &'a Graph) -> Self {
         let edges = raw["graph"]["edges"].as_array();
+        let pair = |e: &'a J| Some((e["from"].as_str()?, e["to"].as_str()?));
         let single = edges
             .into_iter()
             .flatten()
             .filter(|e| e["weight"] == 1 && e["kinds"]["import"] == 1)
-            .filter_map(|e| Some((e["from"].as_str()?, e["to"].as_str()?)))
+            .filter_map(pair)
+            .collect();
+        let direct = edges
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let (from, to) = pair(e)?;
+                let n = crossing::outside(raw, from, to)?;
+                (e["weight"].as_u64() == Some(n)).then_some((from, to))
+            })
             .collect();
         let mut degree = Map::new();
         for id in base.edges.iter().flat_map(|(a, b)| [a, b]) {
@@ -438,6 +467,7 @@ impl<'a> Index<'a> {
             .collect();
         Self {
             single,
+            direct,
             degree,
             lines: lengths(raw),
             names,
@@ -482,9 +512,14 @@ fn available(
         only_ticket,
     };
     if c.cat.discover {
-        if ["move_symbol", "merge_modules", "introduce_port"]
-            .iter()
-            .any(|kind| c.p.operators.iter().any(|op| op == kind))
+        if [
+            "import_directly",
+            "move_symbol",
+            "merge_modules",
+            "introduce_port",
+        ]
+        .iter()
+        .any(|kind| c.p.operators.iter().any(|op| op == kind))
         {
             out.extend(discover(raw, &filter, ports, &mut omitted));
         }
@@ -746,6 +781,17 @@ impl Problem for Domain<'_> {
                 || a.kind == "merge_modules"
                     && a.targets.iter().chain(&a.retire).any(|m| grown.contains(m))
         };
+        // A merge can bring project code to a link that had none. A direct import
+        // would then no longer be enough to cut it.
+        let refills = |direct: &Action, merge: &Action| {
+            direct.id.starts_with("generated.direct.")
+                && merge.kind == "merge_modules"
+                && merge
+                    .targets
+                    .iter()
+                    .chain(&merge.retire)
+                    .any(|m| direct.targets.contains(m))
+        };
         for a in prior.iter().filter(|a| a.kind == "merge_modules") {
             let total = merged(a, &lines);
             lines.insert(&a.targets[0], total);
@@ -763,6 +809,8 @@ impl Problem for Domain<'_> {
                         (!a.group.is_empty() && b.group == a.group)
                             || a.conflicts.contains(&b.id)
                             || b.conflicts.contains(&a.id)
+                            || refills(a, b)
+                            || refills(b, a)
                     })
                     || !a
                         .requires
@@ -850,6 +898,12 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
         projections.details.insert(a.id.clone(), details);
         true
     });
+    for a in &ops {
+        if a.id.starts_with("generated.direct.") {
+            let elements = crossing::direct(raw, a);
+            projections.details.insert(a.id.clone(), elements);
+        }
+    }
     let domain_id = hash(
         "domain",
         &json!([c.f.domain_id, mode, c.p.depth, c.p.radius, &ops]),
@@ -1015,7 +1069,13 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             let named =
                 projections.details.contains_key(&action.id) && raw["relocation"].is_object();
             if !named
-                && ["introduce_port", "move_symbol", "split_module"].contains(&action.kind.as_str())
+                && [
+                    "import_directly",
+                    "introduce_port",
+                    "move_symbol",
+                    "split_module",
+                ]
+                .contains(&action.kind.as_str())
             {
                 steps[i]["crossing"] = crossing::crossing(raw, &actions[..i], action, &graph);
             }
