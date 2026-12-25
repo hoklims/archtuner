@@ -3699,7 +3699,7 @@ fn names_passed_on_from_outside_keep_their_source() {
         ),
         // Reserved words, and what follows an import in a macro.
         (
-            "mod a; use serde::r#type::r#gen::X as Map; macro_rules! make { () => { { use b::c } d; use b::c; Map::new() } }",
+            "mod a; use serde::r#type::r#gen::X as Map; macro_rules! make { () => { { use b::c } Map::new(); use b::c; Map::new() } }",
             "use super::Map; pub fn f(_: Map) {}",
             json!({"imports":1,"paths":0,"names":{"Map":"serde::r#type::r#gen::X"}}),
         ),
