@@ -194,6 +194,9 @@ pub struct Parsed {
     /// Modules and imports that could stand for something else as well: under
     /// another condition, or because a macro uses the same name.
     pub rivals: Set<Parts>,
+    /// Names that each macro could declare, and the modules that call one.
+    pub macro_declares: Map<String, Set<String>>,
+    pub macro_calls: Set<(Parts, String)>,
     pub exported_macros: Vec<(String, Line)>,
     pub macro_definitions: Vec<String>,
     pub macro_names: Set<String>,
@@ -400,11 +403,13 @@ fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<Strin
                 }
             }
             Some(proc_macro2::TokenTree::Group(g)) => open.push(g.stream().into_iter()),
-            Some(proc_macro2::TokenTree::Punct(p)) => {
-                if p.as_char() == ';' && import == Some(open.len()) {
-                    import = None;
+            Some(proc_macro2::TokenTree::Punct(p)) => match p.as_char() {
+                ';' if import == Some(open.len()) => import = None,
+                '*' if import.is_some() => {
+                    out.insert("*".into());
                 }
-            }
+                _ => (),
+            },
             Some(_) => (),
             None => {
                 open.pop();
@@ -1009,8 +1014,16 @@ impl Collector<'_> {
         match item {
             _ if self.block != 0 => (),
             Item::Macro(m) => {
-                let definition = m.mac.path.is_ident("macro_rules");
-                words(m.mac.tokens.clone(), definition, &mut self.macro_words);
+                let tokens = m.mac.tokens.clone();
+                if let Some(id) = &m.ident {
+                    let found = self.facts.macro_declares.entry(name(id)).or_default();
+                    words(tokens, true, found);
+                    return;
+                }
+                words(tokens, false, &mut self.macro_words);
+                let call = m.mac.path.segments.last().map(|s| name(&s.ident));
+                let calls = call.map(|id| (self.scope.clone(), id));
+                self.facts.macro_calls.extend(calls);
                 if m.mac.path.is_ident("include") {
                     names.push("*".into());
                 }
@@ -2351,6 +2364,13 @@ pub fn parse(
             .push((e.span().start().line.max(1), "parse_error")),
     }
     c.finish_globs();
+    if c.macro_words.contains("*") {
+        for (scope, _) in &c.facts.macro_calls {
+            let mut path = scope.clone();
+            path.push("*".into());
+            c.facts.rivals.insert(path);
+        }
+    }
     for r in c.facts.refs.iter().filter(|r| r.block == 0) {
         if let Some(alias) = r.alias.as_ref().filter(|a| c.macro_words.contains(*a)) {
             let mut path = r.scope.clone();

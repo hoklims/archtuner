@@ -824,8 +824,8 @@ fn inside<'a>(path: &'a [String], name: &str) -> Option<&'a [String]> {
     found.next().is_none().then(|| &path[i + 1..])
 }
 
-/// Files followed through `use x::*` to compare the names of one module.
-const MAX_GLOBS: usize = 64;
+/// Modules, or macros, followed to compare the names of one module.
+const MAX_FOLLOWED: usize = 64;
 
 /// Longest path to an outside element that is reported.
 const MAX_SOURCE: usize = 256;
@@ -861,6 +861,40 @@ impl Index {
         self.symbols.contains_key(&key)
             || self.explicit.contains(&key)
             || self.externals.contains_key(&key)
+            // Under another condition, it may.
+            || self.uncertain.contains(&key)
+    }
+
+    /// A macro of the project can declare the same name as an import.
+    fn follow_macros(&mut self, facts: &Facts) {
+        let mut declared = Map::<&str, Set<&str>>::new();
+        for parsed in facts.values() {
+            for (id, names) in &parsed.macro_declares {
+                let names = names.iter().map(String::as_str);
+                declared.entry(id).or_default().extend(names);
+            }
+        }
+        let mut found = Vec::new();
+        for (file, (_, base)) in &self.files {
+            let mut calls = Map::<&Parts, Vec<&Set<&str>>>::new();
+            for (scope, id) in &facts[file].macro_calls {
+                let names = declared.get(id.as_str());
+                calls.entry(scope).or_default().extend(names);
+            }
+            for (scope, macros) in calls {
+                let scope = joined(base, scope);
+                let declares = |name: &str| macros.iter().any(|names| names.contains(name));
+                if macros.len() > MAX_FOLLOWED || declares("*") {
+                    found.push(joined(&scope, &["*".into()]));
+                    continue;
+                }
+                let within = |key: &&Parts| key.starts_with(&scope);
+                let explicit = self.explicit.range(scope.clone()..).take_while(within);
+                let explicit = explicit.filter(|key| key.len() == scope.len() + 1);
+                found.extend(explicit.filter(|key| declares(&key[scope.len()])).cloned());
+            }
+        }
+        self.uncertain.extend(found);
     }
 
     /// Follow every `use x::*`. One can give an imported name a second meaning, as
@@ -882,7 +916,7 @@ impl Index {
             while let Some(from) = open.pop().filter(|_| known) {
                 known = !self.opaque_globs.contains(from)
                     && wildcards.get(from) != Some(&None)
-                    && sources.len() <= MAX_GLOBS;
+                    && sources.len() <= MAX_FOLLOWED;
                 for (_, to) in self.glob_sources.get(from).into_iter().flatten() {
                     if sources.insert(to) {
                         open.push(to);
@@ -3318,6 +3352,7 @@ pub(super) fn project(
     let mut local_paths = Map::<(String, String), Set<String>>::new();
     let mut opaque = Set::new();
     let (aliases, mut glob_errors) = index.bind_imports(facts, packages);
+    index.follow_macros(facts);
     index.follow_wildcards(&aliases);
     let mut unknown_bindings = Map::<String, Set<String>>::new();
     let mut resolved = 0;

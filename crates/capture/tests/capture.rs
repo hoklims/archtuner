@@ -3693,7 +3693,7 @@ fn names_passed_on_from_outside_keep_their_source() {
         ),
         // A wildcard and a macro that leave this name alone.
         (
-            "mod a; mod b; mod c { pub struct Other; } pub use c::*; use b::Map; macro_rules! make { () => { Map::new() } }",
+            "mod a; mod b; mod c { pub struct Other; } pub use c::*; use b::Map; macro_rules! make { () => { Map::new() } } make!(); thread_local! { static T: u8 = 0; }",
             "use super::Map; pub fn f(_: Map<u8, u8>) {}",
             json!({"imports":1,"paths":0,"names":{"Map":map}}),
         ),
@@ -3817,6 +3817,18 @@ fn a_doubt_on_the_source_gives_no_name() {
             "mod a; use serde::Map; macro_rules! make { () => { pub use other::X as Map; } } make!();",
             plain,
         ),
+        (
+            "mod a; use serde::Map; macro_rules! make { () => { pub use crate::b::*; } } make!();",
+            plain,
+        ),
+        (
+            "#[macro_use] mod b; mod a; use serde::Map; elsewhere!();",
+            plain,
+        ),
+        (
+            "mod a; use serde::Map; wrap! { pub use crate::b::*; }",
+            plain,
+        ),
         // A wildcard of the file that uses the name can hide the crate.
         (
             "mod a; use std::fmt as Map;",
@@ -3852,6 +3864,10 @@ fn a_doubt_on_the_source_gives_no_name() {
             serde,
             "pub fn f() { use crate::b as serde; { use super::Map; Map::x(); } }",
         ),
+        (
+            serde,
+            "#[cfg(feature=\"slow\")] mod serde {} use super::Map; pub fn f(_: Map) {}",
+        ),
         ("mod a; extern crate serde as std; use std::Map;", plain),
         (
             "mod a; mod b; use serde::Serialize as Map;",
@@ -3881,7 +3897,8 @@ fn a_doubt_on_the_source_gives_no_name() {
             (
                 "src/b.rs",
                 "pub use serde::Map; pub struct Other; pub mod nested { pub mod serde {} }
-                use crate::kit as k; pub use k::Map as Far; pub use crate::nowhere::Lost;",
+                use crate::kit as k; pub use k::Map as Far; pub use crate::nowhere::Lost;
+                macro_rules! elsewhere { () => { pub fn Map() {} } }",
             ),
         ];
         let lib = format!("{lib} pub struct Used;");
