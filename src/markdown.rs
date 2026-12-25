@@ -88,7 +88,7 @@ fn names(items: &[J]) -> String {
         let name = v.as_str().unwrap_or("?");
         if name
             .chars()
-            .all(|c| c.is_alphanumeric() || "_$:".contains(c))
+            .all(|c| c.is_alphanumeric() || "_$:#".contains(c))
         {
             format!("`{name}`")
         } else {

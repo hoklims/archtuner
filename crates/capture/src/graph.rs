@@ -815,6 +815,15 @@ const MAX_GLOBS: usize = 64;
 /// Longest path to an outside element that is reported.
 const MAX_SOURCE: usize = 256;
 
+/// A name as code writes it: `r#type` for `type`. `gen` is only reserved in
+/// recent editions, but takes this form in all of them.
+fn written(name: &str) -> String {
+    if name == "gen" || syn::parse_str::<syn::Ident>(name).is_err() {
+        return format!("r#{name}");
+    }
+    name.to_owned()
+}
+
 /// Every use of a name copies its path, so never keep a long one.
 fn short(path: &[String]) -> bool {
     path.iter().map(|s| s.len() + 2).sum::<usize>() <= MAX_SOURCE
@@ -939,6 +948,7 @@ impl Index {
             let globs = self.glob_sources.get(scope).map_or(&[][..], Vec::as_slice);
             known(&key)
                 || self.externals.contains_key(&key)
+                || self.opaque_globs.contains(scope)
                 || globs.len() > MAX_GLOBS
                 || globs
                     .iter()
@@ -949,17 +959,21 @@ impl Index {
         }
         let mut block = r.block;
         while block != 0 {
-            if parsed.blocks[block].names.contains_key(root) {
+            let found = &parsed.blocks[block];
+            if found.names.contains_key(root) || !found.globs.is_empty() {
                 return None;
             }
-            block = parsed.blocks[block].parent;
+            block = found.parent;
         }
         let mut name = symbol.last()?;
         if r.kind == "import" {
             source.extend_from_slice(inside(&r.path, name)?);
             name = r.path.last()?;
         }
-        short(&source).then(|| (name.clone(), source.join("::")))
+        short(&source).then(|| {
+            let source: Vec<_> = source.iter().map(|s| written(s)).collect();
+            (name.clone(), source.join("::"))
+        })
     }
 }
 

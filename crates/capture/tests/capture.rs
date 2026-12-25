@@ -3697,6 +3697,12 @@ fn names_passed_on_from_outside_keep_their_source() {
             "use super::Map; pub fn f(_: Map<u8, u8>) {}",
             json!({"imports":1,"paths":0,"names":{"Map":map}}),
         ),
+        // Reserved words, and what follows an import in a macro.
+        (
+            "mod a; use serde::r#type::r#gen::X as Map; macro_rules! make { () => { { use b::c } d; use b::c; Map::new() } }",
+            "use super::Map; pub fn f(_: Map) {}",
+            json!({"imports":1,"paths":0,"names":{"Map":"serde::r#type::r#gen::X"}}),
+        ),
         // Without an import, and inside a function.
         (
             "mod a; use std::collections::BTreeMap as Map;",
@@ -3791,6 +3797,23 @@ fn a_doubt_on_the_source_gives_no_name() {
             plain,
         ),
         ("mod a; use serde::Map; include!(\"more.rs\");", plain),
+        (
+            "mod a; use serde::Map; macro_rules! make { () => { pub use other::{a, Map}; } } make!();",
+            plain,
+        ),
+        (
+            "mod a; use serde::Map; macro_rules! make { () => { pub use other::X as Map; } } make!();",
+            plain,
+        ),
+        // A wildcard of the file that uses the name can hide the crate.
+        (
+            "mod a; use std::fmt as Map;",
+            "use serde::*; use super::Map; pub fn f(_: Map) {}",
+        ),
+        (
+            "mod a; use std::fmt as Map;",
+            "pub fn f() { use serde::*; use super::Map; Map::x(); }",
+        ),
         // The same first name is something else in one of the two files.
         (serde, "mod serde {} use super::Map; pub fn f(_: Map) {}"),
         (

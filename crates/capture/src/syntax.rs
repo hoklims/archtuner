@@ -372,6 +372,8 @@ fn leaves(t: &UseTree, parent: Option<&syn::Ident>, out: &mut Vec<String>) {
 /// text those that follow a word such as `fn`.
 fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<String>) {
     let mut declares = !definition;
+    // Depth of the `use` being read: it can rename, and hold several names.
+    let mut import = None;
     // Groups can be nested deeper than the call stack allows.
     let mut open = vec![tokens.into_iter()];
     while let Some(tokens) = open.last_mut() {
@@ -390,16 +392,23 @@ fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<Strin
                         | "const"
                         | "static"
                         | "mod"
-                        | "use"
                 );
-                if declares {
+                if id == "use" {
+                    import = Some(open.len());
+                } else if declares || import.is_some() {
                     out.insert(id);
                 }
             }
             Some(proc_macro2::TokenTree::Group(g)) => open.push(g.stream().into_iter()),
+            Some(proc_macro2::TokenTree::Punct(p)) => {
+                if p.as_char() == ';' && import == Some(open.len()) {
+                    import = None;
+                }
+            }
             Some(_) => (),
             None => {
                 open.pop();
+                import = import.filter(|depth| *depth <= open.len());
             }
         }
         declares = !definition || keyword;
