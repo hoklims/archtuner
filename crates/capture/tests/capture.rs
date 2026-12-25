@@ -3811,6 +3811,14 @@ fn a_doubt_on_the_source_gives_no_name() {
             "use serde::*; use super::Map; pub fn f(_: Map) {}",
         ),
         (
+            "mod a; mod c { pub use serde::*; } use std::fmt as Map;",
+            "use crate::c::*; use super::Map; pub fn f(_: Map) {}",
+        ),
+        (
+            "mod a; mod b; mod c { #[cfg(feature=\"slow\")] pub use crate::b::*; } use std::fmt as Map;",
+            "use crate::c::*; use super::Map; pub fn f(_: Map) {}",
+        ),
+        (
             "mod a; use std::fmt as Map;",
             "pub fn f() { use serde::*; use super::Map; Map::x(); }",
         ),
@@ -3865,12 +3873,14 @@ fn a_doubt_on_the_source_gives_no_name() {
         let (found, _) = outside(&lib, &a, &others);
         assert_eq!(found, Value::Null, "{lib} / {a}");
     }
-    // An unknown edition, and too many wildcards to follow.
-    let unknown = DEPENDENCY.1.replace("2021", "2999");
+    // Only recent editions read a path the same way everywhere.
     let lib = "mod a; use serde::Map; pub struct Used;";
     let a = "use super::Map; pub fn f(_: Map, _: crate::Used) {}";
-    let (found, _) = outside(lib, a, &[(DEPENDENCY.0, &unknown)]);
-    assert_eq!(found, Value::Null);
+    for (edition, known) in [("2015", false), ("2018", true), ("2999", false)] {
+        let manifest = DEPENDENCY.1.replace("2021", edition);
+        let (found, _) = outside(lib, a, &[(DEPENDENCY.0, &manifest)]);
+        assert_eq!(found.is_object(), known, "{edition}");
+    }
     // One wildcard after the other, then many in the file that uses the name.
     let chain = |n: usize| {
         let mut lib = format!("{lib} pub use m0::*;");
@@ -3890,9 +3900,8 @@ fn a_doubt_on_the_source_gives_no_name() {
     let known = json!({"Map":"serde::Map"});
     assert_eq!(names(&chain(50), a), known);
     assert_eq!(names(&chain(70), a), Value::Null);
-    let plain = chain(70)
-        .replace("pub use", "use")
-        .replace("use m0::*;", "");
+    let modules = (0..70).map(|i| format!("mod m{i} {{ pub struct S{i}; }}"));
+    let plain = format!("{lib} {}", modules.collect::<String>());
     assert_eq!(names(&plain, &many(50)), known);
     assert_eq!(names(&plain, &many(70)), Value::Null);
     // One name with two sources.

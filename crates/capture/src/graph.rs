@@ -38,6 +38,9 @@ struct Index {
     inner: Map<Parts, Parts>,
     /// Modules and names that could stand for something else as well.
     uncertain: Set<Parts>,
+    /// Modules reached through the `use x::*` of each one. Nothing when some
+    /// are unknown.
+    wildcards: Map<Parts, Option<Vec<Parts>>>,
     macros: Map<Parts, Option<String>>,
     variants: Map<Parts, Map<String, bool>>,
     no_std: Set<String>,
@@ -839,61 +842,63 @@ struct Outside {
 }
 
 impl Index {
-    /// A `use x::*` can give an imported name a second meaning, as when a trait
-    /// and the macro that derives it come from two places.
-    fn compare_globs(&mut self, aliases: &Aliases) {
-        let wildcard = |scope: &Parts| joined(scope, &["*".into()]);
-        let gated = self
-            .uncertain
-            .iter()
-            .filter(|path| path.last().is_some_and(|s| s == "*"));
-        let gated = gated.map(|path| path[..path.len() - 1].to_vec());
-        let scopes: Set<_> = self
-            .glob_sources
-            .keys()
-            .chain(&self.opaque_globs)
-            .cloned()
-            .chain(gated)
-            .collect();
-        let mut found = Vec::new();
-        for scope in &scopes {
+    /// Whether a module declares or imports this name.
+    fn has(&self, module: &[String], name: &str) -> bool {
+        let mut key = module.to_vec();
+        key.push(name.to_owned());
+        self.symbols.contains_key(&key) || self.explicit.contains(&key)
+    }
+
+    /// Follow every `use x::*`. One can give an imported name a second meaning, as
+    /// when a trait and the macro that derives it come from two places.
+    fn follow_wildcards(&mut self, aliases: &Aliases) {
+        let conditional = self.uncertain.iter().filter_map(|path| {
+            let (last, scope) = path.split_last()?;
+            (last == "*").then(|| scope.to_vec())
+        });
+        let mut wildcards: Map<Parts, Option<Vec<Parts>>> =
+            conditional.map(|scope| (scope, None)).collect();
+        for scope in self.glob_sources.keys().chain(&self.opaque_globs) {
+            if wildcards.contains_key(scope) {
+                continue;
+            }
             let mut sources = Set::from([scope]);
             let mut open = vec![scope];
-            let mut unknown = self.uncertain.contains(&wildcard(scope));
-            while let Some(from) = open.pop() {
-                unknown |= self.opaque_globs.contains(from) || sources.len() > MAX_GLOBS;
-                if unknown {
-                    break;
-                }
+            let mut known = true;
+            while let Some(from) = open.pop().filter(|_| known) {
+                known = !self.opaque_globs.contains(from)
+                    && wildcards.get(from) != Some(&None)
+                    && sources.len() <= MAX_GLOBS;
                 for (_, to) in self.glob_sources.get(from).into_iter().flatten() {
                     if sources.insert(to) {
                         open.push(to);
                     }
                 }
             }
+            sources.remove(scope);
+            let sources = known.then(|| sources.into_iter().cloned().collect());
+            wildcards.insert(scope.clone(), sources);
+        }
+        let mut found = Vec::new();
+        for (scope, sources) in &wildcards {
+            let own = |key: &&Parts| key.len() == scope.len() + 1;
             let within = |key: &&Parts| key.starts_with(scope);
             let explicit = self.explicit.range(scope.clone()..).take_while(within);
-            // A name that only the wildcard gives has no other source.
-            let given = aliases
-                .range(scope.clone()..)
-                .map(|(key, _)| key)
-                .take_while(within);
-            let given = given.filter(|_| unknown);
-            for key in explicit
-                .chain(given)
-                .filter(|key| key.len() == scope.len() + 1)
-            {
-                let rival = |from: &&Parts| {
-                    let other = joined(from, &key[scope.len()..]);
-                    *from != scope
-                        && (self.symbols.contains_key(&other) || self.explicit.contains(&other))
+            if let Some(sources) = sources {
+                let rival = |key: &&Parts| {
+                    let name = &key[scope.len()];
+                    sources.iter().any(|from| self.has(from, name))
                 };
-                if unknown || sources.iter().any(rival) {
-                    found.push(key.clone());
-                }
+                found.extend(explicit.filter(own).filter(rival).cloned());
+                continue;
             }
+            // Names that only a wildcard gives are in doubt as well.
+            let given = aliases.range(scope.clone()..).map(|(key, _)| key);
+            let given = given.take_while(within);
+            found.extend(explicit.chain(given).filter(own).cloned());
         }
         self.uncertain.extend(found);
+        self.wildcards = wildcards;
     }
 
     /// Follow an element that files of this crate only pass on to each other, up
@@ -936,23 +941,23 @@ impl Index {
         }
         let (first, mut source) = self.source(symbol, aliases)?;
         let root = source.first()?;
-        if p.edition == "unknown" || !p.external.contains(root) {
+        // Before edition 2018, a full path starts from the current module.
+        let recent = matches!(p.edition.as_str(), "2018" | "2021" | "2024");
+        if !recent || !p.external.contains(root) {
             return None;
         }
-        // In both files, the first name must mean the outside crate.
+        // In both files, the first name must mean the outside crate. An import
+        // that leads nowhere known can hide it too.
         let hidden = |scope: &[String]| {
             let mut key = scope.to_vec();
             key.push(root.clone());
-            // An import that leads nowhere known counts too.
-            let known = |key: &Parts| self.symbols.contains_key(key) || self.explicit.contains(key);
-            let globs = self.glob_sources.get(scope).map_or(&[][..], Vec::as_slice);
-            known(&key)
+            self.has(scope, root)
                 || self.externals.contains_key(&key)
-                || self.opaque_globs.contains(scope)
-                || globs.len() > MAX_GLOBS
-                || globs
-                    .iter()
-                    .any(|(_, from)| known(&joined(from, std::slice::from_ref(root))))
+                || match self.wildcards.get(scope) {
+                    Some(Some(sources)) => sources.iter().any(|from| self.has(from, root)),
+                    Some(None) => true,
+                    None => false,
+                }
         };
         if hidden(&joined(base, &r.scope)) || hidden(&first[..first.len() - 1]) {
             return None;
@@ -3302,7 +3307,7 @@ pub(super) fn project(
     let mut local_paths = Map::<(String, String), Set<String>>::new();
     let mut opaque = Set::new();
     let (aliases, mut glob_errors) = index.bind_imports(facts, packages);
-    index.compare_globs(&aliases);
+    index.follow_wildcards(&aliases);
     let mut unknown_bindings = Map::<String, Set<String>>::new();
     let mut resolved = 0;
     let mut external = 0;
