@@ -104,17 +104,12 @@ impl Index {
             );
             let rivals = parsed.rivals.iter().map(|path| joined(&scope, path));
             self.uncertain.extend(rivals);
-            // `use Kind::*` also brings in the names of its variants.
-            for &i in &parsed.enum_globs {
-                let r = &parsed.refs[i];
-                let mut kind = r.scope.clone();
-                kind.push(r.path[r.path.len() - 2].clone());
-                let names = parsed.variants.get(&kind).into_iter().flat_map(Map::keys);
-                for name in names {
-                    let mut path = joined(&scope, &r.scope);
-                    path.push(name.clone());
-                    self.uncertain.insert(path);
-                }
+            // `use Kind::*` also brings in the names of its variants, even those
+            // that a condition leaves out here.
+            for i in &parsed.enum_globs {
+                let mut path = joined(&scope, &parsed.refs[*i].scope);
+                path.push("*".into());
+                self.uncertain.insert(path);
             }
             for (path, variants) in &parsed.variants {
                 self.variants.insert(joined(&scope, path), variants.clone());

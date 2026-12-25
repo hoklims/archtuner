@@ -3805,6 +3805,10 @@ fn a_doubt_on_the_source_gives_no_name() {
             plain,
         ),
         (
+            "mod a; use serde::Map; enum Kind { #[cfg_attr(docsrs, doc(hidden))] Map, Two(u8) } use Kind::*; fn k(v: Kind) { match v { Two(_) => (), _ => () } }",
+            plain,
+        ),
+        (
             "mod a; mod c { pub enum Kind { Map } } use serde::Map; use c::Kind::*;",
             plain,
         ),
