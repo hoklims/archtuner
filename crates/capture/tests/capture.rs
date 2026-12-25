@@ -3703,6 +3703,12 @@ fn names_passed_on_from_outside_keep_their_source() {
             "use super::Map; pub fn f(_: Map<u8, u8>) {}",
             json!({"imports":1,"paths":0,"names":{"Map":map}}),
         ),
+        // A macro of the file that uses the name.
+        (
+            "mod a; use std::collections::BTreeMap as Map;",
+            "use super::Map; make! { Map } pub fn f() { Map::<u8, u8>::new(); }",
+            json!({"imports":1,"paths":1,"names":{"Map":map}}),
+        ),
         // Reserved words, and what follows an import in a macro.
         (
             "mod a; use serde::r#type::r#gen::X as Map; macro_rules! make { () => { { use b::c } Map::new(); use b::c; Map::new() } }",

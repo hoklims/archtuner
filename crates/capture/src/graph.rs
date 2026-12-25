@@ -1067,7 +1067,11 @@ impl Index {
         if !recent || !p.external.contains(root) || self.has(&first[..first.len() - 1], root) {
             return None;
         }
-        if self.doubtful(&route(base, r)) {
+        // A use that follows an import of its own file changes with it.
+        let mut local = joined(base, &r.scope);
+        local.extend(r.path.first().cloned());
+        let follows = aliases.get(&local).and_then(Option::as_ref) == Some(symbol);
+        if !(r.kind == "path" && follows) && self.doubtful(&route(base, r)) {
             return None;
         }
         let mut name = symbol.last()?;
