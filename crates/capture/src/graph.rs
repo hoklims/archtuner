@@ -107,6 +107,18 @@ impl Index {
             );
             let rivals = parsed.rivals.iter().map(|path| joined(&scope, path));
             self.uncertain.extend(rivals);
+            // `use Kind::*` also brings in the names of its variants.
+            for &i in &parsed.enum_globs {
+                let r = &parsed.refs[i];
+                let mut kind = r.scope.clone();
+                kind.push(r.path[r.path.len() - 2].clone());
+                let names = parsed.variants.get(&kind).into_iter().flat_map(Map::keys);
+                for name in names {
+                    let mut path = joined(&scope, &r.scope);
+                    path.push(name.clone());
+                    self.uncertain.insert(path);
+                }
+            }
             for (path, variants) in &parsed.variants {
                 self.variants.insert(joined(&scope, path), variants.clone());
             }
@@ -842,13 +854,17 @@ struct Outside {
 }
 
 impl Index {
-    /// Whether a module declares or imports this name.
+    /// Whether a module or an enum declares or imports this name.
     fn has(&self, module: &[String], name: &str) -> bool {
         let mut key = module.to_vec();
         key.push(name.to_owned());
         self.symbols.contains_key(&key)
             || self.explicit.contains(&key)
             || self.externals.contains_key(&key)
+            || self
+                .variants
+                .get(module)
+                .is_some_and(|names| names.contains_key(name))
     }
 
     /// Follow every `use x::*`. One can give an imported name a second meaning, as

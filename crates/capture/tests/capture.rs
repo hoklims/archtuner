@@ -3791,6 +3791,18 @@ fn a_doubt_on_the_source_gives_no_name() {
             "mod a; mod b; pub use b::*; pub use serde::Lost;",
             "use super::Lost; pub fn f(_: Lost) {}",
         ),
+        (
+            "mod a; use serde::Map; pub enum Kind { Map } pub use Kind::*;",
+            plain,
+        ),
+        (
+            "mod a; use serde::Map; enum Kind { Map, Two(u8) } use Kind::*; fn k(v: Kind) { match v { Two(_) => (), _ => () } }",
+            plain,
+        ),
+        (
+            "mod a; mod c { pub enum Kind { Map } } use serde::Map; use c::Kind::*;",
+            plain,
+        ),
         ("mod a; use serde::Map; make! { pub fn Map() {} }", plain),
         (
             "mod a; use serde::Map; macro_rules! make { () => { pub fn Map() {} } } make!();",
