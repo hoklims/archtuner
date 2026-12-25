@@ -600,6 +600,51 @@ fn a_direct_import_replaces_the_moves_for_its_link() {
 }
 
 #[test]
+fn a_direct_import_is_never_planned_with_a_merge_of_its_files() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let files = [
+        CRATE,
+        ("src/lib.rs", "mod a; mod b; mod c;"),
+        (
+            "src/a.rs",
+            "use crate::{b::Map, c::C}; pub struct A(Map<u8, u8>, C);",
+        ),
+        (
+            "src/b.rs",
+            "use crate::{a::A, c::C}; pub use std::collections::BTreeMap as Map; pub struct B(A, C);",
+        ),
+        (
+            "src/c.rs",
+            "use crate::{a::A, b::B}; pub struct C(Box<A>, Box<B>);",
+        ),
+    ];
+    for (file, text) in files {
+        fs::write(dir.path().join(file), text).unwrap();
+    }
+    let raw = arch_capture::capture(dir.path()).unwrap();
+    let c = Config::load(None, None, None).unwrap();
+    let report = plan::compute(&c, &raw, 10, "maintenance", 500, true).unwrap();
+    let kinds: Map<_, _> = report["proof"]["catalogue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["id"].as_str().unwrap(), a["kind"].as_str().unwrap()))
+        .collect();
+    assert!(kinds.values().any(|k| *k == "import_directly"));
+    assert!(kinds.values().any(|k| *k == "merge_modules"));
+    // Moving `c` into `a` would leave a link from `a` to `b` for `B`.
+    for plan in report["proof"]["pareto"].as_array().unwrap() {
+        let ids = plan["actions"].as_array().unwrap().iter();
+        let plan: Vec<_> = ids.map(|id| kinds[id.as_str().unwrap()]).collect();
+        assert!(
+            !plan.contains(&"import_directly") || !plan.contains(&"merge_modules"),
+            "{plan:?}"
+        );
+    }
+}
+
+#[test]
 fn a_link_that_also_carries_project_code_is_not_simplified() {
     let read = "use super::{Local, Map};
 pub fn all(_: &Map<u8, crate::Set<u8>>) { Map::<u8, Local>::new(); }

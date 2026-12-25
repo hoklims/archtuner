@@ -781,6 +781,17 @@ impl Problem for Domain<'_> {
                 || a.kind == "merge_modules"
                     && a.targets.iter().chain(&a.retire).any(|m| grown.contains(m))
         };
+        // A merge can bring project code to a link that had none. A direct import
+        // would then no longer be enough to cut it.
+        let refills = |direct: &Action, merge: &Action| {
+            direct.id.starts_with("generated.direct.")
+                && merge.kind == "merge_modules"
+                && merge
+                    .targets
+                    .iter()
+                    .chain(&merge.retire)
+                    .any(|m| direct.targets.contains(m))
+        };
         for a in prior.iter().filter(|a| a.kind == "merge_modules") {
             let total = merged(a, &lines);
             lines.insert(&a.targets[0], total);
@@ -798,6 +809,8 @@ impl Problem for Domain<'_> {
                         (!a.group.is_empty() && b.group == a.group)
                             || a.conflicts.contains(&b.id)
                             || b.conflicts.contains(&a.id)
+                            || refills(a, b)
+                            || refills(b, a)
                     })
                     || !a
                         .requires

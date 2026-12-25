@@ -36,6 +36,8 @@ struct Index {
     sources: Map<Parts, Parts>,
     /// What an import takes inside the name that it leads to.
     inner: Map<Parts, Parts>,
+    /// Path of an import as written, when it goes through another name.
+    routes: Map<Parts, Parts>,
     /// Modules and names that could stand for something else as well.
     uncertain: Set<Parts>,
     macros: Map<Parts, Option<String>>,
@@ -220,7 +222,7 @@ impl Index {
             let mut found = Vec::new();
             for (key, (package, base, r)) in &pending {
                 if let Ok(dest) = self.resolve(base, r, &packages[package], packages, &aliases) {
-                    found.push((key.clone(), dest.map(|(_, path)| path), *r));
+                    found.push((key.clone(), dest.map(|(_, path)| path), route(base, r), *r));
                 }
             }
             if found.is_empty() {
@@ -231,8 +233,11 @@ impl Index {
                 // un préfixe de module à un import en attente (super::*).
                 errors.extend(self.bind_globs(facts, packages, &explicit, &mut aliases, reexports));
             }
-            for (key, dest, r) in found {
+            for (key, dest, route, r) in found {
                 pending.remove(&key);
+                if dest.as_ref().is_some_and(|dest| *dest != route) {
+                    self.routes.insert(key.clone(), route);
+                }
                 let access = r.access;
                 if let Some(name) = dest.as_ref().and_then(|path| path.last()) {
                     match inside(&r.path, name) {
@@ -808,6 +813,20 @@ impl Index {
     }
 }
 
+/// Path of an import or a use from the root of its crate, as written.
+fn route(base: &Parts, r: &Reference) -> Parts {
+    let mut path = joined(base, &r.scope);
+    for s in &r.path {
+        match s.as_str() {
+            "crate" => path.truncate(1),
+            "self" => (),
+            "super" => drop(path.pop()),
+            _ => path.push(s.clone()),
+        }
+    }
+    path
+}
+
 /// What a path takes inside this name. Nothing when the name is not in the path,
 /// because of an alias, or is there twice.
 fn inside<'a>(path: &'a [String], name: &str) -> Option<&'a [String]> {
@@ -846,6 +865,11 @@ struct Outside {
 }
 
 impl Index {
+    /// Whether something on the way could stand for something else as well.
+    fn doubtful(&self, path: &[String]) -> bool {
+        (1..=path.len()).any(|n| self.uncertain.contains(&path[..n]))
+    }
+
     /// Whether a module declares or imports this name.
     fn has(&self, module: &[String], name: &str) -> bool {
         let mut key = module.to_vec();
@@ -941,7 +965,21 @@ impl Index {
 
     /// Follow every `use x::*`. One can give an imported name a second meaning, as
     /// when a trait and the macro that derives it come from two places.
-    fn follow_wildcards(&mut self, aliases: &Aliases) {
+    fn follow_wildcards(&mut self, facts: &Facts, aliases: &Aliases) {
+        // A wildcard can also go through a name that is in doubt.
+        let mut found = Vec::new();
+        for (file, (_, base)) in &self.files {
+            for r in facts[file]
+                .refs
+                .iter()
+                .filter(|r| r.block == 0 && r.is_glob())
+            {
+                if self.doubtful(&route(base, r)) {
+                    found.push(joined(&joined(base, &r.scope), &["*".into()]));
+                }
+            }
+        }
+        self.uncertain.extend(found);
         // Modules that each one reaches. Nothing when some are unknown.
         let conditional = self.uncertain.iter().filter_map(|path| {
             let (last, scope) = path.split_last()?;
@@ -994,7 +1032,8 @@ impl Index {
         let mut inner = Vec::new();
         // A name can go through several files before it gets here.
         for _ in 0..16 {
-            if (1..=symbol.len()).any(|n| self.uncertain.contains(&symbol[..n])) {
+            let route = self.routes.get(symbol);
+            if self.doubtful(symbol) || route.is_some_and(|path| self.doubtful(path)) {
                 return None;
             }
             inner.extend(self.inner.get(symbol));
@@ -1026,6 +1065,9 @@ impl Index {
         // Before edition 2018, such a path starts from the root of the project.
         let recent = matches!(p.edition.as_str(), "2018" | "2021" | "2024");
         if !recent || !p.external.contains(root) || self.has(&first[..first.len() - 1], root) {
+            return None;
+        }
+        if self.doubtful(&route(base, r)) {
             return None;
         }
         let mut name = symbol.last()?;
@@ -3366,7 +3408,7 @@ pub(super) fn project(
     let mut opaque = Set::new();
     let (aliases, mut glob_errors) = index.bind_imports(facts, packages);
     index.follow_macros(facts, &aliases);
-    index.follow_wildcards(&aliases);
+    index.follow_wildcards(facts, &aliases);
     let mut unknown_bindings = Map::<String, Set<String>>::new();
     let mut resolved = 0;
     let mut external = 0;

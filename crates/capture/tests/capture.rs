@@ -3786,6 +3786,19 @@ fn a_doubt_on_the_source_gives_no_name() {
             "mod a; mod b; use serde::Map; #[cfg(feature=\"slow\")] use b::Map;",
             plain,
         ),
+        // A name on the way depends on a condition.
+        (
+            "mod a; mod b; #[cfg(feature=\"fast\")] use b as bridge; use bridge::Map;",
+            plain,
+        ),
+        (
+            "mod a; mod b; #[cfg(feature=\"fast\")] use b as bridge; pub use bridge::*;",
+            plain,
+        ),
+        (
+            "mod a; mod b; #[cfg(feature=\"fast\")] use b as bridge;",
+            "use super::bridge::Map; pub fn f(_: Map) {}",
+        ),
         // The name stands for two elements at once, such as a trait and the macro
         // that derives it. A wildcard or a macro can bring the other one.
         (
