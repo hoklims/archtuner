@@ -862,13 +862,13 @@ impl Index {
                     }
                 }
             }
-            let inside = |key: &&Parts| key.starts_with(scope);
-            let explicit = self.explicit.range(scope.clone()..).take_while(inside);
+            let within = |key: &&Parts| key.starts_with(scope);
+            let explicit = self.explicit.range(scope.clone()..).take_while(within);
             // A name that only the wildcard gives has no other source.
             let given = aliases
                 .range(scope.clone()..)
                 .map(|(key, _)| key)
-                .take_while(inside);
+                .take_while(within);
             let given = given.filter(|_| unknown);
             for key in explicit
                 .chain(given)
@@ -927,22 +927,22 @@ impl Index {
         }
         let (first, mut source) = self.source(symbol, aliases)?;
         let root = source.first()?;
-        if p.edition == "unknown" || !p.external.contains(root) || p.local.contains_key(root) {
+        if p.edition == "unknown" || !p.external.contains(root) {
             return None;
         }
         // In both files, the first name must mean the outside crate.
         let hidden = |scope: &[String]| {
             let mut key = scope.to_vec();
-            if p.edition == "2015" {
-                key.truncate(1);
-            }
             key.push(root.clone());
             // An import that leads nowhere known counts too.
-            self.owners.contains_key(&key)
-                || self.explicit.contains(&key)
-                || self.symbols.contains_key(&key)
+            let known = |key: &Parts| self.symbols.contains_key(key) || self.explicit.contains(key);
+            let globs = self.glob_sources.get(scope).map_or(&[][..], Vec::as_slice);
+            known(&key)
                 || self.externals.contains_key(&key)
-                || aliases.contains_key(&key)
+                || globs.len() > MAX_GLOBS
+                || globs
+                    .iter()
+                    .any(|(_, from)| known(&joined(from, std::slice::from_ref(root))))
         };
         if hidden(&joined(base, &r.scope)) || hidden(&first[..first.len() - 1]) {
             return None;

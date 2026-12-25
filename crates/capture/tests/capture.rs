@@ -3775,6 +3775,7 @@ fn a_doubt_on_the_source_gives_no_name() {
             "mod a; mod b; mod c { pub use crate::b::*; } pub use c::*; pub use serde::Other;",
             "use super::Other; pub fn f(_: Other) {}",
         ),
+        ("mod a; mod b; pub use b::*; use serde::Map;", plain),
         ("mod a; pub use serde::*; use serde::Map;", plain),
         ("mod a; use serde::Map; make! { pub fn Map() {} }", plain),
         (
@@ -3797,6 +3798,15 @@ fn a_doubt_on_the_source_gives_no_name() {
             "pub fn f() { use crate::b as serde; { use super::Map; Map::x(); } }",
         ),
         ("mod a; extern crate serde as std; use std::Map;", plain),
+        (
+            "mod a; mod b; use serde::Serialize as Map;",
+            "use crate::b::nested::*; use super::Map; pub fn f(_: Map) {}",
+        ),
+        ("mod a; use serde::de; use self::de::Map;", plain),
+        (
+            "mod a; mod b; use serde::de as kit; use b::Far;",
+            "use super::Far; pub fn f(_: Far) {}",
+        ),
         // The import repeats the name, so where it stands for the crate is unclear.
         (
             "mod a; pub use serde as kit;",
@@ -3807,18 +3817,38 @@ fn a_doubt_on_the_source_gives_no_name() {
             "mod a; use serde::Map;",
             "use super::*; pub fn f(_: Map) {}",
         ),
+        ("mod a; use serde::de;", "use super::de::*;"),
         (long.as_str(), plain),
     ];
     for (lib, a) in cases {
         let others = [
             DEPENDENCY,
-            ("src/b.rs", "pub use serde::Map; pub struct Other;"),
+            (
+                "src/b.rs",
+                "pub use serde::Map; pub struct Other; pub mod nested { pub mod serde {} }
+                use crate::kit as k; pub use k::Map as Far;",
+            ),
         ];
         let lib = format!("{lib} pub struct Used;");
         let a = format!("{a} pub fn g(_: crate::Used) {{}}");
         let (found, _) = outside(&lib, &a, &others);
         assert_eq!(found, Value::Null, "{lib} / {a}");
     }
+    // An unknown edition, and too many wildcards to follow.
+    let unknown = DEPENDENCY.1.replace("2021", "2999");
+    let lib = "mod a; use serde::Map; pub struct Used;";
+    let a = "use super::Map; pub fn f(_: Map, _: crate::Used) {}";
+    let (found, _) = outside(lib, a, &[(DEPENDENCY.0, &unknown)]);
+    assert_eq!(found, Value::Null);
+    let wildcards = |n: usize| {
+        let mut lib = lib.to_owned();
+        for i in 0..n {
+            lib += &format!("mod m{i} {{ pub struct S{i}; }} pub use m{i}::*;");
+        }
+        outside(&lib, a, &[DEPENDENCY]).0
+    };
+    assert_eq!(wildcards(60)["names"], json!({"Map":"serde::Map"}));
+    assert_eq!(wildcards(70), Value::Null);
     // One name with two sources.
     let (found, all) = outside(
         "mod a; pub mod x { pub use serde::Map; } pub mod y { pub use std::fmt as Map; }",
