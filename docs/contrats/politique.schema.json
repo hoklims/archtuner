@@ -94,6 +94,7 @@
         "type": "string",
         "enum": [
           "share_rule",
+          "import_directly",
           "move_symbol",
           "introduce_port",
           "split_module",
@@ -101,7 +102,7 @@
           "create_module"
         ]
       },
-      "maxItems": 6,
+      "maxItems": 7,
       "minItems": 1,
       "uniqueItems": true
     },

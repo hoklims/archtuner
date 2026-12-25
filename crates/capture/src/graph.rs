@@ -32,6 +32,12 @@ struct Index {
     files: Map<String, (String, Parts)>,
     symbols: Map<Parts, Symbol>,
     externals: Map<Parts, Access>,
+    /// Path behind each imported name that comes from another crate.
+    sources: Map<Parts, Parts>,
+    /// What an import takes inside the name that it leads to.
+    inner: Map<Parts, Parts>,
+    /// Modules and names that could stand for something else as well.
+    uncertain: Set<Parts>,
     macros: Map<Parts, Option<String>>,
     variants: Map<Parts, Map<String, bool>>,
     no_std: Set<String>,
@@ -96,6 +102,8 @@ impl Index {
                     .iter()
                     .map(|module| joined(&scope, module)),
             );
+            let rivals = parsed.rivals.iter().map(|path| joined(&scope, path));
+            self.uncertain.extend(rivals);
             for (path, variants) in &parsed.variants {
                 self.variants.insert(joined(&scope, path), variants.clone());
             }
@@ -205,7 +213,7 @@ impl Index {
             let mut found = Vec::new();
             for (key, (package, base, r)) in &pending {
                 if let Ok(dest) = self.resolve(base, r, &packages[package], packages, &aliases) {
-                    found.push((key.clone(), dest.map(|(_, path)| path), r.access));
+                    found.push((key.clone(), dest.map(|(_, path)| path), *r));
                 }
             }
             if found.is_empty() {
@@ -216,8 +224,20 @@ impl Index {
                 // un préfixe de module à un import en attente (super::*).
                 errors.extend(self.bind_globs(facts, packages, &explicit, &mut aliases, reexports));
             }
-            for (key, dest, access) in found {
+            for (key, dest, r) in found {
                 pending.remove(&key);
+                let access = r.access;
+                if let Some(name) = dest.as_ref().and_then(|path| path.last()) {
+                    match inside(&r.path, name) {
+                        Some([]) => (),
+                        Some(tail) if short(tail) => {
+                            self.inner.insert(key.clone(), tail.to_vec());
+                        }
+                        _ => {
+                            self.uncertain.insert(key.clone());
+                        }
+                    }
+                }
                 let kind = dest
                     .as_ref()
                     .and_then(|path| self.symbols.get(path))
@@ -226,6 +246,9 @@ impl Index {
                 if let Some(dest) = dest {
                     aliases.insert(key, Some(dest));
                 } else {
+                    if short(&r.path) {
+                        self.sources.insert(key.clone(), r.path.clone());
+                    }
                     self.externals.insert(key, access);
                 }
             }
@@ -775,6 +798,168 @@ impl Index {
             }
         }
         Ok(Some((facade.unwrap_or(owner), current)))
+    }
+}
+
+/// What a path takes inside this name. Nothing when the name is not in the path,
+/// because of an alias, or is there twice.
+fn inside<'a>(path: &'a [String], name: &str) -> Option<&'a [String]> {
+    let mut found = (0..path.len()).filter(|&i| path[i] == name);
+    let i = found.next()?;
+    found.next().is_none().then(|| &path[i + 1..])
+}
+
+/// Files followed through `use x::*` to compare the names of one module.
+const MAX_GLOBS: usize = 64;
+
+/// Longest path to an outside element that is reported.
+const MAX_SOURCE: usize = 256;
+
+/// Every use of a name copies its path, so never keep a long one.
+fn short(path: &[String]) -> bool {
+    path.iter().map(|s| s.len() + 2).sum::<usize>() <= MAX_SOURCE
+}
+
+/// Uses of a link that only reach elements from outside the project.
+#[derive(Default)]
+struct Outside {
+    imports: usize,
+    paths: usize,
+    /// Where each name comes from. Nothing when it has two meanings.
+    names: Map<String, Option<String>>,
+}
+
+impl Index {
+    /// A `use x::*` can give an imported name a second meaning, as when a trait
+    /// and the macro that derives it come from two places.
+    fn compare_globs(&mut self, aliases: &Aliases) {
+        let wildcard = |scope: &Parts| joined(scope, &["*".into()]);
+        let gated = self
+            .uncertain
+            .iter()
+            .filter(|path| path.last().is_some_and(|s| s == "*"));
+        let gated = gated.map(|path| path[..path.len() - 1].to_vec());
+        let scopes: Set<_> = self
+            .glob_sources
+            .keys()
+            .chain(&self.opaque_globs)
+            .cloned()
+            .chain(gated)
+            .collect();
+        let mut found = Vec::new();
+        for scope in &scopes {
+            let mut sources = Set::from([scope]);
+            let mut open = vec![scope];
+            let mut unknown = self.uncertain.contains(&wildcard(scope));
+            while let Some(from) = open.pop() {
+                unknown |= self.opaque_globs.contains(from) || sources.len() > MAX_GLOBS;
+                if unknown {
+                    break;
+                }
+                for (_, to) in self.glob_sources.get(from).into_iter().flatten() {
+                    if sources.insert(to) {
+                        open.push(to);
+                    }
+                }
+            }
+            let inside = |key: &&Parts| key.starts_with(scope);
+            let explicit = self.explicit.range(scope.clone()..).take_while(inside);
+            // A name that only the wildcard gives has no other source.
+            let given = aliases
+                .range(scope.clone()..)
+                .map(|(key, _)| key)
+                .take_while(inside);
+            let given = given.filter(|_| unknown);
+            for key in explicit
+                .chain(given)
+                .filter(|key| key.len() == scope.len() + 1)
+            {
+                let rival = |from: &&Parts| {
+                    let other = joined(from, &key[scope.len()..]);
+                    *from != scope
+                        && (self.symbols.contains_key(&other) || self.explicit.contains(&other))
+                };
+                if unknown || sources.iter().any(rival) {
+                    found.push(key.clone());
+                }
+            }
+        }
+        self.uncertain.extend(found);
+    }
+
+    /// Follow an element that files of this crate only pass on to each other, up
+    /// to the import that brings it in. Returns that name and the whole path.
+    fn source<'a>(
+        &'a self,
+        mut symbol: &'a Parts,
+        aliases: &'a Aliases,
+    ) -> Option<(&'a Parts, Parts)> {
+        let mut inner = Vec::new();
+        // A name can go through several files before it gets here.
+        for _ in 0..16 {
+            if (1..=symbol.len()).any(|n| self.uncertain.contains(&symbol[..n])) {
+                return None;
+            }
+            inner.extend(self.inner.get(symbol));
+            if let Some(path) = self.sources.get(symbol) {
+                let tail = inner.into_iter().rev().flatten();
+                return Some((symbol, path.iter().chain(tail).cloned().collect()));
+            }
+            symbol = aliases.get(symbol)?.as_ref()?;
+        }
+        None
+    }
+
+    /// Name and path of an outside element, when the file that uses it can
+    /// write the same path. Nothing on doubt.
+    fn outside(
+        &self,
+        (file, parsed): (&str, &Parsed),
+        r: &Reference,
+        symbol: &Parts,
+        p: &Package,
+        aliases: &Aliases,
+    ) -> Option<(String, String)> {
+        let (_, base) = &self.files[file];
+        // Another crate can have other dependencies, or other versions.
+        if r.is_glob() || symbol.first() != base.first() {
+            return None;
+        }
+        let (first, mut source) = self.source(symbol, aliases)?;
+        let root = source.first()?;
+        if p.edition == "unknown" || !p.external.contains(root) || p.local.contains_key(root) {
+            return None;
+        }
+        // In both files, the first name must mean the outside crate.
+        let hidden = |scope: &[String]| {
+            let mut key = scope.to_vec();
+            if p.edition == "2015" {
+                key.truncate(1);
+            }
+            key.push(root.clone());
+            // An import that leads nowhere known counts too.
+            self.owners.contains_key(&key)
+                || self.explicit.contains(&key)
+                || self.symbols.contains_key(&key)
+                || self.externals.contains_key(&key)
+                || aliases.contains_key(&key)
+        };
+        if hidden(&joined(base, &r.scope)) || hidden(&first[..first.len() - 1]) {
+            return None;
+        }
+        let mut block = r.block;
+        while block != 0 {
+            if parsed.blocks[block].names.contains_key(root) {
+                return None;
+            }
+            block = parsed.blocks[block].parent;
+        }
+        let mut name = symbol.last()?;
+        if r.kind == "import" {
+            source.extend_from_slice(inside(&r.path, name)?);
+            name = r.path.last()?;
+        }
+        short(&source).then(|| (name.clone(), source.join("::")))
     }
 }
 
@@ -3099,9 +3284,11 @@ pub(super) fn project(
     // Keep complete relocation facts separately for source-backed planning.
     let mut bindings = Map::<String, Vec<Value>>::new();
     let mut paths = Map::<String, Map<String, Map<String, usize>>>::new();
+    let mut outside = Map::<String, Map<String, Outside>>::new();
     let mut local_paths = Map::<(String, String), Set<String>>::new();
     let mut opaque = Set::new();
     let (aliases, mut glob_errors) = index.bind_imports(facts, packages);
+    index.compare_globs(&aliases);
     let mut unknown_bindings = Map::<String, Set<String>>::new();
     let mut resolved = 0;
     let mut external = 0;
@@ -3226,6 +3413,21 @@ pub(super) fn project(
                             continue;
                         }
                         let k = (mapping[file].clone(), mapping[target].clone());
+                        if let Some((name, source)) =
+                            index.outside((file, facts[file]), r, &symbol, p, &aliases)
+                        {
+                            let found = outside.entry(k.0.clone()).or_default();
+                            let found = found.entry(k.1.clone()).or_default();
+                            let source = Some(source);
+                            let known = found.names.entry(name).or_insert_with(|| source.clone());
+                            if *known != source {
+                                *known = None;
+                            } else if imports_pass {
+                                found.imports += 1;
+                            } else {
+                                found.paths += 1;
+                            }
+                        }
                         if imports_pass {
                             let local = r
                                 .alias
@@ -3387,9 +3589,25 @@ pub(super) fn project(
                 }),
             );
         }
+        let outside: Map<_, _> = outside
+            .remove(id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(to, o)| {
+                let names: Map<_, _> = o
+                    .names
+                    .into_iter()
+                    .filter_map(|(name, source)| Some((name, source?)))
+                    .collect();
+                (
+                    to,
+                    json!({"imports":o.imports,"paths":o.paths,"names":names}),
+                )
+            })
+            .collect();
         relocation.insert(
             id,
-            json!({"items":declarations,"imports":bindings.remove(id).unwrap_or_default(),
+            json!({"items":declarations,"imports":bindings.remove(id).unwrap_or_default(),"outside":outside,
                 "method_clients":clients.remove(id).unwrap_or_default(),
                 "impl_sites":impl_sites.remove(id).unwrap_or_default(),
                 "unknown":unknown_bindings.remove(id).unwrap_or_default(),

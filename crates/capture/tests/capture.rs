@@ -1,5 +1,5 @@
 use arch_capture::{capture, CaptureCache};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -3628,4 +3628,223 @@ fn index_fields_and_signed_methods_need_exact_primitives() {
     );
     let v = r.read();
     assert_eq!(method_gaps(&v), [5, 7]);
+}
+
+/// What `src/a.rs` takes from `src/lib.rs` that comes from outside, and
+/// whether the link carries anything else.
+fn outside(lib: &str, a: &str, others: &[(&str, &str)]) -> (Value, bool) {
+    let r = Repo::new(lib);
+    r.put("src/a.rs", a);
+    for (file, body) in others {
+        r.put(file, body);
+    }
+    let v = r.read();
+    let found = v["relocation"]["a"]["outside"]["lib"].clone();
+    let uses = ["imports", "paths"].map(|k| found[k].as_u64().unwrap_or(0));
+    let all = edge(&v, "a", "lib")["weight"] == uses[0] + uses[1];
+    (found, all)
+}
+
+const DEPENDENCY: (&str, &str) = (
+    "Cargo.toml",
+    "[package]
+name='app'
+version='1.0.0'
+edition='2021'
+[features]
+default=['fast']
+fast=[]
+[dependencies]
+serde='1'
+",
+);
+
+#[test]
+fn names_passed_on_from_outside_keep_their_source() {
+    let map = "std::collections::BTreeMap";
+    let set = "std::collections::BTreeSet";
+    let cases = [
+        (
+            "mod a; use std::collections::{BTreeMap as Map, BTreeSet as Set};",
+            "use super::{Map, Set as Bag}; pub fn f() -> Map<u8, Bag<u8>> { Map::new() }",
+            json!({"imports":2,"paths":1,"names":{"Map":map,"Set":set}}),
+        ),
+        // Through another file, and from an inline module.
+        (
+            "mod a; mod b; use b::Map;",
+            "use crate::Map; pub fn f(_: Map<u8, u8>) {}",
+            json!({"imports":1,"paths":0,"names":{"Map":map}}),
+        ),
+        (
+            "mod a; pub mod kit { pub use serde::Serialize; }",
+            "use crate::kit::Serialize; pub fn f(_: impl Serialize) {}",
+            json!({"imports":1,"paths":0,"names":{"Serialize":"serde::Serialize"}}),
+        ),
+        // The import goes further than what is passed on.
+        (
+            "mod a; use std::collections;",
+            "use super::collections::BTreeMap; pub fn f(_: BTreeMap<u8, u8>) {}",
+            json!({"imports":1,"paths":0,"names":{"BTreeMap":map}}),
+        ),
+        (
+            "mod a; mod b; use std::collections as kit; use b::Deep;",
+            "use super::Deep; pub fn f(_: Deep<u8, u8>) {}",
+            json!({"imports":1,"paths":0,"names":{"Deep":map}}),
+        ),
+        // A wildcard and a macro that leave this name alone.
+        (
+            "mod a; mod b; mod c { pub struct Other; } pub use c::*; use b::Map; macro_rules! make { () => { Map::new() } }",
+            "use super::Map; pub fn f(_: Map<u8, u8>) {}",
+            json!({"imports":1,"paths":0,"names":{"Map":map}}),
+        ),
+        // Without an import, and inside a function.
+        (
+            "mod a; use std::collections::BTreeMap as Map;",
+            "pub fn f() { super::Map::<u8, u8>::new(); }",
+            json!({"imports":0,"paths":1,"names":{"Map":map}}),
+        ),
+        (
+            "mod a; use std::collections::BTreeMap as Map;",
+            "pub fn f() { use super::Map; Map::<u8, u8>::new(); }",
+            json!({"imports":1,"paths":1,"names":{"Map":map}}),
+        ),
+    ];
+    for (lib, a, expected) in cases {
+        let b = "pub use std::collections::BTreeMap as Map; pub use crate::kit::BTreeMap as Deep;";
+        let (found, all) = outside(lib, a, &[DEPENDENCY, ("src/b.rs", b)]);
+        assert_eq!(found, expected, "{lib}");
+        assert!(all, "{lib}");
+    }
+    // The rest of the link still counts.
+    let (found, all) = outside(
+        "mod a; use std::collections::BTreeMap as Map; pub struct Local;",
+        "use super::{Local, Map}; pub fn f(_: Map<u8, Local>) {}",
+        &[],
+    );
+    assert_eq!(found["names"], json!({"Map":map}));
+    assert!(!all);
+    // So does an import whose path starts with a new name.
+    let (found, all) = outside(
+        "mod a; use std::collections as kit;",
+        "use super::kit as k; use k::BTreeMap; pub fn f(_: BTreeMap<u8, u8>) {}",
+        &[],
+    );
+    assert_eq!(found["names"], json!({"kit":"std::collections"}));
+    assert!(!all);
+}
+
+#[test]
+fn a_doubt_on_the_source_gives_no_name() {
+    let long = format!("mod a; use std::{}::X as Map;", "x".repeat(300));
+    let plain = "use super::Map; pub fn f(_: Map) {}";
+    let serde = "mod a; use serde::Serialize as Map;";
+    let cases = [
+        // Defined here, even when it only renames something else.
+        ("mod a; pub struct Map;", plain),
+        (
+            "mod a; type Map = std::collections::BTreeMap<u8, u8>;",
+            plain,
+        ),
+        // Another condition can give the name another source.
+        ("mod a; #[cfg(feature=\"fast\")] use serde::Map;", plain),
+        (
+            "mod a; #[cfg_attr(docsrs, doc(inline))] pub use serde::Map;",
+            plain,
+        ),
+        ("mod a; #[cfg(feature=\"fast\")] mod b; use b::Map;", plain),
+        ("mod a; #[cfg(feature=\"fast\")] use b::Map; mod b;", plain),
+        (
+            "mod a; #[cfg(feature=\"fast\")] pub use b::*; mod b;",
+            plain,
+        ),
+        (
+            "mod a; #[cfg(feature=\"fast\")] mod kit { pub use serde::Map; }",
+            "use crate::kit::Map; pub fn f(_: Map) {}",
+        ),
+        (
+            "mod a; mod b; use serde::Map; #[cfg(feature=\"slow\")] use b::Map;",
+            plain,
+        ),
+        // The name stands for two elements at once, such as a trait and the macro
+        // that derives it. A wildcard or a macro can bring the other one.
+        (
+            "mod a; mod b; pub use b::*; pub use serde::Other;",
+            "use super::Other; pub fn f(_: Other) {}",
+        ),
+        (
+            "mod a; mod b; mod c { pub use crate::b::*; } pub use c::*; pub use serde::Other;",
+            "use super::Other; pub fn f(_: Other) {}",
+        ),
+        ("mod a; pub use serde::*; use serde::Map;", plain),
+        ("mod a; use serde::Map; make! { pub fn Map() {} }", plain),
+        (
+            "mod a; use serde::Map; macro_rules! make { () => { pub fn Map() {} } } make!();",
+            plain,
+        ),
+        ("mod a; use serde::Map; include!(\"more.rs\");", plain),
+        // The same first name is something else in one of the two files.
+        (serde, "mod serde {} use super::Map; pub fn f(_: Map) {}"),
+        (
+            "mod a; mod b; use serde::Serialize as Map;",
+            "use crate::b as serde; use super::Map; pub fn f(_: Map) {}",
+        ),
+        (
+            serde,
+            "use crate::nowhere as serde; use super::Map; pub fn f(_: Map) {}",
+        ),
+        (
+            serde,
+            "pub fn f() { use crate::b as serde; { use super::Map; Map::x(); } }",
+        ),
+        ("mod a; extern crate serde as std; use std::Map;", plain),
+        // The import repeats the name, so where it stands for the crate is unclear.
+        (
+            "mod a; pub use serde as kit;",
+            "use super::kit::kit::Map; pub fn f(_: Map) {}",
+        ),
+        // Everything at once, or a name too long to report.
+        (
+            "mod a; use serde::Map;",
+            "use super::*; pub fn f(_: Map) {}",
+        ),
+        (long.as_str(), plain),
+    ];
+    for (lib, a) in cases {
+        let others = [
+            DEPENDENCY,
+            ("src/b.rs", "pub use serde::Map; pub struct Other;"),
+        ];
+        let lib = format!("{lib} pub struct Used;");
+        let a = format!("{a} pub fn g(_: crate::Used) {{}}");
+        let (found, _) = outside(&lib, &a, &others);
+        assert_eq!(found, Value::Null, "{lib} / {a}");
+    }
+    // One name with two sources.
+    let (found, all) = outside(
+        "mod a; pub mod x { pub use serde::Map; } pub mod y { pub use std::fmt as Map; }",
+        "mod p { use crate::x::Map; } mod q { use crate::y::Map; }",
+        &[DEPENDENCY],
+    );
+    assert_eq!(found["names"], json!({}));
+    assert!(!all);
+}
+
+#[test]
+fn another_crate_may_not_have_the_same_dependencies() {
+    let r = Repo::new("pub use serde::Serialize; pub use std::fmt::Debug;");
+    r.put(
+        DEPENDENCY.0,
+        &format!("{}[workspace]\nmembers=['two']\n", DEPENDENCY.1),
+    );
+    r.put(
+        "two/Cargo.toml",
+        "[package]\nname='two'\nversion='1.0.0'\nedition='2021'\n[dependencies]\napp={path='..'}\nserde='1'\n",
+    );
+    r.put(
+        "two/src/lib.rs",
+        "use app::{Debug, Serialize}; pub fn f(_: impl Debug + Serialize) {}",
+    );
+    let v = r.read();
+    assert_eq!(edge(&v, "two__lib", "lib")["weight"], 2);
+    assert_eq!(v["relocation"]["two__lib"]["outside"], json!({}));
 }

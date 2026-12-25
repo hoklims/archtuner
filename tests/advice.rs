@@ -495,3 +495,144 @@ fn a_discovered_merge_never_joins_a_long_handwritten_one() {
     raw["graph"]["modules"][2]["loc"] = json!(300);
     assert_eq!(longest(&raw), Some(2));
 }
+
+const CRATE: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n",
+);
+const PASSING_ON: &str = "mod read;
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+pub struct Local;
+pub fn run(m: &Map<u8, Set<u8>>) { read::all(m) }
+";
+
+/// What the advice says of the link from `read` to `lib`.
+fn crossing(report: &Value) -> Value {
+    let options = report["options"].as_array().unwrap();
+    let steps = options.iter().flat_map(|o| o["steps"].as_array().unwrap());
+    let mut links = steps.filter_map(|s| s["crossing"].get(0));
+    let link = links.find(|l| l["from"] == "read");
+    link.unwrap_or_else(|| panic!("{report}")).clone()
+}
+
+#[test]
+fn a_name_passed_on_from_outside_is_imported_at_its_source() {
+    let read = "use super::{Map, Set};
+pub fn all(_: &Map<u8, Set<u8>>) { Map::<u8, u8>::new(); }
+";
+    let project = [CRATE, ("src/lib.rs", PASSING_ON), ("src/read.rs", read)];
+    let (report, graph, text) = advise(&owned(&project));
+    let option = &report["options"][0];
+    let action = &option["actions"][0];
+    assert_eq!(action["kind"], "import_directly", "{report}");
+    assert_eq!(files(action), ["src/read.rs"]);
+    assert_eq!(action["remove_edges"], json!([["read", "lib"]]));
+    assert_eq!(
+        (&action["create"], &action["add_edges"]),
+        (&json!({}), &json!([]))
+    );
+    assert_eq!(option["first_step"]["cycle_modules"], 0);
+    let step = &option["steps"][0];
+    assert_eq!(
+        step["projection"],
+        json!({"mode":"direct","count":2,"elements":[
+            {"name":"Map","source":"std::collections::BTreeMap"},
+            {"name":"Set","source":"std::collections::BTreeSet"},
+        ]})
+    );
+    assert!(step["crossing"].is_null());
+    // No other option moves code or creates a file for this link.
+    let list = actions(&report);
+    let cuts = |a: &&&Value| a["remove_edges"] == json!([["read", "lib"]]);
+    let kinds: Vec<_> = list.iter().filter(cuts).map(|a| &a["kind"]).collect();
+    assert!(kinds.iter().all(|k| **k == "import_directly"), "{kinds:?}");
+    assert!(
+        text.contains("À importer directement · `Map` depuis `std::collections::BTreeMap`, `Set` depuis `std::collections::BTreeSet`."),
+        "{text}"
+    );
+    assert!(text.contains("| Première étape | 1 | 2 → 0 |"), "{text}");
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 2);
+
+    // The advice does what it says.
+    let read = read.replace(
+        "super::{Map, Set}",
+        "std::collections::{BTreeMap as Map, BTreeSet as Set}",
+    );
+    let project = [CRATE, ("src/lib.rs", PASSING_ON), ("src/read.rs", &read)];
+    let (_, graph, _) = advise(&owned(&project));
+    let edges = graph["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["from"], "lib");
+}
+
+#[test]
+fn a_link_that_also_carries_project_code_is_not_simplified() {
+    let read = "use super::{Local, Map};
+pub fn all(_: &Map<u8, crate::Set<u8>>) { Map::<u8, Local>::new(); }
+";
+    let project = [CRATE, ("src/lib.rs", PASSING_ON), ("src/read.rs", read)];
+    let (report, _, text) = advise(&owned(&project));
+    assert!(
+        actions(&report)
+            .iter()
+            .all(|a| a["kind"] != "import_directly")
+    );
+    let link = crossing(&report);
+    assert_eq!(
+        link["elements"],
+        json!([
+            {"name":"Local","status":"unknown"},
+            {"name":"Map","status":"external","source":"std::collections::BTreeMap"},
+            {"name":"Set","status":"external","source":"std::collections::BTreeSet"},
+        ])
+    );
+    assert_eq!(link["unnamed"], 0);
+    assert!(
+        text.contains("Viennent de l’extérieur du projet, à importer directement · `Map` depuis `std::collections::BTreeMap`, `Set` depuis"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_older_policy_and_long_lists_stay_readable() {
+    let names: Vec<_> = (0..45).map(|i| format!("N{i:02}")).collect();
+    let list = |f: fn(&String) -> String| names.iter().map(f).collect::<Vec<_>>().join(", ");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let lib = format!(
+        "mod read; use std::kit::{{{}}}; pub fn run() {{ read::all() }}",
+        list(|n| format!("X as {n}"))
+    );
+    let read = format!("use super::{{{}}}; pub fn all() {{}}", list(String::clone));
+    for (file, text) in [
+        (CRATE.0, CRATE.1),
+        ("src/lib.rs", &lib),
+        ("src/read.rs", &read),
+    ] {
+        fs::write(dir.path().join(file), text).unwrap();
+    }
+    let raw = arch_capture::capture(dir.path()).unwrap();
+    let mut c = Config::load(None, None, None).unwrap();
+    let advice = |c: &Config| {
+        let report = plan::compute(c, &raw, 10, "maintenance", 500, true).unwrap();
+        report["recommendations"].clone()
+    };
+    let report = advice(&c);
+    let (action, step) = (actions(&report)[0], &report["options"][0]["steps"][0]);
+    assert_eq!(action["kind"], "import_directly");
+    assert_eq!(step["projection"]["count"], 45);
+    assert_eq!(step["projection"]["elements"].as_array().unwrap().len(), 40);
+    // Half the assumed cost of moving code.
+    assert_eq!(action["cost_min"], c.cat.discovery_cost_min / 2);
+
+    c.p.operators.retain(|op| op != "import_directly");
+    let report = advice(&c);
+    assert!(
+        actions(&report)
+            .iter()
+            .all(|a| a["kind"] != "import_directly")
+    );
+    let link = crossing(&report);
+    assert_eq!(link["count"], 45);
+    assert_eq!(link["elements"][0]["status"], "external");
+}

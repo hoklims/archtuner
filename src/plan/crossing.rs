@@ -119,6 +119,30 @@ fn named(import: &J) -> bool {
     import["symbol"].as_str().is_some_and(|s| s != "*")
 }
 
+/// Uses of this link that reach an element from outside the project.
+pub(super) fn outside(raw: &J, from: &str, to: &str) -> Option<u64> {
+    let found = &raw["relocation"][from]["outside"][to];
+    found["imports"]
+        .as_u64()?
+        .checked_add(found["paths"].as_u64()?)
+}
+
+/// The elements to import at their source, for a link that carries nothing else.
+pub(super) fn direct(raw: &J, action: &Action) -> J {
+    let mut elements = Vec::new();
+    let mut count = 0;
+    for (from, to) in &action.remove_edges {
+        let names = raw["relocation"][from]["outside"][to]["names"].as_object();
+        for (name, source) in names.into_iter().flatten() {
+            count += 1;
+            if elements.len() < MAX_NAMES {
+                elements.push(json!({"name":name,"source":source}));
+            }
+        }
+    }
+    json!({"mode":"direct","elements":elements,"count":count})
+}
+
 /// Imports of this link that give no name, and uses that are not imports.
 fn unnamed(raw: &J, from: &str, to: &str) -> u64 {
     if !raw["relocation"].is_object() {
@@ -132,6 +156,7 @@ fn unnamed(raw: &J, from: &str, to: &str) -> u64 {
         .filter(|e| e["from"] == from && e["to"] == to)
         .map(|e| count(&e["weight"]).saturating_sub(count(&e["kinds"]["import"])))
         .sum();
+    let others = others.saturating_sub(count(&raw["relocation"][from]["outside"][to]["paths"]));
     let whole = list(&raw["relocation"][from]["imports"])
         .iter()
         .filter(|b| b["to"] == to && !named(b));
@@ -189,6 +214,11 @@ pub(super) fn crossing(raw: &J, earlier: &[&Action], action: &Action, after: &Gr
                 *names.entry(name).or_insert(true) &= import["type"] == true;
             }
         }
+        // A path can use an outside element without importing it.
+        let outside = &known["outside"][to]["names"];
+        for name in outside.as_object().into_iter().flat_map(|m| m.keys()) {
+            names.entry(name).or_insert(false);
+        }
         let count = names.len();
         let source = sources.entry(to).or_insert_with(|| Facts::new(&facts[to]));
         let mut elements = Vec::new();
@@ -196,6 +226,8 @@ pub(super) fn crossing(raw: &J, earlier: &[&Action], action: &Action, after: &Gr
             let mut found = Trace::default();
             let status = if types {
                 "type_only"
+            } else if outside[name].is_string() {
+                "external"
             } else if let Some(place) = place {
                 let back = back
                     .entry(place)
@@ -221,7 +253,13 @@ pub(super) fn crossing(raw: &J, earlier: &[&Action], action: &Action, after: &Gr
             elements.push((status, name, through, along, found.along.len()));
         }
         // Names come sorted. Show first those that need attention.
-        let order = ["may_loop", "unknown", "no_loop_found", "type_only"];
+        let order = [
+            "may_loop",
+            "unknown",
+            "external",
+            "no_loop_found",
+            "type_only",
+        ];
         elements.sort_by_key(|(status, ..)| order.iter().position(|s| s == status));
         elements.truncate(shown);
         shown -= elements.len();
@@ -231,6 +269,9 @@ pub(super) fn crossing(raw: &J, earlier: &[&Action], action: &Action, after: &Gr
                 let mut element = json!({"name":name,"status":status});
                 if status == "may_loop" {
                     element["through"] = through.iter().map(|id| after.first_file(id)).collect();
+                }
+                if status == "external" {
+                    element["source"] = outside[name].clone();
                 }
                 if status == "no_loop_found" && count > 0 {
                     element["with"] = json!(along);

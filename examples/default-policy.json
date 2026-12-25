@@ -19,6 +19,7 @@
   "max_files": 12,
   "operators": [
     "share_rule",
+    "import_directly",
     "move_symbol",
     "introduce_port",
     "split_module",

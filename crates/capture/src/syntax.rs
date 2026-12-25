@@ -191,6 +191,9 @@ pub struct Parsed {
     pub declarations: Map<String, Declaration>,
     pub other_uses: Set<String>,
     pub externals: Vec<(Parts, String, Line, Access)>,
+    /// Modules and imports that could stand for something else as well: under
+    /// another condition, or because a macro uses the same name.
+    pub rivals: Set<Parts>,
     pub exported_macros: Vec<(String, Line)>,
     pub macro_definitions: Vec<String>,
     pub macro_names: Set<String>,
@@ -349,6 +352,60 @@ fn inactive(attrs: &[Attribute], features: Profile<'_>) -> bool {
     })
 }
 
+/// Names that a `use` brings in, `*` included.
+fn leaves(t: &UseTree, parent: Option<&syn::Ident>, out: &mut Vec<String>) {
+    match t {
+        UseTree::Group(g) => {
+            for child in &g.items {
+                leaves(child, parent, out)
+            }
+        }
+        UseTree::Path(p) => leaves(&p.tree, Some(&p.ident), out),
+        UseTree::Name(n) if n.ident == "self" => out.extend(parent.map(name)),
+        UseTree::Name(n) => out.push(name(&n.ident)),
+        UseTree::Rename(r) => out.push(name(&r.rename)),
+        UseTree::Glob(_) => out.push("*".into()),
+    }
+}
+
+/// Names that a macro could declare: all those given to it, and in its own
+/// text those that follow a word such as `fn`.
+fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<String>) {
+    let mut declares = !definition;
+    // Groups can be nested deeper than the call stack allows.
+    let mut open = vec![tokens.into_iter()];
+    while let Some(tokens) = open.last_mut() {
+        let token = tokens.next();
+        let mut keyword = false;
+        match token {
+            Some(proc_macro2::TokenTree::Ident(id)) => {
+                let id = name(&id);
+                keyword = matches!(
+                    id.as_str(),
+                    "fn" | "struct"
+                        | "enum"
+                        | "union"
+                        | "trait"
+                        | "type"
+                        | "const"
+                        | "static"
+                        | "mod"
+                        | "use"
+                );
+                if declares {
+                    out.insert(id);
+                }
+            }
+            Some(proc_macro2::TokenTree::Group(g)) => open.push(g.stream().into_iter()),
+            Some(_) => (),
+            None => {
+                open.pop();
+            }
+        }
+        declares = !definition || keyword;
+    }
+}
+
 fn conditional(attrs: &[Attribute], features: Profile<'_>) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("cfg_attr")
@@ -376,6 +433,7 @@ struct Collector<'a> {
     opaque_statement: bool,
     type_names: Set<String>,
     enclosing: Parts,
+    macro_words: Set<String>,
     expression: Option<String>,
     declaration: Option<String>,
 }
@@ -925,25 +983,41 @@ impl Collector<'_> {
         }
     }
 
-    fn possible_use(&mut self, t: &UseTree, parent: Option<&syn::Ident>) {
-        let key = match t {
-            UseTree::Group(g) => {
-                for child in &g.items {
-                    self.possible_use(child, parent)
-                }
-                return;
-            }
-            UseTree::Path(p) => return self.possible_use(&p.tree, Some(&p.ident)),
-            UseTree::Name(n) if n.ident == "self" => parent.map(name).unwrap_or_default(),
-            UseTree::Name(n) => name(&n.ident),
-            UseTree::Rename(r) => name(&r.rename),
-            UseTree::Glob(_) => "*".into(),
-        };
+    fn possible_use(&mut self, t: &UseTree) {
+        let mut names = Vec::new();
+        leaves(t, None, &mut names);
         self.facts
             .conditional_uses
             .entry(self.scope.clone())
             .or_default()
-            .insert(key);
+            .extend(names);
+    }
+
+    /// Record what can give a second meaning to a name of this module, even when
+    /// the condition is not met here.
+    fn rival(&mut self, item: &Item) {
+        let mut names = Vec::new();
+        match item {
+            _ if self.block != 0 => (),
+            Item::Macro(m) => {
+                let definition = m.mac.path.is_ident("macro_rules");
+                words(m.mac.tokens.clone(), definition, &mut self.macro_words);
+                if m.mac.path.is_ident("include") {
+                    names.push("*".into());
+                }
+            }
+            _ if !item_attrs(item)
+                .iter()
+                .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) => {}
+            Item::Use(u) => leaves(&u.tree, None, &mut names),
+            Item::Mod(m) => names.push(name(&m.ident)),
+            _ => (),
+        }
+        for name in names {
+            let mut path = self.scope.clone();
+            path.push(name);
+            self.facts.rivals.insert(path);
+        }
     }
 
     fn tree(&mut self, t: &UseTree, mut path: Parts, absolute: bool, access: Access) {
@@ -1039,6 +1113,7 @@ fn invalidate_bindings(tokens: proc_macro2::TokenStream, locals: &mut Locals) {
 
 impl<'s> Visit<'s> for Collector<'_> {
     fn visit_item(&mut self, item: &'s Item) {
+        self.rival(item);
         if let Item::Impl(i) = item {
             self.register_conversion(i);
             if let Some((_, path, _)) = &i.trait_ {
@@ -1105,7 +1180,7 @@ impl<'s> Visit<'s> for Collector<'_> {
         }
         if let Item::Use(u) = item {
             if conditional(&u.attrs, self.features) && !inactive(&u.attrs, self.features) {
-                self.possible_use(&u.tree, None);
+                self.possible_use(&u.tree);
                 if self.block == 0 {
                     self.facts.uncertain_import = true;
                 } else {
@@ -2248,6 +2323,7 @@ pub fn parse(
         opaque_statement: false,
         type_names: Set::new(),
         enclosing: vec![],
+        macro_words: Set::new(),
         expression: None,
         declaration: None,
     };
@@ -2266,5 +2342,12 @@ pub fn parse(
             .push((e.span().start().line.max(1), "parse_error")),
     }
     c.finish_globs();
+    for r in c.facts.refs.iter().filter(|r| r.block == 0) {
+        if let Some(alias) = r.alias.as_ref().filter(|a| c.macro_words.contains(*a)) {
+            let mut path = r.scope.clone();
+            path.push(alias.clone());
+            c.facts.rivals.insert(path);
+        }
+    }
     c.facts
 }

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
-pub const OPERATORS: [&str; 6] = [
+pub const OPERATORS: [&str; 7] = [
     "share_rule",
+    "import_directly",
     "move_symbol",
     "introduce_port",
     "split_module",
