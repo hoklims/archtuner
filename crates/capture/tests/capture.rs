@@ -3839,6 +3839,19 @@ fn a_doubt_on_the_source_gives_no_name() {
             plain,
         ),
         ("mod a; use serde::Map; extern \"C\" { fn Map(); }", plain),
+        // A macro that calls another one.
+        (
+            "mod a; use serde::Map; macro_rules! inner { () => { pub fn Map() {} } } macro_rules! outer { () => { inner!(); } } outer!();",
+            plain,
+        ),
+        (
+            "mod a; use serde::Map; macro_rules! named { ($n:ident) => { pub fn $n() {} } } macro_rules! outer { () => { named!(Map); } } outer!();",
+            plain,
+        ),
+        (
+            "#[macro_use] mod b; mod a; use serde::Map; wrap! { elsewhere!(); }",
+            plain,
+        ),
         // The same when a wildcard already gives the first element.
         ("mod a; mod b; pub use b::*; elsewhere!();", plain),
         ("mod a; mod b; pub use b::*; make! { pub fn Map() {} }", plain),

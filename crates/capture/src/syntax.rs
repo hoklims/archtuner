@@ -374,20 +374,27 @@ fn leaves(t: &UseTree, parent: Option<&syn::Ident>, out: &mut Vec<String>) {
 }
 
 /// Names that a macro could declare: all those given to it, and in its own
-/// text those that follow a word such as `fn`.
+/// text those that follow a word such as `fn`. `name!` stands for a call.
 fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<String>) {
-    let mut declares = !definition;
+    use proc_macro2::TokenTree;
+    // Groups can be nested deeper than the call stack allows. The flag tells
+    // whether every name in the group counts.
+    let mut open = vec![(tokens.into_iter(), !definition)];
     // Depth of the `use` being read: it can rename, and hold several names.
     let mut import = None;
-    // Groups can be nested deeper than the call stack allows.
-    let mut open = vec![tokens.into_iter()];
-    while let Some(tokens) = open.last_mut() {
+    let (mut declares, mut last, mut call) = (false, None, None);
+    while let Some((tokens, all)) = open.last_mut() {
+        let all = *all;
         let token = tokens.next();
-        let mut keyword = false;
+        let before = (
+            std::mem::take(&mut declares),
+            last.take(),
+            Option::<String>::take(&mut call),
+        );
         match token {
-            Some(proc_macro2::TokenTree::Ident(id)) => {
+            Some(TokenTree::Ident(id)) => {
                 let id = name(&id);
-                keyword = matches!(
+                declares = matches!(
                     id.as_str(),
                     "fn" | "struct"
                         | "enum"
@@ -400,25 +407,30 @@ fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<Strin
                 );
                 if id == "use" {
                     import = Some(open.len());
-                } else if declares || import.is_some() {
-                    out.insert(id);
+                } else if all || before.0 || import.is_some() {
+                    out.insert(id.clone());
                 }
+                last = Some(id);
             }
-            Some(proc_macro2::TokenTree::Group(g)) => open.push(g.stream().into_iter()),
-            Some(proc_macro2::TokenTree::Punct(p)) => match p.as_char() {
+            Some(TokenTree::Punct(p)) => match p.as_char() {
                 ';' if import == Some(open.len()) => import = None,
                 '*' if import.is_some() => {
                     out.insert("*".into());
                 }
+                '!' => call = before.1,
                 _ => (),
             },
+            Some(TokenTree::Group(g)) => {
+                let given = before.2.is_some();
+                out.extend(before.2.map(|id| id + "!"));
+                open.push((g.stream().into_iter(), all || given));
+            }
             Some(_) => (),
             None => {
                 open.pop();
                 import = import.filter(|depth| *depth <= open.len());
             }
         }
-        declares = !definition || keyword;
     }
 }
 

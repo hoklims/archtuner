@@ -879,27 +879,47 @@ impl Index {
     /// A macro can declare the same name as an import. Its text tells, or the
     /// words given to it when the project does not define it.
     fn follow_macros(&mut self, facts: &Facts, aliases: &Aliases) {
-        let mut declared = Map::<&str, Set<&str>>::new();
-        for parsed in facts.values() {
-            for (id, names) in &parsed.macro_declares {
-                let names = names.iter().map(String::as_str);
-                declared.entry(id).or_default().extend(names);
-            }
+        let known: Set<&str> = facts
+            .values()
+            .flat_map(|parsed| parsed.macro_declares.keys().map(String::as_str))
+            .collect();
+        // Macros of the project called there. One more than the limit is enough.
+        let called = |words: &'_ Set<String>| -> Vec<&str> {
+            let calls = words.iter().filter_map(|word| word.strip_suffix('!'));
+            let calls = calls.filter_map(|id| known.get(id).copied());
+            calls.take(MAX_FOLLOWED + 1).collect()
+        };
+        let mut declared = Map::<&str, Vec<(&Set<String>, Vec<&str>)>>::new();
+        for (id, words) in facts.values().flat_map(|parsed| &parsed.macro_declares) {
+            declared.entry(id).or_default().push((words, called(words)));
         }
         let mut found = Vec::new();
         for (file, (_, base)) in &self.files {
             let given = &facts[file].macro_words;
-            let mut calls = Map::<&Parts, Vec<&Set<&str>>>::new();
+            let inner = called(given);
+            let mut calls = Map::<&Parts, Vec<&str>>::new();
             for (scope, id) in &facts[file].macro_calls {
-                let names = declared.get(id.as_str());
-                calls.entry(scope).or_default().extend(names);
+                calls.entry(scope).or_default().push(id);
             }
-            for (scope, macros) in calls {
+            for (scope, mut open) in calls {
                 let scope = joined(base, scope);
+                open.extend(&inner);
+                // Each macro, and the texts of all those that share its name.
+                let mut macros = Map::new();
+                while let Some(id) = open.pop().filter(|_| macros.len() <= MAX_FOLLOWED) {
+                    let Some(texts) = declared.get(id) else {
+                        continue;
+                    };
+                    if macros.insert(id, texts).is_none() {
+                        open.extend(texts.iter().flat_map(|(_, calls)| calls));
+                    }
+                }
+                let texts = macros.values().flat_map(|texts| texts.iter());
+                let texts: Vec<_> = texts.take(MAX_FOLLOWED + 1).collect();
                 let declares = |name: &str| {
-                    given.contains(name) || macros.iter().any(|names| names.contains(name))
+                    given.contains(name) || texts.iter().any(|(words, _)| words.contains(name))
                 };
-                if macros.len() > MAX_FOLLOWED || declares("*") {
+                if texts.len() > MAX_FOLLOWED || declares("*") {
                     found.push(joined(&scope, &["*".into()]));
                     continue;
                 }
