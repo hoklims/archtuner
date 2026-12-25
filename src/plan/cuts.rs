@@ -399,6 +399,53 @@ mod tests {
     }
 
     #[test]
+    fn heavy_links_stay_and_light_ones_go() {
+        // Counting links rather than uses would cut b -> c alone, with nine uses.
+        let raw = graph(&[
+            ("b", "c", 9),
+            ("c", "b", 1),
+            ("c", "d", 3),
+            ("d", "b", 3),
+            ("gen", "b", 8),
+        ]);
+        let p = compute(&raw);
+        assert_eq!(cuts(&p), ["d-b", "c-b"]);
+        follow(&raw, &p);
+        // Putting the lightest cuts back first would leave fifteen uses to rework.
+        let raw = graph(&[
+            ("gen", "b", 6),
+            ("gen", "c", 8),
+            ("gen", "d", 9),
+            ("gen", "e", 5),
+            ("b", "gen", 2),
+            ("b", "e", 5),
+            ("c", "b", 2),
+            ("c", "e", 6),
+            ("d", "c", 2),
+            ("e", "b", 7),
+            ("e", "c", 1),
+            ("e", "d", 5),
+        ]);
+        let p = compute(&raw);
+        assert_eq!(p["uses"], 12, "{p}");
+        follow(&raw, &p);
+    }
+
+    #[test]
+    fn entries_of_one_link_add_up_and_the_first_one_gives_the_place() {
+        let mut raw = graph(&[("a", "b", 2), ("a", "b", 3), ("a", "b", 4), ("b", "a", 9)]);
+        raw["graph"]["edges"][0]["kinds"]["typeOnly"] = json!(2);
+        let step = json!({"from":"a","to":"b","file":"a.rs","line":3,"uses":7,"cycle_modules":0});
+        assert_eq!(compute(&raw)["steps"], json!([step]));
+        // An entry without a count is still one use.
+        for e in raw["graph"]["edges"].as_array_mut().unwrap() {
+            e.as_object_mut().unwrap().remove("weight");
+        }
+        let p = compute(&raw);
+        assert_eq!((cuts(&p), &p["uses"]), (vec!["b-a".into()], &json!(1)));
+    }
+
+    #[test]
     fn the_best_ratio_comes_first_then_the_lightest() {
         // One use frees two modules, two uses free three, three uses free two.
         let raw = graph(&[
@@ -412,6 +459,17 @@ mod tests {
         ]);
         let p = compute(&raw);
         assert_eq!(cuts(&p), ["x-y", "c-d", "a-b"]);
+        follow(&raw, &p);
+        // One module for each use in both loops.
+        let raw = graph(&[
+            ("a", "b", 3),
+            ("b", "c", 9),
+            ("c", "a", 9),
+            ("x", "y", 2),
+            ("y", "x", 9),
+        ]);
+        let p = compute(&raw);
+        assert_eq!(cuts(&p), ["x-y", "a-b"]);
         follow(&raw, &p);
     }
 
@@ -508,6 +566,17 @@ mod tests {
             p,
             json!({"status":"too_large","links":0,"uses":0,"cycle_modules":2,"remaining":2,"steps":[]})
         );
+        // Choosing the cuts, putting them back and ordering them all count: each one
+        // takes more than the difference between these two limits.
+        let spokes: Vec<_> = (0..60).map(|i| format!("m{i:02}")).collect();
+        let spokes = spokes.iter().map(|m| &m[..]);
+        let links: Vec<_> = spokes
+            .flat_map(|m| [("hub", m, 1), (m, "hub", 1)])
+            .collect();
+        let raw = graph(&links);
+        let status = |work| plan(&raw, &uses(&raw), |_| false, work)["status"].clone();
+        assert_eq!(status(600_000), "too_large");
+        assert_eq!(status(620_000), "complete");
     }
 
     #[test]

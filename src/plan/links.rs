@@ -267,6 +267,8 @@ mod tests {
         for (kind, expected) in [
             ("split_module", Some(101)),
             ("introduce_port", Some(111)),
+            ("import_directly", Some(111)),
+            ("move_symbol", Some(111)),
             ("merge_modules", None),
         ] {
             action.kind = kind.into();

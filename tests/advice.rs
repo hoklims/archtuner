@@ -251,22 +251,37 @@ fn a_large_project_gets_its_most_useful_advice_and_the_omissions() {
 
 #[test]
 fn the_report_gives_the_whole_path_to_no_loop() {
-    // Fifteen pairs: fifteen links to cut, more than the table shows.
+    // Fifteen pairs: fifteen links to cut, more than the table shows. Each one has
+    // two uses, against three in the other direction.
     let mut project = Vec::new();
     for i in 0..15 {
-        project.push((format!("a{i:02}.ts"), format!("import './b{i:02}';\n")));
-        project.push((format!("b{i:02}.ts"), format!("import './a{i:02}';\n")));
+        let import = |to: &str, n| format!("import './{to}{i:02}';\n").repeat(n);
+        project.push((format!("a{i:02}.ts"), import("b", 3)));
+        project.push((format!("b{i:02}.ts"), import("a", 2)));
     }
     let (report, _, text) = advise(&project);
     let plan = &report["cut_plan"];
     assert_eq!(plan["status"], "complete", "{plan}");
-    assert_eq!((&plan["links"], &plan["uses"]), (&json!(15), &json!(15)));
+    assert_eq!((&plan["links"], &plan["uses"]), (&json!(15), &json!(30)));
     assert_eq!(plan["steps"][0]["file"], "b00.ts");
     assert_eq!(plan["steps"][14]["cycle_modules"], 0);
-    assert!(text.contains("Modules en cycle · 30 → 0."), "{text}");
-    assert!(text.contains("<code>b00.ts:1</code> | 1 | 28 |"), "{text}");
-    assert_eq!(text.matches("</code> | 1 | ").count(), 12, "{text}");
-    assert!(text.contains("Étapes suivantes · 3."), "{text}");
+    let first = &plan["steps"][0];
+    let (from, to) = (
+        first["from"].as_str().unwrap(),
+        first["to"].as_str().unwrap(),
+    );
+    assert!(from.starts_with("b00") && to.starts_with("a00"), "{plan}");
+    for line in [
+        "\nLiens à couper · 15. Usages à reprendre · 30 (minimum observé). Modules en cycle · 30 → 0.\n",
+        &format!(
+            "\n| 1 | <code>{from}</code> → <code>{to}</code> | <code>b00.ts:1</code> | 2 | 28 |\n"
+        ),
+        "ne garantit pas que ce chemin soit le plus court. Un usage n’est pas une durée.\n",
+        "\nÉtapes suivantes · 3. Elles figurent dans `decision.json`, sous `recommendations.cut_plan`.\n",
+    ] {
+        assert!(text.contains(line), "{line}{text}");
+    }
+    assert_eq!(text.matches("</code> | 2 | ").count(), 12, "{text}");
 
     // Two generated files tied together: the report says that it cannot finish.
     project.extend(owned(&[
@@ -281,7 +296,7 @@ fn the_report_gives_the_whole_path_to_no_loop() {
         (&json!(15), &json!(2))
     );
     assert!(
-        text.contains("**Impossible d’aller jusqu’au bout.** 2 modules"),
+        text.contains("**Impossible d’aller jusqu’au bout.** 2 modules restent en cycle · leurs boucles passent par des fichiers produits automatiquement"),
         "{text}"
     );
 
@@ -558,25 +573,38 @@ fn cuts(report: &Value) -> Vec<String> {
     options.iter().map(links).collect()
 }
 
-/// A map with these links, where many modules reach many others through `ab`:
-/// the default costs give this cut the best gain.
-fn weighted(links: &[(&str, &str, u64)]) -> Value {
-    let others = names("m", 40);
-    let (users, used) = others.split_at(35);
-    let mut raw = dense(&others, "ts");
-    let mut links = links.to_vec();
-    let ids: BTreeSet<_> = links.iter().map(|(a, ..)| *a).collect();
-    for id in ids {
-        let modules = raw["graph"]["modules"].as_array_mut().unwrap();
-        modules.push(json!({"id":id}));
-        raw["graph"]["fileModules"][format!("src/{id}.ts")] = json!(id);
-    }
-    links.extend(users.iter().map(|m| (m.as_str(), "a", 1)));
-    links.extend(used.iter().map(|m| ("b", m.as_str(), 1)));
+/// A map with these links.
+fn linked(links: &[(&str, &str, u64)]) -> Value {
+    let ids: BTreeSet<_> = links.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+    let ids: Vec<_> = ids.into_iter().map(String::from).collect();
+    let mut raw = dense(&ids, "ts");
     let edges = links.iter();
     let edges = edges.map(|(a, b, n)| json!({"from":a,"to":b,"weight":n,"kinds":{"import":n}}));
     raw["graph"]["edges"] = edges.collect();
     raw
+}
+/// The same, where many modules reach many others through `ab`: the default
+/// costs give this cut the best gain.
+fn weighted(links: &[(&str, &str, u64)]) -> Value {
+    let others = names("m", 40);
+    let (users, used) = others.split_at(35);
+    let mut links = links.to_vec();
+    links.extend(users.iter().map(|m| (m.as_str(), "a", 1)));
+    links.extend(used.iter().map(|m| ("b", m.as_str(), 1)));
+    linked(&links)
+}
+/// A cheap cut that someone wrote.
+fn by_hand(from: &str, to: &str) -> arch_engine::model::Action {
+    arch_engine::model::Action {
+        id: "by_hand".into(),
+        kind: "introduce_port".into(),
+        subject: to.into(),
+        targets: vec![from.into(), to.into()],
+        files: vec![format!("src/{from}.ts")],
+        remove_edges: vec![(from.into(), to.into())],
+        cost_min: 1,
+        ..Default::default()
+    }
 }
 /// One cut at a time.
 fn ports_only() -> Config {
@@ -609,23 +637,16 @@ fn cuts_that_free_as_many_modules_start_with_the_fewest_uses() {
     let mut renamed = c.clone();
     renamed.f.forecast_id = "ours".into();
     assert_eq!(cuts(&advice(&renamed)), ["dc", "cd", "ab"]);
+    assert_eq!(advice(&renamed)["by_uses"], true);
 
     // Costs stated for the project decide alone.
     let mut stated = c.clone();
     stated.f.per_cycle_min += 1;
     assert_eq!(cuts(&advice(&stated)), ["ab", "cd", "dc"]);
+    assert_eq!(advice(&stated)["by_uses"], false);
 
     // A step written by hand keeps its cost and its place.
-    c.cat.actions.push(arch_engine::model::Action {
-        id: "by_hand".into(),
-        kind: "introduce_port".into(),
-        subject: "b".into(),
-        targets: vec!["a".into(), "b".into()],
-        files: vec!["src/a.ts".into()],
-        remove_edges: vec![("a".into(), "b".into())],
-        cost_min: 1,
-        ..Default::default()
-    });
+    c.cat.actions.push(by_hand("a", "b"));
     let report = advice(&c);
     assert_eq!(report["options"][0]["actions"][0]["id"], "by_hand");
     assert_eq!(report["options"][0]["actions"][0]["cost_min"], 1);
@@ -644,6 +665,68 @@ fn equal_uses_leave_the_order_to_gain() {
     assert_eq!(cuts(report), ["ab", "cd", "de"]);
     assert_eq!(left, [3, 2, 2]);
     assert_eq!(report["options"][0]["selected"], true);
+    assert_eq!(report["by_uses"], false);
+}
+
+#[test]
+fn a_lighter_plan_comes_first_even_if_the_search_only_kept_its_equal() {
+    // Two loops of six modules: any plan that opens both has the same gain, and
+    // the search keeps the first one by name.
+    let (a, b) = (names("a", 6), names("b", 6));
+    let mut links = Vec::new();
+    for ids in [&a, &b] {
+        for (i, id) in ids.iter().enumerate() {
+            let uses = if i < 5 { 50 } else { 1 };
+            links.push((&id[..], &ids[(i + 1) % 6][..], uses));
+        }
+    }
+    let c = Config::load(None, None, None).unwrap();
+    let r = plan::compute(&c, &linked(&links), 10, "maintenance", 500, true).unwrap();
+    let report = &r["recommendations"];
+    assert_eq!(report["stop"], "EXHAUSTED");
+    assert_eq!(cuts(report), ["a05a00+b05b00", "b05b00", "a00a01+b00b01"]);
+    let options = &report["options"];
+    assert_eq!(options[2]["selected"], true);
+    assert_eq!(
+        options[0]["plan"]["net_milli_min"],
+        options[2]["plan"]["net_milli_min"]
+    );
+}
+
+#[test]
+fn every_step_of_a_plan_counts_when_uses_do_not_settle_the_order() {
+    // Two pairs. In each one, `x` needs `y`: moved, it would import `y` again.
+    let dir = tempdir().unwrap();
+    for (a, b) in [("a", "b"), ("c", "d")] {
+        let user =
+            format!("import {{ x }} from './{b}';\nexport const y = 1;\nexport const z = x;\n");
+        let used = format!("import {{ y }} from './{a}';\nexport const x = () => y;\n");
+        fs::write(dir.path().join(format!("{a}.ts")), user).unwrap();
+        fs::write(dir.path().join(format!("{b}.ts")), used).unwrap();
+    }
+    let raw = arch_capture::capture(dir.path()).unwrap();
+    let mut c = ports_only();
+    c.p.depth = 2;
+    c.cat.discovery_cost_min = 1;
+    let r = plan::compute(&c, &raw, 10, "maintenance", 500, true).unwrap();
+    let option = &r["recommendations"]["options"][0];
+    assert_eq!(option["plan"]["cycle_modules"], 0, "{option}");
+    assert_eq!(option["steps"].as_array().unwrap().len(), 2);
+    assert!(!option.to_string().contains("may_loop"), "{option}");
+}
+
+#[test]
+fn a_path_too_long_to_compute_is_never_shown_as_complete() {
+    let mut c = Config::load(None, None, None).unwrap();
+    c.cat.discover = false;
+    let raw = dense(&names("m", 80), "ts");
+    let r = plan::compute(&c, &raw, 10, "maintenance", 1, true).unwrap();
+    let plan = &r["recommendations"]["cut_plan"];
+    assert_eq!(plan["status"], "too_large");
+    assert_eq!(
+        (&plan["remaining"], &plan["steps"]),
+        (&json!(80), &json!([]))
+    );
 }
 
 #[test]
@@ -659,6 +742,57 @@ fn a_light_cut_is_proposed_even_when_the_catalogue_overflows() {
     let report = &r["recommendations"];
     assert_eq!(report["omitted_links"], 552 - 512);
     assert_eq!(cuts(report)[0], "m23m22");
+
+    // Costs stated for the project decide alone: uses do not even choose the
+    // links to examine.
+    let mut stated = ports_only();
+    stated.f.per_cycle_min += 1;
+    let catalogue = |raw: &Value| {
+        let r = plan::compute(&stated, raw, 10, "maintenance", 1, true).unwrap();
+        r["proof"]["catalogue"].clone()
+    };
+    let light = catalogue(&raw);
+    for edge in raw["graph"]["edges"].as_array_mut().unwrap() {
+        edge["weight"] = json!(2);
+    }
+    assert_eq!(light, catalogue(&raw));
+}
+
+#[test]
+fn a_light_cut_is_examined_first_when_the_search_is_too_short() {
+    // 90 links for 4 states, and the lightest comes last by name.
+    let mut raw = dense(&names("m", 10), "ts");
+    let edges = raw["graph"]["edges"].as_array_mut().unwrap();
+    for edge in edges.iter_mut() {
+        edge["weight"] = json!(2);
+    }
+    edges.last_mut().unwrap()["weight"] = json!(1);
+    let mut c = ports_only();
+    let compute = |c: &Config, raw: &Value, budget| {
+        plan::compute(c, raw, 10, "maintenance", budget, true).unwrap()["recommendations"].clone()
+    };
+    let advice = |c: &Config, budget| compute(c, &raw, budget);
+    let report = advice(&c, 4);
+    assert_eq!(
+        (&report["omitted_links"], &report["limit"]),
+        (&json!(0), &json!(4))
+    );
+    assert_eq!(cuts(&report)[0], "m09m08");
+    // One state for the current structure and one for each link are enough.
+    assert_eq!(cuts(&advice(&c, 91))[0], "m09m08");
+    // Costs stated for the project keep the order of names, whatever a cut frees.
+    let mut stated = c.clone();
+    stated.f.per_cycle_min += 1;
+    let ring = [("c", "d", 1), ("d", "e", 1), ("e", "c", 1)];
+    let ring = linked(&[&[("a", "b", 1), ("b", "a", 1)], &ring[..]].concat());
+    assert_eq!(cuts(&compute(&c, &ring, 2)), ["cd"]);
+    assert_eq!(cuts(&compute(&stated, &ring, 2)), ["ab"]);
+    // A step written by hand takes one more state, and is still examined first.
+    c.cat.actions.push(by_hand("m00", "m01"));
+    let report = advice(&c, 91);
+    assert_eq!(report["options"][0]["actions"][0]["id"], "by_hand");
+    assert_eq!(cuts(&report)[1], "m09m08");
+    assert_eq!(advice(&c, 2)["options"][0]["actions"][0]["id"], "by_hand");
 }
 
 #[test]
@@ -681,8 +815,10 @@ fn a_cut_gives_its_uses_and_a_merge_has_none() {
             (port, Some(&json!(3)))
         ]
     );
-    for n in [1, 3] {
-        let line = format!("  - Usages à reprendre · {n} (minimum observé).\n");
+    for (n, file) in [(1, "b.ts"), (3, "a.ts")] {
+        let line = format!(
+            "  - Usages à reprendre · {n} (minimum observé).\n  - Premier endroit · <code>{file}:1</code> → "
+        );
         assert_eq!(text.matches(&line).count(), 1, "{text}");
     }
 }
@@ -719,6 +855,18 @@ pub struct Local;
 pub fn run(m: &Map<u8, Set<u8>>) { read::all(m) }
 ";
 
+/// The option that only imports elements at their source, shown after the cut of
+/// the other link, which has a single use.
+fn direct(report: &Value) -> &Value {
+    let options = report["options"].as_array().unwrap();
+    assert_eq!(options[0]["steps"][0]["uses"], 1, "{report}");
+    assert_eq!(
+        options[0]["actions"][0]["remove_edges"],
+        json!([["lib", "read"]])
+    );
+    &options[1]
+}
+
 /// What the advice says of the link from `read` to `lib`.
 fn crossing(report: &Value) -> Value {
     let options = report["options"].as_array().unwrap();
@@ -735,7 +883,7 @@ pub fn all(_: &Map<u8, Set<u8>>) { Map::<u8, u8>::new(); }
 ";
     let project = [CRATE, ("src/lib.rs", PASSING_ON), ("src/read.rs", read)];
     let (report, graph, text) = advise(&owned(&project));
-    let option = &report["options"][0];
+    let option = direct(&report);
     let action = &option["actions"][0];
     assert_eq!(action["kind"], "import_directly", "{report}");
     assert_eq!(files(action), ["src/read.rs"]);
@@ -910,7 +1058,8 @@ fn an_older_policy_and_long_lists_stay_readable() {
         report["recommendations"].clone()
     };
     let report = advice(&c);
-    let (action, step) = (actions(&report)[0], &report["options"][0]["steps"][0]);
+    let option = direct(&report);
+    let (action, step) = (&option["actions"][0], &option["steps"][0]);
     assert_eq!(action["kind"], "import_directly");
     assert_eq!(step["projection"]["count"], 45);
     assert_eq!(step["projection"]["elements"].as_array().unwrap().len(), 40);

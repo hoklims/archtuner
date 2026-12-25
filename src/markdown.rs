@@ -320,12 +320,8 @@ pub(crate) fn recommendations(report: &J) -> String {
     .unwrap();
     // Nobody stated how often this project changes: show no time.
     let assumed = r["default_forecast"] == true;
-    let looped = keep["cycle_modules"] != 0;
     if assumed {
         out.push_str("Le choix et l’ordre des options reposent sur des hypothèses par défaut, qui ne viennent pas de ce projet. Aucun temps n’est donc affiché. Pour estimer des gains, indiquer la fréquence des changements et leur coût dans un fichier passé avec `--forecast`, sous un nouveau `forecast_id`.\n\n");
-        if looped {
-            out.push_str("Exception · parmi les coupes découvertes qui laissent autant de modules en cycle, celle qui a le moins d’usages observés dans le code passe devant, même si le calcul en retient une autre.\n\n");
-        }
     } else {
         write!(
             out,
@@ -342,6 +338,9 @@ pub(crate) fn recommendations(report: &J) -> String {
         code(r["stop"].as_str().unwrap())
     )
     .unwrap();
+    if r["by_uses"] == true {
+        out.push_str("Ordre des options · le gain calculé décide, avec une exception. Parmi les coupes découvertes et évaluées qui laissent autant de modules en cycle, celle qui a le moins d’usages observés dans le code passe devant, même si le calcul en retient une autre.\n\n");
+    }
     if r["omitted_extractions"] != 0 {
         writeln!(out,"Le plafond du catalogue écarte {} extractions. Le résultat ne couvre que les actions retenues.\n",r["omitted_extractions"]).unwrap();
     }
@@ -420,13 +419,13 @@ pub(crate) fn recommendations(report: &J) -> String {
             projection(&mut out, &step["projection"]);
             // Reports stored by an earlier version lack this field. Without a loop,
             // no link has to go.
-            if let Some(n) = step["uses"].as_u64().filter(|_| looped) {
+            if let Some(n) = step["uses"].as_u64().filter(|_| keep["cycle_modules"] != 0) {
                 writeln!(out, "  - Usages à reprendre · {n} (minimum observé).").unwrap();
             }
             for loc in step["locations"].as_array().unwrap().iter().take(6) {
                 writeln!(
                     out,
-                    "  - {} → {}",
+                    "  - Premier endroit · {} → {}",
                     code(&format!(
                         "{}:{}",
                         loc["file"].as_str().unwrap(),
@@ -542,7 +541,9 @@ mod tests {
         };
         let (none, text) = report(json!([{"from":"a","to":"b"}]));
         assert!(
-            none && !text.contains("Usages à reprendre") && !text.contains("zéro boucle"),
+            none && !text.contains("Usages à reprendre")
+                && !text.contains("usages observés")
+                && !text.contains("zéro boucle"),
             "{text}"
         );
         let (none, text) = report(json!([{"from":"a","to":"b"},{"from":"b","to":"a"}]));
@@ -550,5 +551,29 @@ mod tests {
             !none && text.contains("Usages à reprendre") && text.contains("zéro boucle"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_report_explains_an_order_that_follows_uses() {
+        let mut c = Config::load(None, None, None).unwrap();
+        c.p.operators = vec!["introduce_port".into()];
+        let report = |c: &Config, weight: u64| {
+            let raw = json!({"graph":{"modules":[{"id":"a"},{"id":"b"}],
+                "edges":[{"from":"a","to":"b","weight":weight},{"from":"b","to":"a","weight":1}],
+                "fileModules":{"src/a.rs":"a","src/b.rs":"b"}},"files":{},
+                "coverage":{"complete":true,"imports_complete":true}});
+            recommendations(&plan::compute(c, &raw, 10, "maintenance", 500, true).unwrap())
+        };
+        let explained = |text: &str| text.contains("le moins d’usages observés");
+        let text = report(&c, 9);
+        assert!(explained(&text) && !text.contains("Horizon de"), "{text}");
+        // Uses change nothing here.
+        assert!(!explained(&report(&c, 1)));
+        // The same values under another name give times and the same order.
+        c.f.forecast_id = "ours".into();
+        let text = report(&c, 9);
+        assert!(explained(&text) && text.contains("Horizon de"), "{text}");
+        c.f.per_cycle_min += 1;
+        assert!(!explained(&report(&c, 9)));
     }
 }
