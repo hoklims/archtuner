@@ -3691,6 +3691,12 @@ fn names_passed_on_from_outside_keep_their_source() {
             "use super::Deep; pub fn f(_: Deep<u8, u8>) {}",
             json!({"imports":1,"paths":0,"names":{"Deep":map}}),
         ),
+        // Only a wildcard gives the name.
+        (
+            "mod a; mod b; pub use b::*;",
+            "use super::Map; pub fn f(_: Map<u8, u8>) {}",
+            json!({"imports":1,"paths":0,"names":{"Map":map}}),
+        ),
         // A wildcard and a macro that leave this name alone.
         (
             "mod a; mod b; mod c { pub struct Other; } pub use c::*; use b::Map; macro_rules! make { () => { Map::new() } } make!(); thread_local! { static T: u8 = 0; }",
