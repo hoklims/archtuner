@@ -287,6 +287,12 @@ pub(super) fn crossing(raw: &J, earlier: &[&Action], action: &Action, after: &Gr
     J::Array(links)
 }
 
+/// Whether a name behind these links would close a loop again.
+pub(super) fn risky(links: &J) -> bool {
+    let mut elements = list(links).iter().flat_map(|link| list(&link["elements"]));
+    elements.any(|e| e["status"] == "may_loop")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
