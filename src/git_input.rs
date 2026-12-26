@@ -183,10 +183,16 @@ fn input(path: &str) -> bool {
         || portable::accepts_path(path)
 }
 
-/// Settings, at the top of the repository or in the folder of `--root`.
+/// The rest of a path in the folder of `--root`. The case can differ between the disk
+/// and Git, on a system that ignores it.
+fn inside<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    let (start, rest) = path.split_at_checked(folder.len())?;
+    (start.to_lowercase() == folder.to_lowercase()).then_some(rest)
+}
+
+/// Settings of the folder of `--root`.
 fn settings(path: &str, folder: &str) -> bool {
-    let path = path.strip_prefix(folder).unwrap_or(path);
-    SETTINGS.contains(&path)
+    inside(path, folder).is_some_and(|path| SETTINGS.contains(&path))
 }
 
 pub(crate) const SETTINGS: [&str; 3] = [
@@ -202,22 +208,9 @@ pub(crate) fn folder(root: &Path) -> R<String> {
     Ok(folder.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-/// Whether this version records the file. Without a commit, read the index.
-pub(crate) fn holds(repo: &Path, sha: Option<&str>, path: &str) -> R<bool> {
-    let mut cmd = match sha {
-        Some(_) => git(repo),
-        None => apart(repo),
-    };
-    match sha {
-        Some(sha) => cmd.args(["ls-tree", "-z", "--name-only", "--full-tree", oid(sha)?]),
-        None => cmd.args(["ls-files", "-z"]),
-    };
-    let found = read(cmd.args(["--", path]), "cannot list Git tree")?;
-    Ok(!found.is_empty())
-}
-
-fn reject_symlink(path: &str) -> bool {
-    path == ".archtuner" || path.starts_with(".archtuner/") || input(path)
+fn reject_symlink(path: &str, folder: &str) -> bool {
+    let own = |path: &str| path == ".archtuner" || path.starts_with(".archtuner/");
+    own(path) || inside(path, folder).is_some_and(own) || input(path)
 }
 
 #[derive(Default)]
@@ -296,7 +289,7 @@ fn entries<'a>(tree: &'a str, folder: &str) -> R<TreeEntries<'a>> {
                 oid(id.ok_or("expected Git blob")?)?
             }
             Some(("120000", _)) => {
-                if reject_symlink(path) || settings(path, folder) {
+                if reject_symlink(path, folder) {
                     return Err(format!("Git symlink not supported: {path}"));
                 }
                 parsed.skipped_symlinks += 1;
@@ -422,9 +415,9 @@ fn feed(command: &mut Command, paths: &[String], failure: &str) -> R<()> {
 }
 
 /// Give new paths the case of the folders that Git knows, like `git add`.
-fn known_case(paths: &mut [String], index: &str) {
+fn known_case<'a>(paths: &mut [String], index: impl Iterator<Item = &'a str>) {
     let mut folders = BTreeMap::new();
-    for path in index.split_terminator('\0') {
+    for path in index {
         for (at, _) in path.match_indices('/') {
             folders
                 .entry(path[..at].to_lowercase())
@@ -531,10 +524,15 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
     // Another repository inside this one ends with `/`.
     let new = new.split_terminator('\0').filter(|p| !p.ends_with('/'));
     let mut new: Vec<_> = new.map(str::to_owned).collect();
+    let changed: Vec<_> = changed.split_terminator('\0').collect();
     if own.get("core.ignorecase") == Some(&"true") && !new.is_empty() {
-        known_case(&mut new, &list(&["--cached"])?);
+        let gone = changed.iter().filter(|p| !top.join(p).exists());
+        let gone: BTreeSet<_> = gone.collect();
+        let index = list(&["--cached"])?;
+        let index = index.split_terminator('\0').filter(|p| !gone.contains(p));
+        known_case(&mut new, index);
     }
-    let changed = changed.split_terminator('\0').map(str::to_owned);
+    let changed = changed.into_iter().map(str::to_owned);
     let changed: Vec<_> = changed.chain(new).collect();
     // Git updates the date of an object that it would write again.
     fs::remove_file(&objects).map_err(io)?;
@@ -545,6 +543,7 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
     Ok(Worktree { repo, head, top })
 }
 
+/// The inputs of one version. Its settings are those that it records.
 pub(crate) struct Materialized {
     pub(crate) dir: TempDir,
     pub(crate) skipped_symlinks: usize,
@@ -649,7 +648,7 @@ pub(crate) fn changes(repo: &Path, base: &str, head: Option<&str>) -> R<Vec<Chan
             (None, true) => continue,
             (None, false) if old.is_some() => ("A", None, path),
             (None, false) if matches!(status, "A" | "D" | "M") => (status, None, path),
-            (None, false) if status == "T" && !reject_symlink(path) => continue,
+            (None, false) if status == "T" && !reject_symlink(path, "") => continue,
             _ => return Err(format!("unsupported Git change {status}: {path}")),
         };
         if entries == MAX_FILES {

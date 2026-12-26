@@ -66,7 +66,13 @@ fn diff(service: &Service, base: &str) -> R<J> {
     }
     let pair = input::inputs("pr", &Args(flags), None)?;
     let result = delta::compare(&pair)?;
-    Ok(answer(&result, broken_rules(&pair.head, &result)))
+    let mut answer = answer(&result, broken_rules(&pair.head, &result));
+    if let Some(path) = &pair.unused {
+        let summary = answer["summary"].as_str().unwrap_or_default();
+        let more = "is not used: the settings at the top of the repository come first.";
+        answer["summary"] = json!(format!("{summary} {path} {more}"));
+    }
+    Ok(answer)
 }
 
 /// The new failures, with the new link that breaks the rule when there is one.
@@ -218,6 +224,7 @@ fn doubts(v: &J) -> Vec<J> {
     // Always true for some projects, so only when nothing says more.
     if out.is_empty() && reasons.clone().any(|r| r == imports) {
         let some = match v["head"]["unresolved_imports"].as_u64() {
+            Some(1) => "One import of this project cannot be resolved".into(),
             Some(n) if n > 0 => format!("{n} imports of this project cannot be resolved"),
             _ => "Some links of this project cannot be read".into(),
         };

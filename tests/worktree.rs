@@ -753,7 +753,7 @@ fn a_folder_with_its_own_settings_cannot_hide_a_change() {
     assert_eq!(v["status"], "indeterminate");
     let message = v["doubts"][0]["message"].as_str().unwrap();
     assert!(message.contains("different policies"), "{message}");
-    // Those at the top of the repository come first.
+    // Those at the top of the repository come first, and the agent is told.
     let (dir, _) = repo(&files);
     let root = dir.path();
     let top = with_ids(root, &policy(), "pkg/b.ts", "pkg/c.ts");
@@ -761,7 +761,10 @@ fn a_folder_with_its_own_settings_cannot_hide_a_change() {
     commit(root);
     let breaks = "import './c';\n";
     write(root, &[("pkg/b.ts", breaks)]);
-    assert_eq!(ask_in_folder(root, "pkg")["status"], "regression");
+    let v = ask_in_folder(root, "pkg");
+    assert_eq!(v["status"], "regression");
+    let summary = v["summary"].as_str().unwrap();
+    assert!(summary.contains("pkg/.archtuner is not used"), "{summary}");
     // Emptied, removed from Git and ignored, they still differ from the base.
     write(root, &[files[1]]);
     commit(root);
@@ -777,6 +780,59 @@ fn a_folder_with_its_own_settings_cannot_hide_a_change() {
     );
     let v = &ask_with(root, &[], "HEAD")["data"];
     assert_eq!(v["status"], "indeterminate");
+    // They still come first when Git never recorded them.
+    let (dir, _) = repo(&files);
+    let root = dir.path();
+    write(root, &[(own, default), ignore]);
+    commit(root);
+    write(
+        root,
+        &[(".archtuner/policy.json", &top), ("pkg/b.ts", breaks)],
+    );
+    for folder in [root.to_owned(), root.join("pkg")] {
+        let v = &ask_with(&folder, &[], "HEAD")["data"];
+        assert_eq!(v["status"], "regression", "{folder:?}");
+    }
+}
+
+/// An agent that leaves a file out in the settings of this folder.
+#[track_caller]
+fn excluded_in(recorded: &str, on_disk: &str) {
+    let default = include_str!("../examples/default-policy.json");
+    let in_folder = |name: &str| format!("{recorded}/{name}");
+    let paths = ["a.ts", "b.ts", ".archtuner/policy.json"].map(in_folder);
+    let (dir, _) = repo(&[(&paths[0], A), (&paths[1], B), (&paths[2], default)]);
+    let root = dir.path();
+    if recorded != on_disk {
+        fs::rename(root.join(recorded), root.join("other")).unwrap();
+        fs::rename(root.join("other"), root.join(on_disk)).unwrap();
+    }
+    let mut policy: Value = serde_json::from_str(default).unwrap();
+    policy["exclude_paths"] = json!([paths[1]]);
+    write(root, &[(&paths[1], LOOP), (&paths[2], &policy.to_string())]);
+    let v = &ask_with(&root.join(on_disk), &[], "HEAD")["data"];
+    assert_eq!(v["status"], "indeterminate", "{v}");
+}
+
+#[test]
+fn the_name_of_a_folder_does_not_hide_its_settings() {
+    excluded_in("pkg", "pkg");
+    excluded_in("p[k]g", "p[k]g");
+    #[cfg(any(windows, target_os = "macos"))]
+    excluded_in("Pkg", "pkg");
+    // Nor can a link, which is refused like those at the top.
+    let (dir, base) = repo(&[("pkg/a.ts", A), ("pkg/b.ts", B), ("other.json", "{}\n")]);
+    let root = dir.path();
+    let link = git(root, &["hash-object", "-w", "other.json"]);
+    for path in ["pkg/.archtuner", "pkg/.archtuner/policy.json"] {
+        let entry = format!("120000,{link},{path}");
+        git(root, &["reset", "-q", "--mixed", &base]);
+        git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(root, &["commit", "-qm", "link"]);
+        let output = run(&root.join("pkg"), &["diff", &base, "HEAD"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("symlink not supported"), "{path}: {error}");
+    }
 }
 
 #[test]
