@@ -176,7 +176,9 @@ fn statements<'a>(v: &[Token<'a>]) -> Vec<Statement<'a>> {
             let rest =
                 matches!(t.word(), "else" | "catch" | "finally") || t.word() == "while" && doing;
             if i > current.from && !decorated && !rest {
-                if starts(v, current.from, i) {
+                // Behind a doubt, a bracket may go on with that other statement.
+                let bracket = current.doubt.is_some() && matches!(t.word(), "(" | "[");
+                if !bracket && starts(v, current.from, i) {
                     current.to = i;
                     list.push(std::mem::take(&mut current));
                     current.from = i;
@@ -186,7 +188,7 @@ fn statements<'a>(v: &[Token<'a>]) -> Vec<Statement<'a>> {
                 }
             }
             decorated = (decorated || t.word() == "@") && t.word() != "class";
-            doing |= t.word() == "do";
+            doing |= t.word() == "do" && (i == 0 || word(v, i - 1) != ".");
         }
         match t.word() {
             "(" | "[" | "{" => depth += 1,

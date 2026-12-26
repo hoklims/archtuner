@@ -315,7 +315,8 @@ impl<'a> Scan<'a> {
                 let word = self.word();
                 let done = last == "." || word == "const" && last == "as";
                 // `1.` is a number.
-                let digits = word.bytes().all(|b| b.is_ascii_digit()) && !last.ends_with('.');
+                let digits = word.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+                let digits = digits && c.is_ascii_digit() && !last.ends_with('.');
                 let dot = digits && self.rest()[word.len()..].starts_with('.');
                 self.push(word.len() + usize::from(dot), done || !opens(word));
             }
