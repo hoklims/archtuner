@@ -4,10 +4,9 @@
 use super::{
     extract::{imports, may_hold_elements, overlooked, Import},
     js_config::{JsResolver, Settings},
-    lex::{language, Lang},
-    paths::{dir, join},
+    lex::{language, script, Lang},
+    paths::{dir, join, skip},
     resolve::Index,
-    script, skip,
 };
 use crate::fingerprint::digest;
 use serde_json::{json, Value};
@@ -18,7 +17,7 @@ pub(super) const MAX_UNKNOWN: usize = 1_000;
 
 type Sources = Map<String, (Lang, String)>;
 
-/// Files that hold no code, such as styles or images.
+/// Files that hold no code, such as styles, images or data.
 pub(super) fn asset(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
     let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
@@ -30,7 +29,10 @@ pub(super) fn asset(path: &str) -> bool {
         "gif" | "webp" | "avif" | "ico" | "woff" | "woff2" | "ttf" | "otf"
     ) || matches!(
         ext,
-        "mp3" | "mp4" | "webm" | "wav" | "txt" | "md" | "html" | "wasm"
+        "mp3" | "mp4" | "webm" | "wav" | "txt" | "md" | "html" | "wasm" | "pdf"
+    ) || matches!(
+        ext,
+        "yml" | "yaml" | "toml" | "xml" | "csv" | "sql" | "graphql" | "gql" | "sh" | "lock"
     )
 }
 

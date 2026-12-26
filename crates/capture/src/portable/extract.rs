@@ -145,6 +145,20 @@ fn javascript(v: &[Token], lang: Lang, out: &mut Vec<Import>) {
     }
 }
 
+/// Whether this key gives its value to a name, as in `{ require: load } = module`.
+fn renamed(v: &[Token], i: usize) -> bool {
+    let mut depth = 0usize;
+    for j in i + 1..v.len().min(i + 64) {
+        match word(v, j) {
+            "{" | "(" | "[" => depth += 1,
+            "}" if depth == 0 => return word(v, j + 1) == "=",
+            "}" | ")" | "]" => depth = depth.saturating_sub(1),
+            _ => (),
+        }
+    }
+    false
+}
+
 /// Whether `require` loads nothing here, or `javascript` reads what it loads.
 fn known_require(v: &[Token], i: usize) -> bool {
     let (before, next) = (earlier(v, i, 1), word(v, i + 1));
@@ -160,9 +174,11 @@ fn known_require(v: &[Token], i: usize) -> bool {
     let variable = matches!(before, "const" | "let" | "var");
     match next {
         "(" => true,
-        "." => matches!(word(v, i + 2), "resolve" | "main" | "cache" | "extensions"),
+        "." if word(v, i + 2) == "extensions" => word(v, i + 3) != "[" || word(v, i + 6) != "(",
+        "." => matches!(word(v, i + 2), "resolve" | "main" | "cache"),
         "=" if word(v, i + 2) != "=" => variable || before == ",",
         // A key or a type, unlike `x ? require : y`.
+        ":" if renamed(v, i) => false,
         ":" | "?" if next == ":" || word(v, i + 2) == ":" => {
             let above = i > 0 && v[i - 1].line < v[i].line;
             variable
@@ -233,6 +249,10 @@ fn unnamed(v: &[Token], out: &mut Vec<Import>) {
             "require" => known_require(v, i),
             "createRequire" => known_create_require(v, i),
             "import" if next(1) == "." && !member(v, i) => next(2) == "meta" && known_meta(v, i),
+            // `System.import("./a")`
+            "import" => !member(v, i) || before(2) != "System",
+            "module" => next(1) != "[" || literal(v, i + 2) != Some("require"),
+            "_load" => !member(v, i) || !matches!(before(2), "Module" | "module" | "constructor"),
             // `define(["./a"], f)`, `define("name", ["./a"], f)`
             "define" if next(1) == "(" && !member(v, i) => {
                 let list = i + if next(3) == "," { 4 } else { 2 };

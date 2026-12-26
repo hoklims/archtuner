@@ -3,7 +3,7 @@
 //! Never executes code or reads outside the inventoried tree.
 
 use super::lex::Lang;
-use super::paths::{dir, join};
+use super::paths::{dir, join, skip};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -112,6 +112,8 @@ struct PackageInfo {
     types: Option<String>,
     /// Replaces the entry, or some files and packages, in a browser.
     browser: Option<Value>,
+    /// The same for React Native.
+    native: Option<Value>,
     /// Packages it installs from a registry.
     dependencies: Set<String>,
     in_workspace: bool,
@@ -221,7 +223,7 @@ impl<'a> Settings<'a> {
             if above(path) || manifest["name"] == package {
                 let entry = ["name", "exports", "imports", "main", "module", "types"]
                     .iter()
-                    .chain(&["typings", "browser", "workspaces"])
+                    .chain(&["typings", "browser", "react-native", "workspaces"])
                     .map(|key| &manifest[key])
                     .chain(DEPENDENCIES.iter().map(|key| &manifest[key][package]));
                 seen.insert(*path, entry.cloned().collect());
@@ -763,7 +765,7 @@ fn builtin(name: &str) -> bool {
 /// Whether a package of this name is likely in a folder that is never read,
 /// such as `keys`. `dotenv` is a common package of the registry.
 fn unread_folder(name: &str) -> bool {
-    !name.starts_with("dotenv") && !name.contains('/') && super::skip(&name.to_ascii_lowercase())
+    !name.starts_with("dotenv") && !name.contains('/') && skip(&name.to_ascii_lowercase())
 }
 
 fn is_tsconfig(path: &str) -> bool {
@@ -836,6 +838,7 @@ impl JsResolver {
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
                     browser: val.get("browser").cloned(),
+                    native: val.get("react-native").cloned(),
                     dependencies: installed(&val).map(|(n, _)| n.to_owned()).collect(),
                     in_workspace: false,
                 });
@@ -943,14 +946,17 @@ impl JsResolver {
             let _ = self.find(file, spec, import_kind, true, sources, &mut found);
         }
         let stem = target.rsplit_once('.').map_or(target, |(stem, _)| stem);
-        let beside = format!("{stem}.");
-        for (name, _) in sources.range(beside.clone()..) {
-            let Some(rest) = name.strip_prefix(&beside) else {
-                break;
-            };
-            let (platform, ext) = rest.split_once('.').unwrap_or((rest, ""));
-            if PLATFORMS.contains(&platform) && SOURCE_EXTENSIONS.contains(&ext) {
-                found.insert(name.as_str());
+        // `b.ios.ts` also comes before `b/index.ts`.
+        for stem in [stem].into_iter().chain(stem.strip_suffix("/index")) {
+            let beside = format!("{stem}.");
+            for (name, _) in sources.range(beside.clone()..) {
+                let Some(rest) = name.strip_prefix(&beside) else {
+                    break;
+                };
+                let (platform, ext) = rest.split_once('.').unwrap_or((rest, ""));
+                if PLATFORMS.contains(&platform) && SOURCE_EXTENSIONS.contains(&ext) {
+                    found.insert(name.as_str());
+                }
             }
         }
         let guessed = Cell::new(false);
@@ -975,8 +981,8 @@ impl JsResolver {
             self.resolve_entry(request, pkg, sources, &mut found);
         }
         if let Some(pkg) = self.nearest_package(target) {
-            let map = pkg.browser.as_ref().and_then(Value::as_object);
-            for (from, to) in map.into_iter().flatten() {
+            let maps = [&pkg.browser, &pkg.native].into_iter().flatten();
+            for (from, to) in maps.filter_map(Value::as_object).flatten() {
                 let from = self.pkg_targets(request, pkg, from, sources);
                 if let Some(to) = to.as_str().filter(|_| from.contains(target)) {
                     found.extend(self.pkg_targets(request, pkg, to, sources));
@@ -1112,8 +1118,10 @@ impl JsResolver {
 
     /// Whether a manifest puts a file of the project in place of a package.
     fn replaces(&self, file: &str, spec: &str) -> bool {
-        let browser = self.nearest_package(file).and_then(|p| p.browser.as_ref());
-        browser.is_some_and(|map| map[spec].is_string())
+        self.nearest_package(file).is_some_and(|p| {
+            let mut maps = [&p.browser, &p.native].into_iter().flatten();
+            maps.any(|map| map[spec].is_string())
+        })
     }
 
     /// The folder where names are looked up before packages.
@@ -1334,9 +1342,10 @@ impl JsResolver {
         candidates: &mut Set<&'a str>,
     ) {
         if request.every {
-            let browser = pkg.browser.as_ref().and_then(Value::as_str);
+            let platforms = [&pkg.browser, &pkg.native].into_iter().flatten();
             let fields = [&pkg.main, &pkg.module].into_iter().flatten();
-            for field in fields.map(String::as_str).chain(browser) {
+            let fields = fields.map(String::as_str);
+            for field in fields.chain(platforms.filter_map(Value::as_str)) {
                 candidates.extend(self.pkg_targets(request, pkg, field, sources));
             }
             return;

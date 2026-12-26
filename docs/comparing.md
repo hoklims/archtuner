@@ -38,7 +38,7 @@ ArchTuner cannot resolve every import, for example `import(name)` or an alias se
 | `hard_rule_not_decided` | A hard rule of the policy cannot be decided. |
 | `open_imports_not_listed` | A scan does not list these imports, or has more than 1,000. |
 
-Declared packages, Node.js modules, styles and images give no doubt. Some changes stay invisible:
+Declared packages, Node.js modules, styles, images and data such as `.yml` or `.sql` files give no doubt. Some changes stay invisible:
 
 - Saved scans do not record files that the capture leaves out, such as `.vue` files and generated folders. Compare commits to see them.
 - Settings of Vite, webpack or Babel, and a `tsconfig` inherited from a package, are not read. A change to their content alone gives no doubt.
@@ -46,6 +46,7 @@ Declared packages, Node.js modules, styles and images give no doubt. Some change
 - A computed import is assumed not to load a test. Neither is a generated file, nor an alias whose last part is not the name of the test. Only an import that names `x.test.ts` loads it.
 - A package that a manifest declares with a real version counts as external, even if a folder that is not read holds a package of that name. Names that such folders often have, such as `keys`, are the exception.
 - The settings of a bundler can replace a declared package or a Node.js module with a file of the project.
+- Code can load files through a loader that it builds itself, for example with the `Module` class of Node.js or a list of names computed for AMD `define`.
 
 When files classified as additions after rename matching expand a cycle, the report flags the regression even if an old import becomes visible at the same time. `edges.newly_observed` lists the subset of `edges.added` that may have existed between older files. Incomplete import coverage still prevents a score comparison.
 

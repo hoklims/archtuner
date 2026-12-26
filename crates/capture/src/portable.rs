@@ -5,8 +5,10 @@
 use crate::fingerprint::digest;
 use js_config::is_js_config_manifest;
 pub use js_config::{extends_candidates, is_extends_root};
+pub use lex::script;
 use lex::{language, Lang};
 use open::MAX_UNKNOWN;
+use paths::skip;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs;
@@ -34,58 +36,6 @@ const MAX_EVIDENCE: usize = 5;
 /// do not fit keep only their links.
 const MAX_DETAILS: usize = 200_000;
 
-fn skip(name: &str) -> bool {
-    name.starts_with('.')
-        || matches!(
-            name,
-            "target"
-                | "node_modules"
-                | "vendor"
-                | "dist"
-                | "out"
-                | "coverage"
-                | "build"
-                | "obj"
-                | "generated"
-                | "venv"
-                | "__pycache__"
-                | "bower_components"
-                | "site-packages"
-                | "packages-cache"
-                | "secrets"
-                | "credentials"
-                | "keys"
-                | "private_keys"
-                | "certs"
-                | "bin-debug"
-                | "bin-release"
-        )
-        || name.starts_with("cmake-build-")
-        || name.ends_with(".min.js")
-        || name.ends_with(".generated.cs")
-        || name.ends_with(".g.cs")
-        || name.ends_with(".designer.cs")
-        || name.ends_with(".pb.go")
-        || name.split(['.', '-', '_']).any(|s| {
-            matches!(
-                s,
-                "secret"
-                    | "secrets"
-                    | "credential"
-                    | "credentials"
-                    | "privatekey"
-                    | "password"
-                    | "passwords"
-                    | "apikey"
-                    | "keystore"
-                    | "id_rsa"
-                    | "dotenv"
-            )
-        })
-        || name.contains("private_key")
-        || name.contains("api_key")
-}
-
 fn manifest(name: &str) -> bool {
     is_js_config_manifest(name)
         || matches!(
@@ -109,19 +59,6 @@ fn manifest(name: &str) -> bool {
                 | "gemfile.lock"
         )
         || name.ends_with(".csproj")
-}
-
-/// Whether a changed file can hold JavaScript (`Some(true)`) or decides the links
-/// of another language (`Some(false)`).
-pub fn script(path: &str) -> Option<bool> {
-    let path = path.to_ascii_lowercase();
-    let name = path.rsplit('/').next().unwrap_or("");
-    match name.rsplit_once('.')?.1 {
-        "vue" | "svelte" | "astro" | "mdx" | "gts" | "gjs" | "marko" | "riot" => Some(true),
-        "coffee" | "es6" | "jsm" | "ls" | "civet" | "imba" => Some(true),
-        _ if name == "go.mod" => Some(false),
-        _ => language(name).map(|l| matches!(l, "javascript" | "typescript")),
-    }
 }
 
 /// Identifies the imports that could name this file, unless it holds no code.

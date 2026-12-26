@@ -34,7 +34,7 @@ ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou 
 | `hard_rule_not_decided` | Une règle obligatoire de la politique ne peut pas être vérifiée. |
 | `open_imports_not_listed` | Une capture ne liste pas ces imports, ou en compte plus de 1 000. |
 
-Les paquets déclarés, les modules de Node.js, les styles et les images ne créent aucun doute. Certains changements restent invisibles :
+Les paquets déclarés, les modules de Node.js, les styles, les images et les données comme les fichiers `.yml` ou `.sql` ne créent aucun doute. Certains changements restent invisibles :
 
 - Les captures enregistrées ne gardent pas trace des fichiers écartés, comme les fichiers `.vue` et les dossiers générés. Compare des commits pour les voir.
 - Les réglages de Vite, webpack ou Babel, et un `tsconfig` hérité d’un paquet, ne sont pas lus. Modifier leur seul contenu ne crée aucun doute.
@@ -42,6 +42,7 @@ Les paquets déclarés, les modules de Node.js, les styles et les images ne cré
 - Un import calculé est supposé ne pas charger un test. Un fichier généré non plus, ni un alias dont la dernière partie n’est pas le nom du test. Seul un import qui nomme `x.test.ts` le charge.
 - Un paquet déclaré avec une vraie version compte comme externe, même si un dossier non lu contient un paquet de ce nom. Les noms fréquents de ces dossiers, comme `keys`, font exception.
 - Les réglages d’un bundler peuvent remplacer un paquet déclaré ou un module de Node.js par un fichier du projet.
+- Du code peut charger des fichiers avec un chargeur qu’il construit lui-même, par exemple avec la classe `Module` de Node.js ou une liste de noms calculée pour `define` d’AMD.
 
 Si des fichiers ajoutés après détection des renommages agrandissent un groupe cyclique, le rapport signale la régression même si un ancien import devient visible en même temps. Le champ `edges.newly_observed` isole les liens de `edges.added` qui pourraient déjà exister entre anciens fichiers. L’écart de score reste indisponible si la couverture est incomplète.
 

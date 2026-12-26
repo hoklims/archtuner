@@ -1644,6 +1644,14 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
             1,
         ),
         ("export const m = (import.meta as any).glob('./*.ts');\n", 1),
+        ("const { id, require: load } = module;\nload('./a');\n", 1),
+        ("module['require']('./a');\n", 1),
+        ("module.constructor._load('./a', module);\n", 1),
+        (
+            "require.extensions['.js'](module, `${__dirname}/a.js`);\n",
+            1,
+        ),
+        ("System.import('./a');\n", 1),
     ] {
         let doubt = format!("open_import_changed b.ts:{line}");
         verdict(&base, &[("b.ts", text)], "indeterminate", &[&doubt]);
@@ -1822,9 +1830,20 @@ fn unread_code_of_any_extension_raises_a_doubt_when_it_changes() {
         ("c.unheard", "x\n"),
         ("b.md", "x\n"),
         (".b", "x\n"),
+        ("b.yml", "x\n"),
+        ("data/b.sql", "x\n"),
+        ("d.ts", "import './q.graphql';\n"),
+        ("q.graphql", "x\n"),
     ];
-    let head = [("c.unheard", "y\n"), ("b.md", "y\n"), (".b", "y\n")];
-    commits(&base, &head, "clear", &[]);
+    let files = [
+        "c.unheard",
+        "b.md",
+        ".b",
+        "b.yml",
+        "data/b.sql",
+        "q.graphql",
+    ];
+    commits(&base, &files.map(|f| (f, "y\n")), "clear", &[]);
 }
 
 #[test]
@@ -1877,6 +1896,26 @@ fn an_import_with_several_targets_can_lead_to_each_of_them() {
             ],
             "lib/real.js",
         ),
+        (
+            &[
+                ("a.ts", "import './b';\n"),
+                ("b/index.ts", EMPTY),
+                ("b.ios.ts", EMPTY),
+            ],
+            "b.ios.ts",
+        ),
+        (
+            &[
+                (
+                    "package.json",
+                    r#"{"react-native":{"./node.ts":"./rn.ts"}}"#,
+                ),
+                ("a.ts", "import './node';\n"),
+                ("node.ts", EMPTY),
+                ("rn.ts", EMPTY),
+            ],
+            "rn.ts",
+        ),
     ] {
         let back = if file.contains('/') {
             "import '../a';\n"
@@ -1893,6 +1932,7 @@ fn an_import_with_several_targets_can_lead_to_each_of_them() {
         r#""exports":{".":{"types":"./t.ts","import":"./index.ts","react-server":"./rsc.ts"}}"#,
         r#""main":"./index.ts","module":"./rsc.ts""#,
         r#""main":"./index.ts","browser":"./rsc.ts""#,
+        r#""main":"./index.ts","react-native":"./rsc.ts""#,
     ] {
         let manifest = package(entry);
         let base = [
