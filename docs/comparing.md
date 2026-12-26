@@ -49,6 +49,7 @@ Declared packages, Node.js modules, styles and images give no doubt, nor does a 
 - The settings of a bundler can replace a declared package or a Node.js module with a file of the project.
 - A file of `dist`, `build` or `out` that a `package.json` names counts as built from the sources that are read, even if it is written by hand or comes from a file that is not read.
 - A `package.json` in a folder that is not read, such as `vendor/x/package.json`, can change where it leads. Fields that only some tools use, such as `svelte` or `source`, are not followed.
+- Very rare forms can be missed, such as `require` written with an escape sequence, a platform file like `b.ios.ts` that is too large to read, or two conditions of a `package.json` that only change places.
 - Code can load files through a loader that it builds itself or finds indirectly, for example with the `Module` class of Node.js or a list of names computed for AMD `define`.
 
 When files classified as additions after rename matching expand a cycle, the report flags the regression even if an old import becomes visible at the same time. `edges.newly_observed` lists the subset of `edges.added` that may have existed between older files. Incomplete import coverage still prevents a score comparison.

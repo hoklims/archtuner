@@ -45,6 +45,7 @@ Les paquets déclarés, les modules de Node.js, les styles et les images ne cré
 - Les réglages d’un bundler peuvent remplacer un paquet déclaré ou un module de Node.js par un fichier du projet.
 - Un fichier de `dist`, `build` ou `out` qu’un `package.json` nomme est supposé compilé depuis les sources lues, même s’il est écrit à la main ou s’il vient d’un fichier non lu.
 - Le `package.json` d’un dossier non lu, comme `vendor/x/package.json`, peut changer ce vers quoi il mène. Les champs que seuls certains outils utilisent, comme `svelte` ou `source`, ne sont pas suivis.
+- Des formes très rares peuvent échapper, comme `require` écrit avec une séquence d’échappement, un fichier de plateforme tel que `b.ios.ts` trop gros pour être lu, ou deux conditions d’un `package.json` qui échangent seulement leur place.
 - Du code peut charger des fichiers avec un chargeur qu’il construit lui-même ou obtient indirectement, par exemple avec la classe `Module` de Node.js ou une liste de noms calculée pour `define` d’AMD.
 
 Si des fichiers ajoutés après détection des renommages agrandissent un groupe cyclique, le rapport signale la régression même si un ancien import devient visible en même temps. Le champ `edges.newly_observed` isole les liens de `edges.added` qui pourraient déjà exister entre anciens fichiers. L’écart de score reste indisponible si la couverture est incomplète.
