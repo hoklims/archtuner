@@ -62,7 +62,7 @@ fn block(v: &[Token], from: usize) -> bool {
     let head = (from..from + 8).find(|i| !modifier(i)).unwrap_or(from);
     matches!(
         word(v, head),
-        "function" | "class" | "interface" | "enum" | "namespace" | "module" | "@"
+        "function" | "class" | "interface" | "enum" | "namespace" | "module"
     ) && word(v, head + 1) != "."
 }
 
@@ -71,8 +71,8 @@ fn block(v: &[Token], from: usize) -> bool {
 fn doubtful(v: &[Token], from: usize, i: usize) -> bool {
     let (previous, this) = (v[i - 1], v[i]);
     let goes_on = match this.word() {
-        "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | ";" | "." | "*" | "/" | "%" | "^" => true,
-        "extends" | "implements" | "in" | "instanceof" | "else" | "catch" | "finally" => true,
+        "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | "." | "*" | "/" | "%" | "^" => true,
+        "extends" | "implements" => true,
         // The body of a function or a class.
         "{" => block(v, from) && previous.word() != "}",
         _ => false,
@@ -560,8 +560,7 @@ impl<'a> Declarations<'a> {
     }
 
     /// Returns the name that holds what the statement needs, if any.
-    fn statement(&mut self, v: &[Token<'a>], s: &Statement<'a>) -> Option<&'a str> {
-        let (from, to) = (s.from, s.to);
+    fn statement(&mut self, v: &[Token<'a>], from: usize, to: usize) -> Option<&'a str> {
         if self.import(v, from, to) || self.export(v, from, to) {
             return None;
         }
@@ -590,7 +589,7 @@ impl<'a> Declarations<'a> {
         let next = word(v, i + 1);
         // `export default type as X` gives a value.
         let types = word(v, i) == "interface" || word(v, i) == "type" && !default;
-        if types && i < to && name(next) && s.doubt.is_none() {
+        if types && i < to && name(next) {
             self.types.push(next);
             if default {
                 self.items.entry("default").or_default().uses.insert(next);
@@ -631,7 +630,7 @@ pub(super) fn declarations(text: &str, jsx: bool) -> Option<Declarations<'_>> {
     let mut out = Declarations::default();
     let mut statements = statements(&v);
     for s in &mut statements {
-        s.owner = out.statement(&v, s);
+        s.owner = out.statement(&v, s.from, s.to);
     }
     out.recover(&v);
     for s in &mut statements {

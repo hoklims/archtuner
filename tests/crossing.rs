@@ -517,6 +517,31 @@ fn neighbours_and_types_are_not_a_risk() {
         let found = moved(&text, &others);
         assert_eq!(found, json!({"name":"e","status":"no_loop_found"}), "{b}");
     }
+    // A statement on several lines is still one statement.
+    for other in [
+        "export function f()\n{\n  a(e);\n}",
+        "export class f\n  extends T\n  implements U\n{\n  run = a(e);\n}",
+        "export const f\n  = a(e);",
+        "export const f = 1\n  , g = a(e);",
+        "export const f = (x)\n  => a(e);",
+        "export const f = x\n  && a(e);",
+        "export const f = x\n  || a(e);",
+        "export const f = x\n  ? 1\n  : a(e);",
+        "export const f = x\n  .run(a, e);",
+        "export const f = x\n  * a(e);",
+        "export const f = x\n  / a(e);",
+        "export const f = x\n  % a(e);",
+        "export const f = x\n  ^ a(e);",
+        "export const f = x\n  > a(e);",
+    ] {
+        let b = format!("import {{ a }} from './a';\nexport const e = 1;\n{other}\n");
+        let found = moved(&b, &[]);
+        assert_eq!(
+            found,
+            json!({"name":"e","status":"no_loop_found"}),
+            "{other}"
+        );
+    }
     // A type of the file is listed, without the values that it mentions.
     let b = "import { a } from './a';\nexport default interface T { x: typeof a }\nexport { default as e };\n";
     let with = json!({"name":"e","status":"no_loop_found","with":["T","default"],"with_count":2});
@@ -586,10 +611,12 @@ fn a_line_that_may_start_a_statement_is_read_both_ways() {
         "const type = () => a();\nexport default type as T;\nexport { default as e };",
         "export const e = {}\ndo { e.run = 1 }\nwhile (a())",
         "export const e = {}\nif (x) do { e.run = 1 }\nwhile (a())",
+        "export const e = {}\nconst x = y as Set<T>\ne.run = a\n  - 1",
         "export const e = {}\ntry { e.run = 1 }\ncatch { a() }\nfinally { a() }",
         "export const e = {}\nif (x) { e.run = 1 }\nelse a()",
         "let h = 0\nfor await (const x of a())\n  h = x\nexport const e = () => h",
         "const _1 = { run: a }\nexport const e = () => _1.run",
+        "let h = 1, k\nis(h)\nexport const set = () => { k = a }\nexport const e = () => k",
     ] {
         let found = moved(&format!("import {{ a }} from './a';\n{b}\n"), &[]);
         assert_eq!(found["status"], "may_loop", "{b}: {found}");
