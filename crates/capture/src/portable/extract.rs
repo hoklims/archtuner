@@ -145,18 +145,41 @@ fn javascript(v: &[Token], lang: Lang, out: &mut Vec<Import>) {
     }
 }
 
+/// An object that can hold a loader called `require`.
+fn holder(object: &str) -> bool {
+    matches!(
+        object,
+        "module" | "main" | "mainModule" | "globalThis" | "global" | "window" | "self"
+    )
+}
+
+/// Whether this file uses the module object of Node.js, or its class, for more
+/// than its exports. A variable or a type assertion can then hide it.
+fn uses_module(v: &[Token]) -> bool {
+    (0..v.len()).any(|i| match word(v, i) {
+        "Module" | "mainModule" => true,
+        "module" => word(v, i + 1) != "." || word(v, i + 2) != "exports",
+        "main" => earlier(v, i, 1) == "." && earlier(v, i, 2) == "require",
+        "" => matches!(literal(v, i), Some("module" | "node:module")),
+        _ => false,
+    })
+}
+
 /// Whether this key takes the loader of a module, as in `{ require: load } = module`.
-fn renamed(v: &[Token], i: usize) -> bool {
+fn renamed(v: &[Token], i: usize, module: bool) -> bool {
     let mut depth = 0usize;
     for j in i + 1..v.len().min(i + 64) {
         match word(v, j) {
             "{" | "(" | "[" => depth += 1,
             "}" if depth == 0 => {
-                return word(v, j + 1) == "="
-                    && matches!(
-                        word(v, j + 2),
-                        "module" | "globalThis" | "global" | "window" | "self"
-                    )
+                // `{ require: load }: any = module`
+                let rest = || {
+                    let rest = (j + 1..j + 16).map(|j| word(v, j));
+                    rest.take_while(|w| *w != ";")
+                };
+                let next = word(v, j + 1);
+                let assigned = next == "=" || next == ":" && rest().any(|w| w == "=");
+                return assigned && (module || rest().any(holder));
             }
             "}" | ")" | "]" => depth = depth.saturating_sub(1),
             _ => (),
@@ -166,16 +189,14 @@ fn renamed(v: &[Token], i: usize) -> bool {
 }
 
 /// Whether `require` loads nothing here, or `javascript` reads what it loads.
-fn known_require(v: &[Token], i: usize) -> bool {
+fn known_require(v: &[Token], i: usize, module: bool) -> bool {
     let (before, next) = (earlier(v, i, 1), word(v, i + 1));
     if member(v, i) {
         // `module.require`, `module?.require`, `require.main.require`
-        let object = (2..5).map(|n| earlier(v, i, n));
-        let object = object.into_iter().find(|w| !matches!(*w, "?" | "!"));
-        return !matches!(
-            object,
-            Some("module" | "main" | "mainModule" | "globalThis" | "global" | "window" | "self")
-        ) && !matches!(next, "(" | "?" | "!" | "<");
+        let mut object = (2..5).map(|n| earlier(v, i, n));
+        let object = object.find(|w| !matches!(*w, "?" | "!")).unwrap_or("");
+        let loads = module || object == ")" || holder(object);
+        return !loads && !matches!(next, "(" | "?" | "!" | "<");
     }
     let variable = matches!(before, "const" | "let" | "var");
     match next {
@@ -184,7 +205,7 @@ fn known_require(v: &[Token], i: usize) -> bool {
         "." => matches!(word(v, i + 2), "resolve" | "main" | "cache"),
         "=" if word(v, i + 2) != "=" => variable || before == ",",
         // A key or a type, unlike `x ? require : y`.
-        ":" if renamed(v, i) => false,
+        ":" if renamed(v, i, module) => false,
         ":" | "?" if next == ":" || word(v, i + 2) == ":" => {
             let above = i > 0 && v[i - 1].line < v[i].line;
             variable
@@ -248,20 +269,26 @@ fn known_meta(v: &[Token], i: usize) -> bool {
 /// Code that can load files without naming them to `javascript`: any use of a
 /// loader that is not known to be harmless. Also lists of names too long for it.
 fn unnamed(v: &[Token], out: &mut Vec<Import>) {
+    let module = uses_module(v);
     for (i, t) in v.iter().enumerate() {
         let next = |n| word(v, i + n);
         let before = |n| earlier(v, i, n);
         let known = match t.word() {
-            "require" => known_require(v, i),
+            "require" => known_require(v, i, module),
             "createRequire" => known_create_require(v, i),
             "import" if next(1) == "." && !member(v, i) => next(2) == "meta" && known_meta(v, i),
-            // `System.import("./a")`
-            "import" => !member(v, i) || before(2) != "System",
-            "module" => next(1) != "[" || literal(v, i + 2) != Some("require"),
-            "_load" if member(v, i) => {
-                let module = |n| matches!(before(n), "Module" | "module");
-                !(module(2) || before(2) == "constructor" && module(4))
+            // `System.import("./a")`, `(System as any).import("./a")`
+            "import" => !member(v, i) || !(2..7).any(|n| before(n) == "System"),
+            // `module["require"]`, but not the list `["require"]`
+            "" if matches!(literal(v, i), Some("require" | "_load")) => {
+                let object = before(2);
+                let index = before(1) == "["
+                    && next(1) == "]"
+                    && (ident(object) || matches!(object, ")" | "]" | "." | "!"));
+                !index || !(module || object == ")" || holder(object) || next(2) == "(")
             }
+            // `module.constructor._load("./a")`, `{ _load: load } = Module`
+            "_load" => !module || !member(v, i) && next(1) == "(",
             // `define(["./a"], f)`, `define("name", ["./a"], f)`
             "define" if next(1) == "(" && !member(v, i) => {
                 let list = i + if next(3) == "," { 4 } else { 2 };

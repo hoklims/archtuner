@@ -1658,6 +1658,36 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
             1,
         ),
         ("System.import('./a');\n", 1),
+        // A cast, `?.` or another name hides the module object.
+        (
+            "const { require: load } = (module as any);\nload('./a');\n",
+            1,
+        ),
+        ("const { require: load } = <any>module;\nload('./a');\n", 1),
+        ("const { require: load }: any = module;\nload('./a');\n", 1),
+        ("const { require: load } = require.main;\nload('./a');\n", 1),
+        (
+            "const { require: load } = process.mainModule;\nload('./a');\n",
+            1,
+        ),
+        (
+            "const { require: load } = (window as any);\nload('./a');\n",
+            1,
+        ),
+        (
+            "const m = module;\nconst { require: load } = m;\nload('./a');\n",
+            2,
+        ),
+        ("const load = (module as any).require;\nload('./a');\n", 1),
+        ("(module as any)['require']('./a');\n", 1),
+        ("window['require']('./a');\n", 1),
+        ("(module as any).constructor._load('./a', module);\n", 1),
+        ("module?.constructor._load('./a', module);\n", 1),
+        ("module['constructor']._load('./a', module);\n", 1),
+        ("require.main.constructor._load('./a');\n", 1),
+        ("require('node:module')._load('./a');\n", 1),
+        ("const { _load: load } = Module;\nload('./a');\n", 1),
+        ("(System as any).import('./a');\n", 1),
     ] {
         let doubt = format!("open_import_changed b.ts:{line}");
         verdict(&base, &[("b.ts", text)], "indeterminate", &[&doubt]);
@@ -1666,6 +1696,8 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
         "export const o: { require: boolean } = { require: true };\n",
         "const { require: files } = options;\n",
         "export class S { go() { return this.constructor._load('b'); } }\n",
+        "class S { _load() {} }\nnew S()._load();\nmodule.exports = S;\n",
+        "export const c = { conditions: ['require'], r: pkg['require'] };\n",
     ] {
         verdict(&base, &[("b.ts", text)], "clear", &[]);
     }
@@ -1950,6 +1982,25 @@ fn an_import_with_several_targets_can_lead_to_each_of_them() {
         ("b.ios.ts", EMPTY),
     ];
     verdict(&base, &[("b.ios.ts", back)], "clear", &[]);
+    // A folder can be called `index`, and then `./index` comes to `index.ios.ts` first.
+    let doubt = ["new_link_reaches_open_import a.ts:1"];
+    let base = [
+        ("a.ts", "import './index';\n"),
+        ("index/index.ts", EMPTY),
+        ("index.ios.ts", EMPTY),
+    ];
+    verdict(&base, &[("index.ios.ts", back)], "indeterminate", &doubt);
+    let base = [
+        ("a.ts", "import './index';\n"),
+        (
+            "index/package.json",
+            r#"{"main":"index.ts","module":"other.ts"}"#,
+        ),
+        ("index/index.ts", EMPTY),
+        ("index/other.ts", EMPTY),
+    ];
+    let head = [("index/other.ts", "import '../a';\n")];
+    verdict(&base, &head, "indeterminate", &doubt);
     // Only the manifest tells where a replaced package leads.
     let native = |to: &str| {
         format!(r#"{{"dependencies":{{"net":"1"}},"react-native":{{"net":"./{to}.vue"}}}}"#)

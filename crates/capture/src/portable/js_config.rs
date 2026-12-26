@@ -946,10 +946,13 @@ impl JsResolver {
             let _ = self.find(file, spec, import_kind, true, sources, &mut found);
         }
         let stem = target.rsplit_once('.').map_or(target, |(stem, _)| stem);
+        let index = |path: &str| path.rsplit('/').next() == Some("index");
+        let folder = stem.strip_suffix("/index");
         let asked = spec.rsplit('/').next().unwrap_or("");
-        let named = asked.split('.').next() == Some("index");
+        // `./index` names the file, unless its folder is also called `index`.
+        let named = asked.split('.').next() == Some("index") && !folder.is_some_and(index);
         // For `./b`, `b.ios.ts` also comes before `b/index.ts`.
-        let folder = stem.strip_suffix("/index").filter(|_| !named);
+        let folder = folder.filter(|_| !named);
         for stem in [stem].into_iter().chain(folder) {
             let beside = format!("{stem}.");
             for (name, _) in sources.range(beside.clone()..) {
@@ -974,7 +977,7 @@ impl JsResolver {
         };
         // A folder can name its entry, unless the import names the file.
         let folder = self.packages_by_dir.get(dir(target)).filter(|pkg| {
-            stem.rsplit('/').next() == Some("index")
+            index(stem)
                 && !named
                 && !spec.starts_with('#')
                 && pkg.name.as_deref() != Some(split_package_spec(spec).0)
