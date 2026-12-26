@@ -276,7 +276,11 @@ impl<'a> Scan<'a> {
             '/' if self.hides() => return None,
             '<' if self.element() => self.tag(),
             '(' | '[' | '{' => {
-                let after = last.filter(|t| !t.ends).map_or("", |t| t.word());
+                let mut after = last.filter(|t| !t.ends).map_or("", |t| t.word());
+                // `for await (`
+                if word == "await" && self.out.len() > 1 {
+                    after = self.out[self.out.len() - 2].word();
+                }
                 self.stack.push(match c {
                     '(' if matches!(after, "if" | "while" | "for") => Mode::Condition,
                     '(' => Mode::Code(b')'),
@@ -308,14 +312,24 @@ impl<'a> Scan<'a> {
             }
             // `value!` in TypeScript, not `!value`.
             '!' => {
-                let glued = !self.text[..self.at].ends_with(char::is_whitespace);
+                let glued = !self.text[..self.at].ends_with(char::is_whitespace)
+                    || word != "}" && last.is_some_and(|t| t.line == self.line);
                 self.push(1, ends && glued && next != Some('='))
             }
             c if part(c) => {
                 let last = word;
                 let word = self.word();
                 let done = last == "." || word == "const" && last == "as";
-                self.push(word.len(), done || !opens(word));
+                let mut end = word.len();
+                // `1.` and `1.e3` are numbers.
+                let digits = word.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+                if digits && c.is_ascii_digit() && last != "." {
+                    let rest = &self.rest()[end..];
+                    if let Some(decimals) = rest.strip_prefix('.') {
+                        end += 1 + decimals.find(|c| !part(c)).unwrap_or(decimals.len());
+                    }
+                }
+                self.push(end, done || !opens(word));
             }
             // An escaped name, or no code at all.
             c if c == '\\' || !c.is_ascii() => return None,
