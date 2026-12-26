@@ -43,8 +43,9 @@ Les paquets déclarés, les modules de Node.js, les styles et les images ne cré
 - Un import calculé est supposé ne pas charger un test. Un fichier généré non plus, ni un alias dont la dernière partie n’est pas le nom du test. Seul un import qui nomme `x.test.ts` le charge.
 - Un paquet déclaré avec une vraie version compte comme externe, même si un dossier non lu contient un paquet de ce nom. Les noms fréquents de ces dossiers, comme `keys`, font exception.
 - Les réglages d’un bundler peuvent remplacer un paquet déclaré ou un module de Node.js par un fichier du projet.
-- Un fichier de `dist`, `build` ou `out` qu’un `package.json` nomme à côté d’une source est supposé compilé depuis elle, même s’il est versionné et écrit à la main.
-- Du code peut charger des fichiers avec un chargeur qu’il construit lui-même, par exemple avec la classe `Module` de Node.js ou une liste de noms calculée pour `define` d’AMD.
+- Un fichier de `dist`, `build` ou `out` qu’un `package.json` nomme est supposé compilé depuis les sources lues, même s’il est écrit à la main ou s’il vient d’un fichier non lu.
+- Le `package.json` d’un dossier non lu, comme `vendor/x/package.json`, peut changer ce vers quoi il mène. Les champs que seuls certains outils utilisent, comme `svelte` ou `source`, ne sont pas suivis.
+- Du code peut charger des fichiers avec un chargeur qu’il construit lui-même ou obtient indirectement, par exemple avec la classe `Module` de Node.js ou une liste de noms calculée pour `define` d’AMD.
 
 Si des fichiers ajoutés après détection des renommages agrandissent un groupe cyclique, le rapport signale la régression même si un ancien import devient visible en même temps. Le champ `edges.newly_observed` isole les liens de `edges.added` qui pourraient déjà exister entre anciens fichiers. L’écart de score reste indisponible si la couverture est incomplète.
 

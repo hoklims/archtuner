@@ -1388,6 +1388,41 @@ fn test_files_count_only_when_the_program_uses_them() {
     );
 }
 
+#[test]
+fn a_used_test_follows_every_target_of_its_imports() {
+    for (exports, other) in [
+        (r#"{"import":"./node.ts","browser":"./main.ts"}"#, "x.ts"),
+        // Another file that is not read can load anything.
+        (r#"{"import":"./node.ts","browser":"./App.vue"}"#, "App.vue"),
+        (
+            r#"{"import":"./node.ts","browser":"./spec/w.ts"}"#,
+            "spec/w.ts",
+        ),
+    ] {
+        let manifest = format!(r#"{{"name":"core","exports":{exports}}}"#);
+        let base = [
+            ("package.json", manifest.as_str()),
+            ("main.ts", "import './tests/h';\n"),
+            ("node.ts", EMPTY),
+            (other, "export const x = 1;\n"),
+            ("tests/h.ts", EMPTY),
+        ];
+        let doubt = ["unread_file_changed tests/h.ts:null"];
+        let head = [("tests/h.ts", "import 'core';\n")];
+        let v = commits(&base, &head, "indeterminate", &doubt);
+        assert_eq!(v["doubts"][0]["open"], json!({"file":"main.ts","line":1}));
+    }
+    // A single target that leads nowhere.
+    let base = [
+        ("package.json", r#"{"name":"core","exports":"./node.ts"}"#),
+        ("main.ts", "import './tests/h';\n"),
+        ("node.ts", EMPTY),
+        ("tests/h.ts", EMPTY),
+    ];
+    let head = [("tests/h.ts", "import 'core';\n")];
+    verdict(&base, &head, "clear", &[]);
+}
+
 /// Rewrite one file of a saved scan and keep the scan consistent.
 fn edit_scan(dir: &Path, change: impl Fn(&mut Value)) {
     let load =
@@ -1689,6 +1724,40 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
         ("require('node:module')._load('./a');\n", 1),
         ("const { _load: load } = Module;\nload('./a');\n", 1),
         ("(System as any).import('./a');\n", 1),
+        // The name of the loader in a template, or as a key.
+        ("module[`require`]('./a');\n", 1),
+        ("(module as any)[`require`]('./a');\n", 1),
+        ("window[`require`]('./a');\n", 1),
+        ("Module[`_load`]('./a', module);\n", 1),
+        ("const { 'require': load } = module;\nload('./a');\n", 1),
+        (
+            "const m = module;\nconst { [`require`]: load } = m;\nload('./a');\n",
+            2,
+        ),
+        (
+            "const key = 'require';\nconst load = module[key];\nload('./a');\n",
+            1,
+        ),
+        (
+            "import * as Module from 'module';\nModule['createRequire'](__filename)('./a');\n",
+            2,
+        ),
+        (
+            "const load = Reflect.get(module, 'require');\nload('./a');\n",
+            1,
+        ),
+        // Through the global object, or a value whose origin is not known.
+        (
+            "const g = globalThis;\nconst load = g['require'];\nload('./a');\n",
+            2,
+        ),
+        ("const load = (given as any)['require'];\nload('./a');\n", 1),
+        ("const load = (given as any).require;\nload('./a');\n", 1),
+        ("$given['require']('./a');\n", 1),
+        ("requirejs(['./a'], () => {});\n", 1),
+        ("__non_webpack_require__('./a');\n", 1),
+        ("System['import']('./a');\n", 1),
+        ("System[`import`]('./a');\n", 1),
     ] {
         let doubt = format!("open_import_changed b.ts:{line}");
         verdict(&base, &[("b.ts", text)], "indeterminate", &[&doubt]);
@@ -1699,6 +1768,9 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
         "export class S { go() { return this.constructor._load('b'); } }\n",
         "class S { _load() {} }\nnew S()._load();\nmodule.exports = S;\n",
         "export const c = { conditions: ['require'], r: pkg['require'] };\n",
+        "export const c = { conditions: [`require`, 'import'], r: pkg[`import`] };\n",
+        "export const t = module[`exports`];\n",
+        "export const s = `require`;\n",
     ] {
         verdict(&base, &[("b.ts", text)], "clear", &[]);
     }
@@ -2174,6 +2246,179 @@ fn a_manifest_can_also_lead_to_a_file_that_is_not_read() {
     ];
     let head = [("other.ts", "import './main';\n")];
     verdict(&base, &head, "clear", &[]);
+}
+
+#[test]
+fn an_alias_does_not_hide_the_other_entries_of_a_package() {
+    // Node.js reads the manifest and not the compiler settings.
+    let exports = r#"{"name":"@acme/core","exports":{"react-server":"./src/rsc.ts","default":"./src/index.ts"}}"#;
+    let browser = r#"{"name":"@acme/core","main":"src/index.ts","browser":"src/rsc.ts"}"#;
+    let main = r#"{"name":"@acme/core","main":"src/rsc.ts"}"#;
+    let source = r#"{"compilerOptions":{"paths":{"@acme/*":["./packages/*/src"]}}}"#;
+    let types = r#"{"compilerOptions":{"paths":{"@acme/core":["./packages/core/types.d.ts"]}}}"#;
+    let base_url = r#"{"compilerOptions":{"baseUrl":"./lib"}}"#;
+    let doubt = ["new_link_reaches_open_import app/main.ts:1"];
+    for (settings, manifest) in [
+        (source, exports),
+        (source, browser),
+        (source, main),
+        (types, exports),
+        (base_url, exports),
+    ] {
+        let base = [
+            ("tsconfig.json", settings),
+            ("packages/core/package.json", manifest),
+            ("packages/core/src/index.ts", EMPTY),
+            ("packages/core/src/rsc.ts", EMPTY),
+            ("packages/core/types.d.ts", EMPTY),
+            ("lib/@acme/core/index.ts", EMPTY),
+            ("app/main.ts", "import '@acme/core';\n"),
+        ];
+        let head = [("packages/core/src/rsc.ts", "import '../../../app/main';\n")];
+        verdict(&base, &head, "indeterminate", &doubt);
+    }
+    // The alias and the manifest agree.
+    let same = r#"{"name":"@acme/core","main":"./dist/index.js","types":"./dist/index.d.ts"}"#;
+    let base = [
+        ("tsconfig.json", source),
+        ("packages/core/package.json", same),
+        ("packages/core/src/index.ts", EMPTY),
+        ("app/main.ts", "import '@acme/core';\n"),
+        ("app/other.ts", EMPTY),
+    ];
+    let head = [("app/other.ts", "import './main';\n")];
+    verdict(&base, &head, "clear", &[]);
+}
+
+#[test]
+fn an_alias_can_lead_to_a_file_that_is_not_read_before_a_source() {
+    let big = "x;".repeat(110_000);
+    for (first, import, unread) in [
+        ("./generated/*", "@/x", "generated/x.ts"),
+        ("./fixtures/*", "@/x", "fixtures/x.ts"),
+        ("./over/*", "@/x", "over/x.ts"),
+        ("./over/*", "@/x.js", "over/x.ts"),
+    ] {
+        let text = if first == "./over/*" { &big } else { EMPTY };
+        let settings =
+            |list: &str| format!(r#"{{"compilerOptions":{{"paths":{{"@/*":[{list}]}}}}}}"#);
+        let (before, after) = (
+            settings(&format!(r#""{first}","./src/*""#)),
+            settings(&format!(r#""./src/*","{first}""#)),
+        );
+        let import = format!("import '{import}';\n");
+        let base = |settings| {
+            [
+                ("tsconfig.json", settings),
+                ("main.ts", import.as_str()),
+                ("src/x.ts", EMPTY),
+                (unread, text),
+            ]
+        };
+        let back = format!("import '../main';\n{text}");
+        let doubt = format!("unread_file_changed {unread}:null");
+        let head = [(unread, back.as_str())];
+        commits(&base(&before), &head, "indeterminate", &[&doubt]);
+        // A source that comes first is the one that runs.
+        commits(&base(&after), &head, "clear", &[]);
+    }
+}
+
+#[test]
+fn rare_forms_of_a_manifest_lead_to_each_of_their_files() {
+    let reaches = ["new_link_reaches_open_import app/main.ts:1"];
+    // Node.js replaces every star.
+    let stars =
+        r#"{"name":"core","exports":{"./*":{"browser":"./web/*/*.ts","default":"./node/*.ts"}}}"#;
+    let base = [
+        ("core/package.json", stars),
+        ("core/node/x.ts", EMPTY),
+        ("core/web/x/x.ts", EMPTY),
+        ("app/main.ts", "import 'core/x';\n"),
+    ];
+    let head = [("core/web/x/x.ts", "import '../../../app/main';\n")];
+    verdict(&base, &head, "indeterminate", &reaches);
+    // The manifest of the importer replaces another package.
+    let base = [
+        ("core/package.json", r#"{"name":"core","main":"index.ts"}"#),
+        ("core/index.ts", EMPTY),
+        (
+            "app/package.json",
+            r#"{"name":"app","browser":{"core":"./shim.ts"}}"#,
+        ),
+        ("app/shim.ts", EMPTY),
+        ("app/main.ts", "import 'core';\n"),
+    ];
+    let head = [("app/shim.ts", "import './main';\n")];
+    verdict(&base, &head, "indeterminate", &reaches);
+    // A file comes before the folder of the same name.
+    let big = "x;".repeat(110_000);
+    let back = format!("import './main';\n{big}");
+    let base = [
+        ("main.ts", "import './b';\n"),
+        ("b/index.ts", EMPTY),
+        ("b.js", big.as_str()),
+    ];
+    let doubt = ["unread_file_changed b.js:null"];
+    verdict(&base, &[("b.js", &back)], "indeterminate", &doubt);
+}
+
+#[test]
+fn a_manifest_can_replace_a_file_that_is_not_read() {
+    let files = [
+        ("main.js", "import './vendor/entry.js';\n"),
+        ("vendor/entry.js", "x();\n"),
+        ("vendor/loop.js", "import '../main.js';\n"),
+    ];
+    let doubt = ["open_import_changed main.js:1"];
+    for field in ["browser", "react-native"] {
+        let map = format!(
+            r#"{{"version":"1.0.1","{field}":{{"./vendor/entry.js":"./vendor/loop.js"}}}}"#
+        );
+        let base = [
+            &[("package.json", r#"{"version":"1.0.0"}"#)][..],
+            &files[..],
+        ]
+        .concat();
+        let head = [("package.json", map.as_str())];
+        verdict(&base, &head, "indeterminate", &doubt);
+        // The first manifest of the project counts too.
+        verdict(&files, &head, "indeterminate", &doubt);
+        // The same map in another release.
+        let next = map.replace("1.0.1", "1.0.2");
+        let base = [&[("package.json", map.as_str())][..], &files[..]].concat();
+        verdict(&base, &[("package.json", &next)], "clear", &[]);
+    }
+    // A map beside the replaced file, then the entry of a folder.
+    let base = [
+        ("main.ts", "import './ui/view.vue';\n"),
+        ("ui/package.json", r#"{"name":"ui"}"#),
+        ("ui/view.vue", "x\n"),
+        ("ui/web.vue", "import '../main';\n"),
+    ];
+    let map = r#"{"name":"ui","browser":{"./view.vue":"./web.vue"}}"#;
+    let doubt = ["open_import_changed main.ts:1"];
+    let head = [("ui/package.json", map)];
+    verdict(&base, &head, "indeterminate", &doubt);
+    let base = [
+        ("main.ts", "import './ui';\n"),
+        ("ui/package.json", r#"{"main":"view.vue"}"#),
+        base[2],
+        base[3],
+    ];
+    let head = [("ui/package.json", r#"{"main":"web.vue"}"#)];
+    verdict(&base, &head, "indeterminate", &doubt);
+    // The entry of the project itself says nothing about its files.
+    let base = [
+        ("package.json", r#"{"main":"a.js"}"#),
+        ("main.ts", "import './view.vue';\n"),
+    ];
+    verdict(
+        &base,
+        &[("package.json", r#"{"main":"b.js"}"#)],
+        "clear",
+        &[],
+    );
 }
 
 #[test]

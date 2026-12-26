@@ -206,6 +206,32 @@ impl<'a> Settings<'a> {
         }
     }
 
+    /// What can replace the file that a relative import of `file` names, or give
+    /// the entry of the folder `target`.
+    pub fn replacements(&self, file: &str, target: &str) -> Map<&str, Value> {
+        let mut seen = Map::new();
+        for (path, manifest) in &self.packages {
+            let folder = dir(path);
+            let above = |f: &str| folder.is_empty() || strip_dir_prefix(f, folder).is_some();
+            if folder != target && !above(file) && !above(target) {
+                continue;
+            }
+            let Some(manifest) = manifest else {
+                seen.insert(*path, json!(self.digests[*path]));
+                continue;
+            };
+            let entries = ["main", "module"].iter().filter(|_| folder == target);
+            let maps = ["browser", "react-native"].iter();
+            let maps = maps.filter(|key| folder == target || manifest[key].is_object());
+            let entries = entries.chain(maps).map(|key| (*key, &manifest[key]));
+            let entries: Map<_, _> = entries.filter(|(_, value)| !value.is_null()).collect();
+            if !entries.is_empty() {
+                seen.insert(*path, json!(entries));
+            }
+        }
+        seen
+    }
+
     /// What decides where this file finds a package or an alias. A release of
     /// the project or another dependency does not count.
     pub fn context(&self, file: &str, spec: &str) -> Map<&str, Value> {
@@ -947,7 +973,8 @@ impl JsResolver {
     ) -> Set<String> {
         let mut found = Set::new();
         let missed = RefCell::default();
-        if !spec.starts_with('.') {
+        let relative = spec.starts_with('.');
+        if !relative {
             let _ = self.find(file, spec, import_kind, Some(&missed), sources, &mut found);
         }
         let stem = target.rsplit_once('.').map_or(target, |(stem, _)| stem);
@@ -970,6 +997,8 @@ impl JsResolver {
                 }
             }
         }
+        // A file `b` that is not read also does.
+        missed.borrow_mut().extend(folder.map(str::to_owned));
         let guessed = Cell::new(false);
         let request = Request {
             file,
@@ -991,6 +1020,13 @@ impl JsResolver {
         if let Some(pkg) = folder {
             self.resolve_entry(request, pkg, sources, &mut found);
         }
+        // The manifest of the importer can replace a package by its name.
+        if let Some(pkg) = self.nearest_package(file).filter(|_| !relative) {
+            let maps = [&pkg.browser, &pkg.native].into_iter().flatten();
+            for to in maps.filter_map(|map| map.get(spec)?.as_str()) {
+                found.extend(self.pkg_targets(request, pkg, to, sources));
+            }
+        }
         if let Some(pkg) = self.nearest_package(target) {
             let maps = [&pkg.browser, &pkg.native].into_iter().flatten();
             for (from, to) in maps.filter_map(Value::as_object).flatten() {
@@ -1007,6 +1043,7 @@ impl JsResolver {
         found.remove(target);
         let missed = missed.into_inner();
         let missed = missed.iter().filter_map(|path| unread(path));
+        let missed = missed.filter(|f| !sources.contains_key(f));
         let found = found.into_iter().map(str::to_owned);
         found.chain(missed).filter(|f| f != file).collect()
     }
@@ -1048,12 +1085,16 @@ impl JsResolver {
                         return Ok(());
                     }
                 }
+                let ts = self.nearest_tsconfig(file).filter(|_| !published);
                 if every {
+                    if let Some(ts) = ts {
+                        self.resolve_ts_paths(ts, spec, missed, sources, candidates);
+                    }
                     continue;
                 }
                 let guess = std::mem::take(candidates);
-                if let Some(ts) = self.nearest_tsconfig(file).filter(|_| !published) {
-                    if self.resolve_ts_paths(ts, spec, sources, candidates) {
+                if let Some(ts) = ts {
+                    if self.resolve_ts_paths(ts, spec, missed, sources, candidates) {
                         return Ok(());
                     }
                 }
@@ -1065,9 +1106,11 @@ impl JsResolver {
             return Err("package_or_alias");
         }
 
+        // Not every tool reads the compiler settings, so with `every` the manifests
+        // count too.
         // 1. Check nearest tsconfig.json / jsconfig.json `paths`.
         if let Some(ts) = self.nearest_tsconfig(file) {
-            if self.resolve_ts_paths(ts, spec, sources, candidates) {
+            if self.resolve_ts_paths(ts, spec, missed, sources, candidates) && !every {
                 return Ok(());
             }
         }
@@ -1076,9 +1119,15 @@ impl JsResolver {
         if let Some(ts) = self.nearest_tsconfig(file) {
             if let Some(base_url) = &ts.base_url {
                 if let Some(target) = join(base_url, spec) {
-                    resolve_ts_target(&target, sources, candidates);
-                    if !candidates.is_empty() {
-                        return Ok(());
+                    let mut found = Set::new();
+                    resolve_ts_target(&target, sources, &mut found);
+                    if found.is_empty() {
+                        missed.borrow_mut().insert(target);
+                    } else {
+                        candidates.extend(found);
+                        if !every {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1219,10 +1268,12 @@ impl JsResolver {
         }
     }
 
+    /// `missed` takes the targets that come before and are no source.
     fn resolve_ts_paths<'a>(
         &self,
         ts: &EffectiveTsConfig,
         spec: &str,
+        missed: &RefCell<Set<String>>,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> bool {
@@ -1262,22 +1313,22 @@ impl JsResolver {
                 raw_target.clone()
             };
             if let Some(target) = join(&ts.paths_base, &expanded) {
-                resolve_ts_target(&target, sources, candidates);
-                if !candidates.is_empty() {
-                    return true;
-                }
+                let mut found = Set::new();
+                resolve_ts_target(&target, sources, &mut found);
                 // Handle wildcard `*.ts` target when specifier carried `.js`/`.mjs`/`.cjs`/`.jsx`.
-                if rule.wildcard {
+                if rule.wildcard && found.is_empty() {
                     if let Some(alt_stem) = strip_js_extension(stem) {
                         let alt_expanded = raw_target.replacen('*', alt_stem, 1);
                         if let Some(alt_target) = join(&ts.paths_base, &alt_expanded) {
-                            resolve_ts_target(&alt_target, sources, candidates);
-                            if !candidates.is_empty() {
-                                return true;
-                            }
+                            resolve_ts_target(&alt_target, sources, &mut found);
                         }
                     }
                 }
+                if !found.is_empty() {
+                    candidates.extend(found);
+                    return true;
+                }
+                missed.borrow_mut().insert(target);
             }
         }
         false
@@ -1553,7 +1604,7 @@ impl JsResolver {
         match val {
             Value::String(s) => {
                 let target = match matched {
-                    Some(stem) if s.contains('*') => s.replacen('*', stem, 1),
+                    Some(stem) if s.contains('*') => s.replace('*', stem),
                     Some(tail) if s.ends_with('/') => format!("{s}{tail}"),
                     _ => s.clone(),
                 };
@@ -1572,7 +1623,7 @@ impl JsResolver {
                     if let Some(stem) = matched {
                         if s.contains('*') {
                             if let Some(alt_stem) = strip_js_extension(stem) {
-                                let alt = s.replacen('*', alt_stem, 1);
+                                let alt = s.replace('*', alt_stem);
                                 self.resolve_pkg_target(request, pkg, &alt, sources, candidates);
                             }
                         }

@@ -738,9 +738,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             let js = matches!(*lang, "javascript" | "typescript");
             // Even when it leads back to its own file.
             if let Some(target) = result.ok().filter(|_| js && !type_only) {
-                let (path, kind, sources) = (&import.path, import.kind, &analyzed_sources);
-                let unread = |path: &str| project.unread(path);
-                let others = js_resolver.others(file, path, kind, target, sources, unread);
+                let others = project.others(file, import, target);
                 if !others.is_empty() {
                     open.add(&project, file, lang, import, "several_targets", &others);
                 }

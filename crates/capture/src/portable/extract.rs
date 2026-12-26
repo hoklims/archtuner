@@ -266,10 +266,19 @@ fn known_meta(v: &[Token], i: usize) -> bool {
     )
 }
 
+/// Whether this text names a loader, in a string or a template.
+fn loader_name(t: &Token) -> bool {
+    t.quoted && matches!(t.text, "require" | "createRequire" | "_load" | "import")
+}
+
 /// Code that can load files without naming them to `javascript`: any use of a
 /// loader that is not known to be harmless. Also lists of names too long for it.
 fn unnamed(v: &[Token], out: &mut Vec<Import>) {
     let module = uses_module(v);
+    let any = |names: &[&str]| v.iter().any(|t| names.contains(&t.word()));
+    let system = any(&["System"]);
+    // The global object can also have a `require`, under any name.
+    let owned = module || any(&["globalThis", "global", "window", "self"]);
     for (i, t) in v.iter().enumerate() {
         let next = |n| word(v, i + n);
         let before = |n| earlier(v, i, n);
@@ -279,14 +288,17 @@ fn unnamed(v: &[Token], out: &mut Vec<Import>) {
             "import" if next(1) == "." && !member(v, i) => next(2) == "meta" && known_meta(v, i),
             // `System.import("./a")`, `(System as any).import("./a")`
             "import" => !member(v, i) || !(2..7).any(|n| before(n) == "System"),
-            // `module["require"]`, but not the list `["require"]`
-            "" if matches!(literal(v, i), Some("require" | "_load")) => {
+            // `module["require"]`, `{ "require": load } = module`, but not the
+            // list `["require"]` in another file
+            "" if loader_name(t) => {
                 let object = before(2);
                 let index = before(1) == "["
                     && matches!(next(1), "]" | "as")
-                    && (ident(object) || matches!(object, ")" | "]" | "." | "!"));
-                !index || !(module || object == ")" || holder(object) || next(2) == "(")
+                    && (ident(object) || object.starts_with(['$', ')', ']', '.', '!']));
+                let owned = if t.text == "import" { system } else { owned };
+                !owned && (!index || !(object == ")" || holder(object) || next(2) == "("))
             }
+            "requirejs" | "__non_webpack_require__" => false,
             // `module.constructor._load("./a")`, `{ _load: load } = Module`
             "_load" => !module || !member(v, i) && next(1) == "(",
             // `define(["./a"], f)`, `define("name", ["./a"], f)`
@@ -354,7 +366,12 @@ pub(super) fn overlooked(text: &str, lang: Lang, jsx: bool, found: &[Import]) ->
         }
         return out;
     };
-    out.clear();
+    // The exact reading does not keep the text of a template.
+    let template = |line| {
+        v.iter()
+            .any(|t| t.line == line && t.dynamic && loader_name(t))
+    };
+    out.retain(|i| template(i.line));
     unnamed(&exact, &mut out);
     let mut all = Vec::new();
     javascript(&exact, lang, &mut all);

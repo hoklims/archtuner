@@ -380,6 +380,7 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
     )?;
     let mut fields = diff.split_terminator('\0');
     let mut result = Vec::new();
+    let mut entries = 0;
     while let Some(status) = fields.next() {
         let old = if status.starts_with('R') {
             let path = fields.next().ok_or("missing old Git path")?;
@@ -412,10 +413,11 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
             (None, false) if status == "T" && !reject_symlink(path) => continue,
             _ => return Err(format!("unsupported Git change {status}: {path}")),
         };
+        if entries == MAX_FILES {
+            return Err("too many changed files".into());
+        }
+        entries += 1;
         result.push((entry.0.to_owned(), entry.1, entry.2.to_owned()));
-    }
-    if result.len() > MAX_FILES {
-        return Err("too many changed files".into());
     }
     Ok(result)
 }

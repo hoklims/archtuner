@@ -200,6 +200,15 @@ impl<'a> Project<'a> {
         }
     }
 
+    /// Other files to which this import also leads, even if they are not read.
+    /// `target` is the one that was found.
+    pub fn others(&self, file: &str, import: &Import, target: &str) -> Set<String> {
+        let unread = |path: &str| self.unread(path);
+        let (path, kind) = (&import.path, import.kind);
+        self.js
+            .others(file, path, kind, target, self.sources, unread)
+    }
+
     fn candidates(
         &self,
         file: &str,
@@ -249,8 +258,16 @@ impl<'a> Open<'a> {
             return;
         }
         let path = &import.path;
-        let named = !path.is_empty() && !path.starts_with('.');
-        let settings = named.then(|| project.settings.context(file, path));
+        // `.` and `..` name a folder.
+        let target = match path.starts_with('.') {
+            true => join(dir(file), path).unwrap_or_default(),
+            false => path.clone(),
+        };
+        let settings = match path.chars().next() {
+            None => Map::new(),
+            Some('.') => project.settings.replacements(file, &target),
+            Some(_) => project.settings.context(file, path),
+        };
         // Without its text, only the whole file tells where it can lead.
         let whole = path.is_empty().then(|| &project.digests[file]);
         let sources = project.candidates(file, lang, import, project.sources);
@@ -259,11 +276,6 @@ impl<'a> Open<'a> {
         sources.extend(others.iter().map(String::as_str));
         let others = others.iter().filter_map(|f| project.tests.get_key_value(f));
         tests.extend(others.map(|(f, _)| f.as_str()));
-        // `.` and `..` name a folder.
-        let target = match path.starts_with('.') {
-            true => join(dir(file), path).unwrap_or_default(),
-            false => path.clone(),
-        };
         let place = (dir(file), import.kind, path, whole);
         self.items.push(Item {
             file,
@@ -367,6 +379,13 @@ impl<'a> Open<'a> {
                     back.push(test);
                     let guess = project.guess(test, &import.path, reason);
                     queue.extend(guessed(&guess).into_iter().map(|t| (t, item)));
+                }
+                // As in the program, such an import is an open one.
+                if targets
+                    .iter()
+                    .any(|target| !project.others(test, import, target).is_empty())
+                {
+                    back.push(test);
                 }
                 for target in targets {
                     previous.entry(target).or_default().push(test);
