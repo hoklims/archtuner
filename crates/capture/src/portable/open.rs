@@ -168,6 +168,7 @@ impl<'a> Project<'a> {
         let (first, rest) = path.split_once('/').unwrap_or((path, ""));
         let folder = join(base, first).map(|folder| folder + "/");
         component(path)
+            || join(base, path).is_some_and(|file| self.unread(&file).is_some())
             || rest.to_ascii_lowercase().split('/').any(skip)
             || folder.is_some_and(|folder| {
                 let mut inside = self.digests.range(folder.clone()..);
@@ -202,6 +203,11 @@ impl<'a> Project<'a> {
         } else {
             Guess::Any
         }
+    }
+
+    /// Whether this import exists at runtime.
+    pub fn runs(&self, file: &str, import: &Import) -> bool {
+        import.kind != "type" && !(import.inline_types && self.js.drops_inline_types(file))
     }
 
     /// Other files to which this import also leads, even if they are not read.
@@ -368,7 +374,7 @@ impl<'a> Open<'a> {
                 continue;
             };
             found.extend(overlooked(text, lang, may_hold_elements(test), &found));
-            for import in found.iter().filter(|i| i.kind != "type") {
+            for import in found.iter().filter(|i| project.runs(test, i)) {
                 let sources = project.candidates(test, lang, import, project.sources);
                 let reason = sources.as_ref().err().copied().unwrap_or("");
                 let tests = project.candidates(test, lang, import, project.tests);

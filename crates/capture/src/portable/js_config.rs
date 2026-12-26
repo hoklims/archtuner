@@ -248,7 +248,8 @@ impl<'a> Settings<'a> {
                 }
                 continue;
             };
-            if above(path) || manifest["name"] == package {
+            // An alias such as `#core` can lead to any package.
+            if above(path) || manifest["name"] == package || spec.starts_with('#') {
                 let entry = ["name", "exports", "imports", "main", "module", "types"]
                     .iter()
                     .chain(&["typings", "browser", "react-native", "workspaces"])

@@ -733,8 +733,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 &inv.go_roots,
                 &js_resolver,
             );
-            let type_only = import.kind == "type"
-                || import.inline_types && js_resolver.drops_inline_types(file);
+            let type_only = !project.runs(file, import);
             let js = matches!(*lang, "javascript" | "typescript");
             // Even when it leads back to its own file.
             if let Some(target) = result.ok().filter(|_| js && !type_only) {

@@ -1758,6 +1758,11 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
         ("__non_webpack_require__('./a');\n", 1),
         ("System['import']('./a');\n", 1),
         ("System[`import`]('./a');\n", 1),
+        // Inside a template.
+        (
+            "export const s = `${Module._load('./a', module).name}`;\n",
+            1,
+        ),
     ] {
         let doubt = format!("open_import_changed b.ts:{line}");
         verdict(&base, &[("b.ts", text)], "indeterminate", &[&doubt]);
@@ -2340,6 +2345,14 @@ fn an_alias_can_lead_to_a_file_that_is_not_read_before_a_source() {
     let back = format!("import '../main';\n{big}");
     let doubt = ["unread_file_changed src/core.ts:null"];
     commits(&base, &[("src/core.ts", &back)], "indeterminate", &doubt);
+    // It also comes before an installed package.
+    let base = [
+        base[0],
+        ("package.json", r#"{"dependencies":{"core":"1"}}"#),
+        base[3],
+        base[4],
+    ];
+    commits(&base, &[("src/core.ts", &back)], "indeterminate", &doubt);
     // The first target is a folder whose manifest names its entry.
     let settings = r#"{"compilerOptions":{"paths":{"@/*":["./a/*","./src/*"]}}}"#;
     let base = [
@@ -2494,6 +2507,47 @@ fn a_manifest_can_replace_a_file_that_is_not_read() {
         "clear",
         &[],
     );
+}
+
+#[test]
+fn an_alias_of_a_manifest_can_lead_to_another_package() {
+    let core = |file: &str| format!(r#"{{"name":"core","exports":"./vendor/{file}.js"}}"#);
+    let (entry, back) = (core("entry"), core("loop"));
+    let base = [
+        (
+            "package.json",
+            r##"{"name":"app","imports":{"#core":"core"}}"##,
+        ),
+        ("main.js", "require('#core');\n"),
+        ("packages/core/package.json", entry.as_str()),
+        ("packages/core/vendor/entry.js", EMPTY),
+        (
+            "packages/core/vendor/loop.js",
+            "require('../../../main.js');\n",
+        ),
+    ];
+    let head = [("packages/core/package.json", back.as_str())];
+    let doubt = ["open_import_changed main.js:1"];
+    verdict(&base, &head, "indeterminate", &doubt);
+}
+
+#[test]
+fn a_used_test_does_not_run_the_imports_of_types() {
+    let settings = |keep| format!(r#"{{"compilerOptions":{{"verbatimModuleSyntax":{keep}}}}}"#);
+    let (dropped, kept) = (settings(false), settings(true));
+    let head = [("tests/h.ts", "import { type A } from '../main';\n")];
+    let doubt = ["unread_file_changed tests/h.ts:null"];
+    for (settings, status, doubts) in [
+        (&dropped, "clear", &[][..]),
+        (&kept, "indeterminate", &doubt[..]),
+    ] {
+        let base = [
+            ("tsconfig.json", settings.as_str()),
+            ("main.ts", "import './tests/h';\nexport type A = 1;\n"),
+            ("tests/h.ts", EMPTY),
+        ];
+        verdict(&base, &head, status, doubts);
+    }
 }
 
 #[test]

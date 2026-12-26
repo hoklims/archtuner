@@ -335,7 +335,12 @@ fn unnamed(v: &[Token], out: &mut Vec<Import>) {
 /// First line with a word that loads files where it was read as a string or a
 /// comment. An apostrophe or `//` in an element can hide code this way.
 fn hidden(text: &str, v: &[Token]) -> Option<usize> {
-    let loads = |w: &str| matches!(w, "import" | "require" | "export" | "createRequire");
+    let loads = |w: &str| {
+        matches!(
+            w,
+            "import" | "require" | "export" | "createRequire" | "_load"
+        ) || matches!(w, "requirejs" | "__non_webpack_require__")
+    };
     let mut read = Map::<_, usize>::new();
     for t in v.iter().filter(|t| loads(t.word())) {
         *read.entry(t.line).or_default() += 1;
