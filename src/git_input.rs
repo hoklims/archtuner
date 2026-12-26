@@ -1,4 +1,5 @@
 //! Read committed blobs directly. No checkout, filters, index updates or lazy fetch.
+//! A working tree is first recorded in a temporary repository, never in its own.
 use arch_capture::portable;
 use arch_engine::R;
 use std::{
@@ -58,10 +59,11 @@ fn finish<T>(mut child: Child, result: R<T>, failure: &str) -> R<T> {
 }
 
 fn output(repo: &Path, args: &[&str], failure: &str) -> R<String> {
-    let mut child = git(repo)
-        .args(args)
-        .spawn()
-        .map_err(|e| format!("start git: {e}"))?;
+    read(git(repo).args(args), failure)
+}
+
+fn read(command: &mut Command, failure: &str) -> R<String> {
+    let mut child = command.spawn().map_err(|e| format!("start git: {e}"))?;
     let mut data = String::new();
     let result = child
         .stdout
@@ -258,7 +260,9 @@ fn entries(tree: &str) -> R<TreeEntries<'_>> {
         validate_path(path)?;
         let id = match header.split_once(' ') {
             Some(("100644" | "100755", rest)) => {
-                oid(rest.strip_prefix("blob ").ok_or("expected Git blob")?)?
+                // `ls-tree`, then an index without any conflict.
+                let id = rest.strip_prefix("blob ").or(rest.strip_suffix(" 0"));
+                oid(id.ok_or("expected Git blob")?)?
             }
             Some(("120000", _)) => {
                 if reject_symlink(path) {
@@ -311,17 +315,130 @@ fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)], total: &
     Ok(())
 }
 
+/// The files of a checkout, as a commit of everything that Git does not ignore
+/// would record them.
+pub(crate) struct Worktree {
+    /// A temporary repository. Its index lists the files.
+    pub(crate) repo: TempDir,
+    pub(crate) head: String,
+}
+
+/// Settings that change what Git reads from the files. No filter, hook or monitor.
+const FILE_SETTINGS: [&str; 11] = [
+    "core.attributesfile",
+    "core.autocrlf",
+    "core.checkstat",
+    "core.eol",
+    "core.excludesfile",
+    "core.filemode",
+    "core.ignorecase",
+    "core.longpaths",
+    "core.precomposeunicode",
+    "core.symlinks",
+    "core.trustctime",
+];
+
+/// Git in a temporary repository. It follows no configuration, so that it runs no
+/// command of the project or of the user.
+fn apart(repo: &Path) -> Command {
+    let mut cmd = git(repo);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", repo.join("no-config"))
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
+    cmd
+}
+
+/// Nothing is written in the project, not even its index or the date of an object.
+pub(crate) fn worktree(root: &Path) -> R<Worktree> {
+    const FAILED: &str = "cannot read the working tree";
+    let io = |e: io::Error| format!("{FAILED}: {e}");
+    let ask = |args: &[&str]| -> R<String> {
+        let answer = output(root, args, "expected a Git checkout with files")?;
+        Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
+    };
+    let head = resolve(root, "HEAD")?;
+    let top = ask(&["rev-parse", "--show-toplevel"])?;
+    let place = |name| ask(&["rev-parse", "--path-format=absolute", "--git-path", name]);
+    // Without any of these keys, Git fails and there is nothing to copy.
+    let settings = ["config", "-z", "--get-regexp", "^core[.]"];
+    let settings = output(root, &settings, FAILED).unwrap_or_default();
+    let settings = settings
+        .split_terminator('\0')
+        .map(|entry| entry.split_once('\n').unwrap_or((entry, "true")))
+        .filter(|(key, _)| FILE_SETTINGS.contains(key))
+        .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]);
+    let settings: Vec<_> = settings.collect();
+
+    let repo = tempfile::tempdir().map_err(io)?;
+    let dir = repo.path().join(".git");
+    let format = ask(&["rev-parse", "--show-object-format"])?;
+    let format = format!("--object-format={format}");
+    let init = ["init", "--quiet", "--template=", &format];
+    read(apart(repo.path()).args(init), FAILED)?;
+    fs::create_dir_all(dir.join("info")).map_err(io)?;
+    for name in ["index", "info/exclude", "info/attributes"] {
+        let from = place(name)?;
+        let Ok(meta) = fs::metadata(&from) else {
+            continue;
+        };
+        fs::copy(&from, dir.join(name)).map_err(io)?;
+        // Git compares this date with those of the files to know which ones it
+        // must read again.
+        let copy = File::options().write(true).open(dir.join(name));
+        copy.and_then(|f| f.set_modified(meta.modified()?))
+            .map_err(io)?;
+    }
+    let files = |args: &[&str]| {
+        let mut cmd = apart(repo.path());
+        cmd.current_dir(&top)
+            .env("GIT_DIR", &dir)
+            .env("GIT_WORK_TREE", &top)
+            .args(["-c", "core.compression=0"])
+            .args(&settings)
+            .args(args);
+        cmd
+    };
+    let objects = dir.join("objects/info/alternates");
+    let link = place("objects")? + "\n";
+    fs::write(&objects, &link).map_err(io)?;
+    let mut changed = files(&["ls-files", "-z", "--modified", "--others"]);
+    let changed = read(changed.arg("--exclude-standard"), FAILED)?;
+    // Git updates the date of an object that it would write again.
+    fs::remove_file(&objects).map_err(io)?;
+    let mut child = files(&["update-index", "-z", "--add", "--remove", "--replace"])
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start git: {e}"))?;
+    let mut writer = child.stdin.take().unwrap();
+    // Another repository inside this one ends with `/`.
+    let result = changed
+        .split_terminator('\0')
+        .filter(|path| !path.ends_with('/'))
+        .try_for_each(|path| write!(writer, "{path}\0"))
+        .map_err(io);
+    drop(writer);
+    finish(child, result, FAILED)?;
+    fs::write(&objects, &link).map_err(io)?;
+    Ok(Worktree { repo, head })
+}
+
 pub(crate) struct Materialized {
     pub(crate) dir: TempDir,
     pub(crate) skipped_symlinks: usize,
 }
 
-pub(crate) fn materialize(repo: &Path, sha: &str) -> R<Materialized> {
-    let tree = output(
-        repo,
-        &["ls-tree", "-rz", "--full-tree", oid(sha)?, "--"],
-        "cannot list Git tree",
-    )?;
+/// Without a commit, read the index of `repo`.
+pub(crate) fn materialize(repo: &Path, sha: Option<&str>) -> R<Materialized> {
+    let failure = "cannot list Git tree";
+    let tree = match sha {
+        Some(sha) => {
+            let args = ["ls-tree", "-rz", "--full-tree", oid(sha)?, "--"];
+            output(repo, &args, failure)?
+        }
+        None => read(apart(repo).args(["ls-files", "-z", "--stage"]), failure)?,
+    };
     let mut parsed = entries(&tree)?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -358,26 +475,28 @@ pub(crate) fn materialize(repo: &Path, sha: &str) -> R<Materialized> {
 
 pub(crate) type Change = (String, Option<String>, String);
 
-pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
-    let diff = output(
-        repo,
-        &[
-            "diff-tree",
-            "-r",
-            "--no-commit-id",
-            "--name-status",
-            "-z",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "--find-renames=50%",
-            "-l500",
-            oid(base)?,
-            oid(head)?,
-            "--",
-        ],
-        "cannot compare Git trees",
-    )?;
+/// Without a head, compare with the index of `repo`.
+pub(crate) fn changes(repo: &Path, base: &str, head: Option<&str>) -> R<Vec<Change>> {
+    let mut cmd = match head {
+        Some(_) => git(repo),
+        None => apart(repo),
+    };
+    cmd.args(match head {
+        Some(_) => ["diff-tree", "-r", "--no-commit-id"].as_slice(),
+        None => &["diff-index", "--cached"],
+    });
+    cmd.args([
+        "--name-status",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--find-renames=50%",
+        "-l500",
+        oid(base)?,
+    ]);
+    cmd.args(head.map(oid).transpose()?).arg("--");
+    let diff = read(&mut cmd, "cannot compare Git trees")?;
     let mut fields = diff.split_terminator('\0');
     let mut result = Vec::new();
     let mut entries = 0;

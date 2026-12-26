@@ -15,18 +15,20 @@ pub(super) struct Scan {
     pub(super) coverage: J,
     pub(super) files: Map<String, String>,
     pub(super) commit: Option<String>,
+    /// These files are not in any commit yet.
+    pub(super) worktree: bool,
 }
 
 impl Scan {
     /// `excludes` imposes the perimeter of the other side.
     fn revision(
         repo: &Path,
-        sha: String,
+        sha: Option<String>,
         args: &Args,
         time: u64,
         excludes: Option<&[String]>,
     ) -> R<Self> {
-        let materialized = git_input::materialize(repo, &sha)?;
+        let materialized = git_input::materialize(repo, sha.as_deref())?;
         let root = materialized
             .dir
             .path()
@@ -39,7 +41,7 @@ impl Scan {
         );
         quickstart::settings(&root, false, &mut flags)?;
         let (mut raw, mut summary) = quickstart::capture(&flags, 100, time, excludes)
-            .map_err(|e| format!("{}: {e}", &sha[..12]))?;
+            .map_err(|e| format!("{}: {e}", sha.as_ref().map_or("working tree", |s| &s[..12])))?;
         if excludes.is_none() {
             note_unused(&flags.options()?.config()?, &raw);
         }
@@ -65,7 +67,8 @@ impl Scan {
             summary,
             coverage: raw["coverage"].take(),
             files: serde_json::from_value(raw["files"].take()).map_err(|e| e.to_string())?,
-            commit: Some(sha),
+            worktree: sha.is_none(),
+            commit: sha,
         })
     }
 
@@ -96,6 +99,7 @@ impl Scan {
             coverage,
             files: serde_json::from_value(files).map_err(|e| e.to_string())?,
             commit: None,
+            worktree: false,
         })
     }
 
@@ -106,7 +110,7 @@ impl Scan {
 
     pub(super) fn metadata(&self) -> J {
         let s = &self.summary;
-        json!({"commit":self.commit,"scan_id":s["scan_id"],"engine":s["engine"],
+        json!({"commit":self.commit,"worktree":self.worktree,"scan_id":s["scan_id"],"engine":s["engine"],
             "profile":s["profile"],"source_id":s["source_id"],"settings":s["settings"],
             "modules":s["modules"],"edges":s["edges"],"cycle_modules":s["cycle_modules"],
             "unresolved_imports":s["unresolved_imports"],"imports_complete":s["imports_complete"],
@@ -174,35 +178,49 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         .canonicalize()
         .map_err(|e| e.to_string())?;
     let remote;
+    let copy;
+    let worktree = args.0.contains_key("--worktree");
     let (repo, base, head, pull) = if let Some(n) = number {
         remote = pull::load(&root, n, args.0.get("--repo").map(String::as_str))?;
         (
             remote.objects.as_ref().map_or(root.as_path(), |t| t.path()),
             remote.base,
-            remote.head,
+            Some(remote.head),
             remote.info,
         )
     } else {
-        let target = git_input::resolve(&root, args.req("--base")?)?;
-        let head = git_input::resolve(&root, args.get("--head", "HEAD"))?;
-        if cmd == "pr" {
-            let base = git_input::merge_base(&root, &target, &head)?;
-            (root.as_path(), base, head, json!({"target":target}))
+        // Without a base, the working tree is compared with the last commit.
+        let base = if worktree && cmd == "diff" {
+            args.get("--base", "HEAD")
         } else {
-            (root.as_path(), target, head, J::Null)
+            args.req("--base")?
+        };
+        let target = git_input::resolve(&root, base)?;
+        let (repo, commit, head) = if worktree {
+            copy = git_input::worktree(&root)?;
+            (copy.repo.path(), copy.head.clone(), None)
+        } else {
+            let head = git_input::resolve(&root, args.get("--head", "HEAD"))?;
+            (root.as_path(), head.clone(), Some(head))
+        };
+        if cmd == "pr" {
+            let base = git_input::merge_base(&root, &target, &commit)?;
+            (repo, base, head, json!({"target":target}))
+        } else {
+            (repo, target, head, J::Null)
         }
     };
-    let mut files = git_input::changes(repo, &base, &head)?;
+    let mut files = git_input::changes(repo, &base, head.as_deref())?;
     let time = now();
     // The head decides what is excluded. Reading the base with other limits
     // would turn an excluded area into added or removed modules.
     let head = Scan::revision(repo, head, args, time, None)?;
     let excludes = head.excludes();
-    let base = match Scan::revision(repo, base.clone(), args, time, Some(&excludes)) {
+    let base = match Scan::revision(repo, Some(base.clone()), args, time, Some(&excludes)) {
         // Everything the base had is excluded now. Its own limits make a report
         // possible, and the comparison says that the two sides differ.
         Err(e) if !excludes.is_empty() && e.contains("PORTABLE_NO_SUPPORTED_SOURCE") => {
-            Scan::revision(repo, base, args, time, None)?
+            Scan::revision(repo, Some(base), args, time, None)?
         }
         other => other?,
     };

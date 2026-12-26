@@ -130,13 +130,13 @@ Ajoute `--portable` pour un dépôt mixte avec un `Cargo.toml` à la racine.
 
 ## Travailler avec un agent de code
 
-ArchTuner inclut un serveur MCP local avec neuf outils. Affiche la configuration de ton client, relis-la, puis ajoute-la à tes réglages :
+Un agent peut vérifier son changement avant que tu le relises : ferme-t-il un cycle, et où ? ArchTuner inclut un serveur MCP local avec dix outils. Affiche la configuration de ton client, relis-la, puis ajoute-la à tes réglages :
 
 ```sh
 archtuner mcp-config . --client claude   # ou codex, cursor, vscode
 ```
 
-L’agent peut alors lire le graphe, demander un plan et vérifier son travail. Le serveur ne modifie jamais ton code. L’exécution des tests du projet reste désactivée tant que tu ne l’actives pas. [Politique et agents](docs/fr/agents.md)
+L’agent peut alors appeler `arch_diff` sur son travail en cours, lire le graphe et demander un plan. `archtuner diff --worktree` te donne la même réponse. Le serveur ne modifie jamais ton code. L’exécution des tests du projet reste désactivée tant que tu ne l’actives pas. [Politique et agents](docs/fr/agents.md)
 
 ## Connaître les limites
 

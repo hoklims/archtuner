@@ -215,7 +215,7 @@ $('saveSvg').onclick=()=>{
 };
 function reviewSummary(r){
   const panel=$('review'),c=r.cycles;
-  const id=s=>(s.commit||s.scan_id).slice(0,12);
+  const id=s=>s.worktree?'fichiers en cours':(s.commit||s.scan_id).slice(0,12);
   const title=r.pull_request?.number?'PR #'+r.pull_request.number:r.pull_request?'Revue de branche':'Comparaison';
   document.querySelector('h1').textContent=title+' · Dépendances';
   $('base').textContent='Base · '+id(r.base);

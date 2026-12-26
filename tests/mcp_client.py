@@ -23,7 +23,7 @@ META = {
 }
 TOOLS = {"arch_" + name for name in (
     "analyze", "optimize", "job", "read", "events", "claim", "renew", "verify", "finish"
-)}
+)}  # arch_diff needs a Git repository: see tests/worktree.rs
 TIMEOUT = 180
 
 

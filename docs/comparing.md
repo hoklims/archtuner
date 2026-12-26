@@ -3,6 +3,7 @@
 [README](../README.md) · [Français](fr/comparing.md)
 
 ```sh
+archtuner diff --worktree
 archtuner diff v0.2.0 v0.3.0 --out comparison
 archtuner pr --base origin/main --head HEAD --markdown
 archtuner pr 42 --repo owner/repo --out review
@@ -10,6 +11,8 @@ archtuner diff --before scan-before --after scan-after --json
 ```
 
 `diff BASE [HEAD]` compares the two tips directly. `pr --base TARGET [--head HEAD]` starts at the unique common ancestor, isolating the proposed branch. Local comparisons require Git with `--no-lazy-fetch` and both revisions available. They read committed blobs in temporary directories, without changing branches, the index or uncommitted files. Use `--root DIR` to select the repository. Linked sources, manifests or settings, submodules, nonportable paths and ambiguous merge bases produce errors. Other symbolic links are skipped. The Git reader accepts UTF-8 paths, up to 50,000 input files, 4 MiB per file, 256 MiB in total and 16 MiB of tree or change metadata.
+
+`--worktree` replaces the head with the files as they are now, committed or not. New files count, and those that Git ignores do not. `diff --worktree` compares them with the last commit, `diff BASE --worktree` with another one, and `pr --base main --worktree` with the point where the branch started. The answer is the one that committing everything would give. Nothing is written in the project, and no filter, hook or monitor of Git runs. A file that a filter would change is therefore read as it is on disk. A repository inside the project is left out. [Coding agents](agents.md#checking-a-change-before-you-read-it) get the same comparison.
 
 Only a PR number or `https://github.com/owner/repo/pull/42` requests GitHub access. This requires the GitHub CLI (`gh`) and Git HTTPS access to the repository. Without `--repo`, a number uses the repository selected by `gh repo view`. The command pins the target and proposed commits, looks up their merge base and fetches missing revisions into a temporary bare repository. It never posts a comment. A review is a snapshot of those commits. It does not test the prospective merge.
 
