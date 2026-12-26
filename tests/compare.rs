@@ -1680,6 +1680,7 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
         ),
         ("const load = (module as any).require;\nload('./a');\n", 1),
         ("(module as any)['require']('./a');\n", 1),
+        ("module['require' as any]('./a');\n", 1),
         ("window['require']('./a');\n", 1),
         ("(module as any).constructor._load('./a', module);\n", 1),
         ("module?.constructor._load('./a', module);\n", 1),

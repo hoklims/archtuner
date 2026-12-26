@@ -283,7 +283,7 @@ fn unnamed(v: &[Token], out: &mut Vec<Import>) {
             "" if matches!(literal(v, i), Some("require" | "_load")) => {
                 let object = before(2);
                 let index = before(1) == "["
-                    && next(1) == "]"
+                    && matches!(next(1), "]" | "as")
                     && (ident(object) || matches!(object, ")" | "]" | "." | "!"));
                 !index || !(module || object == ")" || holder(object) || next(2) == "(")
             }
