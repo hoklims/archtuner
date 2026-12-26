@@ -34,7 +34,7 @@ fn write(root: &Path, files: &[(&str, &str)]) {
 }
 
 fn commit(root: &Path) -> String {
-    git(root, &["add", "-A"]);
+    git(root, &["add", "-A", "--sparse"]);
     git(root, &["commit", "-qm", "state"]);
     git(root, &["rev-parse", "HEAD"])
 }
@@ -565,7 +565,8 @@ fn unusual_checkouts_give_the_answer_of_the_commit() {
         ("lib/c.ts", "import '../app/a';\n"),
         ("lib/deep/d.ts", B),
     ];
-    let change = [("app/b.ts", LOOP), ("app/new.ts", "import './b';\n")];
+    // The last one is out of the folders of a sparse checkout.
+    let change = [("app/b.ts", LOOP), ("more/new.ts", "import '../app/b';\n")];
     for setup in [
         &["config", "core.splitIndex", "true"][..],
         &["sparse-checkout", "set", "--cone", "app"],
@@ -641,7 +642,12 @@ fn a_file_that_prevents_the_answer_is_named() {
     assert!(!merge.status.success());
     let output = run(root, &["diff", "--worktree"]);
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("merge conflict in "), "{error}");
+    assert!(error.contains("merge conflict in b.ts"), "{error}");
+    // Once it is resolved, the files count again.
+    fs::remove_file(root.join("one.ts")).unwrap();
+    git(root, &["add", "-A"]);
+    let v = json_of(root, &["diff", "--worktree", "--json"]);
+    assert_eq!(v["status"], "clear");
 }
 
 /// The default policy, with a link that is forbidden.
@@ -695,16 +701,115 @@ fn an_agent_is_told_which_link_breaks_a_rule() {
         let v = ask_with(root, &flags, "HEAD");
         assert_eq!(v["data"]["broken_rules"], broken);
     }
-    // A folder of the repository has its own rules, which name files differently.
-    let (dir, _) = repo(&[("pkg/b.ts", B), ("pkg/c.ts", B)]);
-    let folder = dir.path().join("pkg");
-    let text = with_ids(&folder, &policy(), "b.ts", "c.ts");
-    write(&folder, &[(".archtuner/policy.json", &text)]);
-    commit(dir.path());
-    write(&folder, &breaks);
-    let v = ask_with(&folder, &[], "HEAD");
-    assert_eq!(v["data"]["status"], "indeterminate");
-    assert_eq!(v["data"]["doubts"][0]["reason"], "hard_rule_not_decided");
+    // A cycle is also a pair of files, but its first link was there before.
+    let (dir, _) = repo(&[("a.ts", A), ("b.ts", B)]);
+    let root = dir.path();
+    let mut acyclic: Value = serde_json::from_str(&policy()).unwrap();
+    acyclic["rules"][0]["kind"] = json!("acyclic");
+    acyclic["rules"][0]["parameters"] = json!({"projection":"imports"});
+    write(root, &[(".archtuner/policy.json", &acyclic.to_string())]);
+    commit(root);
+    write(root, &[("b.ts", LOOP)]);
+    let v = ask(root, "HEAD");
+    assert_eq!(v["status"], "regression");
+    assert_eq!(v["broken_rules"][0]["id"], "layer");
+    assert_ne!(v["broken_rules"][0]["file"], "a.ts");
+}
+
+/// The same question about a folder of the repository, before then after a commit.
+#[track_caller]
+fn ask_in_folder(root: &Path, folder: &str) -> Value {
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let folder = root.join(folder);
+    let project = folder.join(".archtuner/policy.json");
+    let flags = ["--policy", project.to_str().unwrap()];
+    let v = ask_with(&folder, &flags, "HEAD")["data"].take();
+    let head = commit(root);
+    let later = json_of(&folder, &["diff", &base, &head, "--json"]);
+    assert_eq!(v["status"], later["status"], "{v}");
+    v
+}
+
+#[test]
+fn a_folder_with_its_own_settings_cannot_hide_a_change() {
+    let files = [("pkg/a.ts", A), ("pkg/b.ts", B), ("pkg/c.ts", B)];
+    let default = include_str!("../examples/default-policy.json");
+    let own = "pkg/.archtuner/policy.json";
+    let looped = ("pkg/b.ts", LOOP);
+    // Its settings count when there are none at the top.
+    let (dir, _) = repo(&files);
+    let root = dir.path();
+    write(root, &[(own, default)]);
+    commit(root);
+    write(root, &[looped]);
+    assert_eq!(ask_in_folder(root, "pkg")["status"], "regression");
+    // The agent changes them to leave the file out.
+    write(root, &[files[1]]);
+    commit(root);
+    let mut policy_text: Value = serde_json::from_str(default).unwrap();
+    policy_text["exclude_paths"] = json!(["pkg/b.ts"]);
+    write(root, &[looped, (own, &policy_text.to_string())]);
+    let v = ask_in_folder(root, "pkg");
+    assert_eq!(v["status"], "indeterminate");
+    let message = v["doubts"][0]["message"].as_str().unwrap();
+    assert!(message.contains("different policies"), "{message}");
+    // Those at the top of the repository come first.
+    let (dir, _) = repo(&files);
+    let root = dir.path();
+    let top = with_ids(root, &policy(), "pkg/b.ts", "pkg/c.ts");
+    write(root, &[(own, default), (".archtuner/policy.json", &top)]);
+    commit(root);
+    let breaks = "import './c';\n";
+    write(root, &[("pkg/b.ts", breaks)]);
+    assert_eq!(ask_in_folder(root, "pkg")["status"], "regression");
+    // Emptied, removed from Git and ignored, they still differ from the base.
+    write(root, &[files[1]]);
+    commit(root);
+    git(root, &["rm", "-q", "--cached", ".archtuner/policy.json"]);
+    let ignore = (".gitignore", "/.archtuner/\n");
+    write(
+        root,
+        &[
+            ("pkg/b.ts", breaks),
+            (".archtuner/policy.json", default),
+            ignore,
+        ],
+    );
+    let v = &ask_with(root, &[], "HEAD")["data"];
+    assert_eq!(v["status"], "indeterminate");
+}
+
+#[test]
+fn many_changes_and_empty_settings_are_read() {
+    let (dir, _) = repo(&[("a.ts", A), ("b.ts", B)]);
+    let root = dir.path();
+    // Git warns about each of these files, more than a pipe can hold.
+    git(root, &["config", "core.autocrlf", "true"]);
+    for i in 0..1200 {
+        let name = format!("many/a-rather-long-name-for-a-file-{i:0>60}.md");
+        write(root, &[(&name, "x\n")]);
+    }
+    // The user ignores a file everywhere, except in this project.
+    let user = tempdir().unwrap();
+    write(user.path(), &[(".config/git/ignore", "new.ts\n")]);
+    write(
+        root,
+        &[("new.ts", "import './a';\n"), ("b.ts", "import './new';\n")],
+    );
+    // Without the ignored file, the loop is behind an import that leads nowhere.
+    for status in ["indeterminate", "regression"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_archtuner"))
+            .args(["diff", "--worktree", "--json", "--root"])
+            .arg(root)
+            .env("HOME", user.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(v["status"], status);
+        assert!(v["files"].as_array().unwrap().len() > 1200);
+        git(root, &["config", "core.excludesFile", ""]);
+    }
 }
 
 #[test]
@@ -724,14 +829,16 @@ fn an_agent_sees_every_kind_of_cycle() {
         cycle["path"][0],
         json!({"file":"a.ts","line":2,"to":"c.ts"})
     );
-    // An import that could not be read now closes a loop.
-    let (dir, _) = repo(&[("a.ts", "import '@/q';\n"), ("b.ts", "import './a';\n")]);
+    // An import that could not be read now closes a loop, and another one does not.
+    let hidden = "import '@/q';\nimport '@/r';\n";
+    let (dir, _) = repo(&[("a.ts", hidden), ("b.ts", "import './a';\n"), ("c.ts", B)]);
     let root = dir.path();
-    write(root, &[("a.ts", A)]);
+    write(root, &[("a.ts", "import './b';\nimport './c';\n")]);
     let v = ask(root, "HEAD");
     assert_eq!(v["status"], "indeterminate");
     assert_eq!(v["cycles"][0]["kind"], "newly_visible");
     let doubt = &v["doubts"][0];
+    assert_eq!(v["doubts"].as_array().unwrap().len(), 1);
     assert_eq!(doubt["reason"], "newly_visible_link");
     assert_eq!(
         (&doubt["file"], &doubt["line"]),

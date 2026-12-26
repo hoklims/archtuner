@@ -2,7 +2,7 @@
 //! `pr --base BASE --worktree`, cut down to what it needs to correct its change.
 use super::{delta, input, report};
 use crate::cli::Args;
-use arch_engine::{J, R, model::site, service::Service};
+use arch_engine::{J, R, service::Service};
 use arch_protocol::{Backend, Fault};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, sync::Arc};
@@ -69,21 +69,24 @@ fn diff(service: &Service, base: &str) -> R<J> {
     Ok(answer(&result, broken_rules(&pair.head, &result)))
 }
 
-/// The new failures, with the link that breaks the rule when there is one.
+/// The new failures, with the new link that breaks the rule when there is one.
 fn broken_rules(head: &input::Scan, v: &J) -> Vec<J> {
     let rules = list(&head.summary["rules"]);
-    let edges = list(&head.graph["edges"]);
+    let modules = list(&head.graph["modules"]);
+    let path = |id: &J| modules.iter().find(|m| m["id"] == *id).map(|m| &m["path"]);
     let describe = |id: &J| {
         let rule = rules.iter().find(|r| r["id"] == *id);
-        let ends = rule.map(|r| list(&r["witness"])).unwrap_or_default();
-        let link = edges
-            .iter()
-            .find(|e| ends == [e["from"].clone(), e["to"].clone()]);
-        let place = link.map(site);
-        let modules = &mut list(&head.graph["modules"]).iter();
-        let to = link.and_then(|e| Some(&modules.find(|m| m["id"] == e["to"])?["path"]));
+        let link = match rule.map(|r| list(&r["witness"])) {
+            Some([from, to]) => {
+                let ends = (path(from), path(to));
+                let new = &mut list(&v["edges"]["added"]).iter();
+                new.find(|e| (Some(&e["from"]), Some(&e["to"])) == ends)
+            }
+            _ => None,
+        };
+        let part = |key: &str| link.map(|e| &e[key]);
         json!({"id":id,"reason":rule.map(|r| &r["reason"]),
-            "file":place.map(|p| &p["file"]),"line":place.map(|p| &p["line"]),"to":to})
+            "file":part("file"),"line":part("line"),"to":part("to")})
     };
     list(&v["new_rule_failures"]).iter().map(describe).collect()
 }
@@ -173,16 +176,21 @@ fn doubts(v: &J) -> Vec<J> {
     let item = |reason: &str, d: &J, message: String| json!({"reason":reason,"file":d["file"],"line":d["line"],"message":message});
     let place = |d: &J| format!("{}:{}", d["file"].as_str().unwrap_or("?"), d["line"]);
     let mut out = Vec::new();
-    if !list(&v["cycles"]["newly_observed"]).is_empty() {
-        for link in list(&v["edges"]["newly_observed"]) {
-            let to = link["to"].as_str().unwrap_or("?");
-            let message = format!(
-                "{} · This link to {to} is new, or was there and could not be seen. \
-                 It takes part in a cycle.",
-                place(link)
-            );
-            out.push(item("newly_visible_link", link, message));
-        }
+    let cycles = list(&v["cycles"]["newly_observed"]);
+    let inside = |link: &&J| {
+        let ends = [&link["from"], &link["to"]];
+        cycles
+            .iter()
+            .any(|c| ends.iter().all(|end| list(c).contains(end)))
+    };
+    for link in list(&v["edges"]["newly_observed"]).iter().filter(inside) {
+        let to = link["to"].as_str().unwrap_or("?");
+        let message = format!(
+            "{} · This link to {to} is new, or was there and could not be seen. \
+             It takes part in a cycle.",
+            place(link)
+        );
+        out.push(item("newly_visible_link", link, message));
     }
     for d in list(&v["doubts"]) {
         let reason = d["reason"].as_str().unwrap_or("?");
@@ -198,17 +206,25 @@ fn doubts(v: &J) -> Vec<J> {
         let message = format!("{} · {message}", place(i));
         out.push(item("unresolved_reference", i, message));
     }
-    for reason in list(&v["score"]["reasons"]).iter().filter_map(J::as_str) {
-        let message = match reason {
-            "new unresolved imports" | "new unresolved qualified paths" => continue,
-            "incomplete import coverage" if !new.is_empty() => continue,
-            "incomplete import coverage" => format!(
-                "Some imports of this project cannot be resolved ({} in all), so a hidden cycle \
-                 can never be ruled out here. This change adds none.",
-                v["head"]["unresolved_imports"]
-            ),
-            _ => format!("The two versions cannot be fully compared: {reason}."),
+    let reasons = list(&v["score"]["reasons"]).iter().filter_map(J::as_str);
+    let imports = "incomplete import coverage";
+    for reason in reasons
+        .clone()
+        .filter(|r| *r != imports && !r.starts_with("new unresolved"))
+    {
+        let message = format!("The two versions cannot be fully compared: {reason}.");
+        out.push(item("limited_comparison", &J::Null, message));
+    }
+    // Always true for some projects, so only when nothing says more.
+    if out.is_empty() && reasons.clone().any(|r| r == imports) {
+        let some = match v["head"]["unresolved_imports"].as_u64() {
+            Some(n) if n > 0 => format!("{n} imports of this project cannot be resolved"),
+            _ => "Some links of this project cannot be read".into(),
         };
+        let message = format!(
+            "{some}, so a hidden cycle can never be ruled out here. \
+             No new unresolved import was seen in this change."
+        );
         out.push(item("limited_comparison", &J::Null, message));
     }
     if out.is_empty() {

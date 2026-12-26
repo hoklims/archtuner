@@ -24,11 +24,12 @@ impl Scan {
     fn revision(
         repo: &Path,
         sha: Option<String>,
+        folder: &str,
         args: &Args,
         time: u64,
         excludes: Option<&[String]>,
     ) -> R<Self> {
-        let materialized = git_input::materialize(repo, sha.as_deref())?;
+        let materialized = git_input::materialize(repo, sha.as_deref(), folder)?;
         let root = materialized
             .dir
             .path()
@@ -40,6 +41,7 @@ impl Scan {
             root.to_str().ok_or("non-UTF8 temporary path")?.to_owned(),
         );
         quickstart::settings(&root, false, &mut flags)?;
+        quickstart::settings(&root.join(folder), false, &mut flags)?;
         let (mut raw, mut summary) = quickstart::capture(&flags, 100, time, excludes)
             .map_err(|e| format!("{}: {e}", sha.as_ref().map_or("working tree", |s| &s[..12])))?;
         if excludes.is_none() {
@@ -163,16 +165,25 @@ pub(super) struct Pair {
     pub(super) pull: J,
 }
 
-/// Add the settings of the project that no version holds, because Git ignores them
-/// or because they are those of a folder in the repository.
-fn beside(root: &Path, copy: &Worktree, args: &Args) -> R<Args> {
+/// Add the settings on the disk that neither version holds, because Git ignores them.
+/// They apply to both. When a version holds some, each one reads its own.
+fn unrecorded(copy: &Worktree, base: &str, folder: &str, args: &Args) -> R<Args> {
     let mut all = Args(args.0.clone());
-    quickstart::settings(root, false, &mut all)?;
-    if root == copy.top {
-        for name in ["policy", "forecast", "catalog"] {
-            let key = format!("--{name}");
-            if !args.0.contains_key(&key) && copy.holds(&format!(".archtuner/{name}.json"))? {
-                all.0.remove(&key);
+    quickstart::settings(&copy.top, false, &mut all)?;
+    quickstart::settings(&copy.top.join(folder), false, &mut all)?;
+    for (key, path) in ["--policy", "--forecast", "--catalog"]
+        .into_iter()
+        .zip(git_input::SETTINGS)
+    {
+        if args.0.contains_key(key) || !all.0.contains_key(key) {
+            continue;
+        }
+        for path in [path.to_owned(), format!("{folder}{path}")] {
+            if git_input::holds(copy.repo.path(), Some(base), &path)?
+                || git_input::holds(copy.repo.path(), None, &path)?
+            {
+                all.0.remove(key);
+                break;
             }
         }
     }
@@ -194,7 +205,7 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         .canonicalize()
         .map_err(|e| e.to_string())?;
     let remote;
-    let copy;
+    let mut copy = None;
     let settings;
     let mut args = args;
     let worktree = args.0.contains_key("--worktree");
@@ -215,9 +226,8 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         };
         let target = git_input::resolve(&root, base)?;
         let (repo, commit, head) = if worktree {
-            copy = git_input::worktree(&root)?;
-            settings = beside(&root, &copy, args)?;
-            args = &settings;
+            copy = Some(git_input::worktree(&root)?);
+            let copy = copy.as_ref().unwrap();
             (copy.repo.path(), copy.head.clone(), None)
         } else {
             let head = git_input::resolve(&root, args.get("--head", "HEAD"))?;
@@ -230,17 +240,33 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
             (repo, target, head, J::Null)
         }
     };
+    // A PR of another repository has nothing to do with this folder.
+    let folder = match number {
+        Some(_) => String::new(),
+        None => git_input::folder(&root)?,
+    };
+    if let Some(copy) = &copy {
+        settings = unrecorded(copy, &base, &folder, args)?;
+        args = &settings;
+    }
     let mut files = git_input::changes(repo, &base, head.as_deref())?;
     let time = now();
     // The head decides what is excluded. Reading the base with other limits
     // would turn an excluded area into added or removed modules.
-    let head = Scan::revision(repo, head, args, time, None)?;
+    let head = Scan::revision(repo, head, &folder, args, time, None)?;
     let excludes = head.excludes();
-    let base = match Scan::revision(repo, Some(base.clone()), args, time, Some(&excludes)) {
+    let base = match Scan::revision(
+        repo,
+        Some(base.clone()),
+        &folder,
+        args,
+        time,
+        Some(&excludes),
+    ) {
         // Everything the base had is excluded now. Its own limits make a report
         // possible, and the comparison says that the two sides differ.
         Err(e) if !excludes.is_empty() && e.contains("PORTABLE_NO_SUPPORTED_SOURCE") => {
-            Scan::revision(repo, Some(base), args, time, None)?
+            Scan::revision(repo, Some(base), &folder, args, time, None)?
         }
         other => other?,
     };
