@@ -50,6 +50,9 @@ impl Agent {
         let folders = [git_input::top(&root).ok(), Some(root)];
         let paths = folders.iter().flatten();
         let paths = paths.flat_map(|folder| git_input::SETTINGS.map(|path| folder.join(path)));
+        let opts = &service.opts;
+        let given = [&opts.policy, &opts.forecast, &opts.catalog];
+        let paths = paths.chain(given.into_iter().flatten().cloned());
         let settings = paths.filter_map(|path| Some((path.clone(), fs::read(path).ok()?)));
         Self {
             settings: settings.collect(),
@@ -70,6 +73,7 @@ impl Agent {
         ]);
         // Settings of the project are read in each version, like the command does.
         let origins = opts.settings_info(&service.config);
+        let mut hidden = Vec::new();
         for (name, path) in [
             ("policy", &opts.policy),
             ("forecast", &opts.forecast),
@@ -79,17 +83,19 @@ impl Agent {
                 .as_ref()
                 .filter(|_| origins[name]["origin"] == "explicit")
             {
+                hidden.push(path.clone());
                 let path = path.to_str().ok_or("non-UTF8 path")?;
                 flags.insert(format!("--{name}"), path.into());
             }
         }
         let pair = input::inputs("pr", &Args(flags), None)?;
-        let mut hidden = pair.unrecorded.iter();
-        if let Some(path) = hidden.find(|p| self.settings.get(*p) != fs::read(p).ok().as_ref()) {
+        hidden.extend(pair.unrecorded.iter().cloned());
+        let differs = |p: &&PathBuf| self.settings.get(*p) != fs::read(p).ok().as_ref();
+        if let Some(path) = hidden.iter().find(differs) {
             let name = path.strip_prefix(&opts.root).unwrap_or(path).display();
             return Err(format!(
-                "SETTINGS_CHANGED: {name} is not as it was when the server started, and Git does \
-                 not record it. A person must check it, then restart the server."
+                "SETTINGS_CHANGED: {name} is not as it was when the server started, and the answer \
+                 would not show it. A person must check it, then restart the server."
             ));
         }
         let result = delta::compare(&pair)?;

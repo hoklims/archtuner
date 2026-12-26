@@ -873,6 +873,34 @@ fn an_agent_cannot_change_settings_that_git_ignores() {
 }
 
 #[test]
+fn an_agent_cannot_change_the_settings_that_the_host_gives() {
+    let (dir, _) = repo(&[("a.ts", A), ("b.ts", B)]);
+    let other = tempdir().unwrap();
+    let default = include_str!("../examples/default-policy.json");
+    write(other.path(), &[("host.json", default)]);
+    let given = other.path().join("host.json");
+    let flags = ["--policy", given.to_str().unwrap()];
+    let ask = json!({"name":"arch_diff","arguments":{"base":"HEAD"}});
+    let requests = [("tools/call", ask.clone()), ("tools/call", ask)];
+    let replies = session(dir.path(), &flags, &requests, |answered| {
+        write(dir.path(), &[("b.ts", LOOP)]);
+        if answered == 1 {
+            let text = default.replace(
+                "\"rules\": []",
+                "\"exclude_paths\": [\"b.ts\"], \"rules\": []",
+            );
+            assert_ne!(text, default);
+            write(other.path(), &[("host.json", &text)]);
+        }
+    });
+    let answers = replies.iter().map(|r| &r["result"]["structuredContent"]);
+    let answers: Vec<_> = answers.collect();
+    assert_eq!(answers[0]["data"]["status"], "regression");
+    let message = answers[1]["error"]["message"].as_str().expect("an error");
+    assert!(message.starts_with("SETTINGS_CHANGED"), "{message}");
+}
+
+#[test]
 fn the_name_of_a_folder_does_not_hide_its_settings() {
     excluded_in("pkg", "pkg");
     excluded_in("p[k]g", "p[k]g");
