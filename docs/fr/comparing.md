@@ -37,6 +37,7 @@ ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou 
 Les paquets déclarés, les modules de Node.js, les styles, les images et les données comme les fichiers `.yml` ou `.sql` ne créent aucun doute. Certains changements restent invisibles :
 
 - Les captures enregistrées ne gardent pas trace des fichiers écartés, comme les fichiers `.vue` et les dossiers générés. Compare des commits pour les voir.
+- Des fichiers non lus, comme deux fichiers `.vue`, peuvent former un cycle entre eux. Sans import non résolu dans les fichiers lus, les modifier ne crée aucun doute.
 - Les réglages de Vite, webpack ou Babel, et un `tsconfig` hérité d’un paquet, ne sont pas lus. Modifier leur seul contenu ne crée aucun doute.
 - Un import calculé peut recevoir une nouvelle valeur d’un fichier modifié sans nouveau lien.
 - Un import calculé est supposé ne pas charger un test. Un fichier généré non plus, ni un alias dont la dernière partie n’est pas le nom du test. Seul un import qui nomme `x.test.ts` le charge.

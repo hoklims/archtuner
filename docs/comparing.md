@@ -41,6 +41,7 @@ ArchTuner cannot resolve every import, for example `import(name)` or an alias se
 Declared packages, Node.js modules, styles, images and data such as `.yml` or `.sql` files give no doubt. Some changes stay invisible:
 
 - Saved scans do not record files that the capture leaves out, such as `.vue` files and generated folders. Compare commits to see them.
+- Files that are not read, such as two `.vue` files, can form a cycle among themselves. Without an unresolved import in the files that are read, changing them gives no doubt.
 - Settings of Vite, webpack or Babel, and a `tsconfig` inherited from a package, are not read. A change to their content alone gives no doubt.
 - A computed import can receive a new value from a file that changes without any new link.
 - A computed import is assumed not to load a test. Neither is a generated file, nor an alias whose last part is not the name of the test. Only an import that names `x.test.ts` loads it.
