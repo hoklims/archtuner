@@ -63,7 +63,7 @@ fn block(v: &[Token], from: usize) -> bool {
     matches!(
         word(v, head),
         "function" | "class" | "interface" | "enum" | "namespace" | "module"
-    ) && word(v, head + 1) != "."
+    ) && !matches!(word(v, head + 1), "." | "=" | ":")
 }
 
 /// Whether another statement may start on this line, although `starts` reads it
@@ -71,13 +71,14 @@ fn block(v: &[Token], from: usize) -> bool {
 fn doubtful(v: &[Token], from: usize, i: usize) -> bool {
     let (previous, this) = (v[i - 1], v[i]);
     let goes_on = match this.word() {
-        "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | "." | "*" | "/" | "%" | "^" => true,
+        "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | "." | "*" | "%" | "^" => true,
         "extends" | "implements" => true,
         // The body of a function or a class.
         "{" => block(v, from) && previous.word() != "}",
         _ => false,
     };
-    this.line > previous.line && (previous.ends || previous.word() == ">") && !goes_on
+    let ends = previous.ends && previous.word() != "implements" || previous.word() == ">";
+    this.line > previous.line && ends && !goes_on
 }
 
 /// Whether a statement starts here, at the top level. Glue rather than cut on
@@ -168,18 +169,24 @@ fn statements<'a>(v: &[Token<'a>]) -> Vec<Statement<'a>> {
     let mut depth = 0usize;
     // A decorator belongs to the class that follows.
     let mut decorated = false;
+    let mut doing = false;
     for (i, t) in v.iter().enumerate() {
         if depth == 0 {
-            if i > current.from && !decorated {
+            // `if (a) b; else c` and `do a; while (b)`
+            let rest =
+                matches!(t.word(), "else" | "catch" | "finally") || t.word() == "while" && doing;
+            if i > current.from && !decorated && !rest {
                 if starts(v, current.from, i) {
                     current.to = i;
                     list.push(std::mem::take(&mut current));
                     current.from = i;
+                    doing = false;
                 } else if current.doubt.is_none() && doubtful(v, current.from, i) {
                     current.doubt = Some(i);
                 }
             }
             decorated = (decorated || t.word() == "@") && t.word() != "class";
+            doing |= t.word() == "do";
         }
         match t.word() {
             "(" | "[" | "{" => depth += 1,
@@ -317,7 +324,7 @@ fn variables<'a>(v: &[Token<'a>], from: usize, to: usize) -> (Vec<&'a str>, usiz
                 i = end + 1;
                 continue;
             }
-            let last = i + 1 == to || v[i + 1].line > v[i].line;
+            let last = i + 1 == to || v[i + 1].line > v[i].line && next != ">";
             let named = matches!(next, "=" | ":" | "," | ";" | "!") || last;
             if name(w) && (first || named) {
                 names.push(w);
@@ -589,7 +596,7 @@ impl<'a> Declarations<'a> {
         let next = word(v, i + 1);
         // `export default type as X` gives a value.
         let types = word(v, i) == "interface" || word(v, i) == "type" && !default;
-        if types && i < to && name(next) {
+        if types && i < to && name(next) && !opens(next) {
             self.types.push(next);
             if default {
                 self.items.entry("default").or_default().uses.insert(next);

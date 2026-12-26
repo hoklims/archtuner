@@ -510,6 +510,7 @@ fn neighbours_and_types_are_not_a_risk() {
         "export interface e<T = {}> extends F<typeof a> {\n  run: typeof a;\n}",
         "export interface e {}\n(x as e).run = a;",
         "export var e;\n(function (e) { e.x = 1; })(e || (e = {}));",
+        "export const e = 1.5.a + 2..a;",
     ] {
         let text = format!("import {{ a }} from './a';\nexport const other = () => a();\n{b}\n");
         let settings = r#"{"compilerOptions":{"paths":{"*":["./types/*"]}}}"#;
@@ -521,7 +522,9 @@ fn neighbours_and_types_are_not_a_risk() {
     for other in [
         "export function f()\n{\n  a(e);\n}",
         "export class f\n  extends T\n  implements U\n{\n  run = a(e);\n}",
+        "export class f implements\n  T\n{\n  run = a(e);\n}",
         "export const f\n  = a(e);",
+        "export const f: Map<\n  T,\n  e\n> = a();",
         "export const f = 1\n  , g = a(e);",
         "export const f = (x)\n  => a(e);",
         "export const f = x\n  && a(e);",
@@ -529,7 +532,6 @@ fn neighbours_and_types_are_not_a_risk() {
         "export const f = x\n  ? 1\n  : a(e);",
         "export const f = x\n  .run(a, e);",
         "export const f = x\n  * a(e);",
-        "export const f = x\n  / a(e);",
         "export const f = x\n  % a(e);",
         "export const f = x\n  ^ a(e);",
         "export const f = x\n  > a(e);",
@@ -557,6 +559,7 @@ fn a_line_that_may_start_a_statement_is_read_both_ways() {
         "const x = async",
         "const x = () => {}",
         "const x = y as T",
+        "const module = 1",
         "const x = y as () => void",
         "const x = {} as Record<string, unknown>",
         "let n = 1, m: Set<string>",
@@ -616,6 +619,14 @@ fn a_line_that_may_start_a_statement_is_read_both_ways() {
         "export const e = {}\nif (x) { e.run = 1 }\nelse a()",
         "let h = 0\nfor await (const x of a())\n  h = x\nexport const e = () => h",
         "const _1 = { run: a }\nexport const e = () => _1.run",
+        "let h = 0;\nif (a()) x();\nelse h = 1;\nexport const e = () => h;",
+        "let h = 0;\nif (x) h = 1;\nelse a();\nexport const e = () => h;",
+        "let h = 0;\ndo h++; while (a());\nexport const e = () => h;",
+        "let h = 0;\nif (x) do h++; while (a());\nexport const e = () => h;",
+        "declare function f(): Set<T>\ntry { h.x = 1 }\ncatch { a() }\nvar h = {}\nexport const e = () => h",
+        "const type = 'x'\nexport const e = {}\ntype in e || (e[type] = a)",
+        "const type = {}\ntype.x = a\nexport const e = () => type",
+        "export const e = {}\ntype T = string\n/x/.test(e.run = a)",
         "let h = 1, k\nis(h)\nexport const set = () => { k = a }\nexport const e = () => k",
     ] {
         let found = moved(&format!("import {{ a }} from './a';\n{b}\n"), &[]);
