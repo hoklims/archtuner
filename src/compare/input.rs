@@ -208,6 +208,8 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
     };
     let same = base.excludes() == excludes;
     let out = |path: &String| same && portable::path_excluded(path, &excludes);
+    let local = head.summary["profile"] == "portable-static-v1";
+    files.retain(|(_, _, new)| local || !git_input::ignored(new));
     files.retain(|(_, old, new)| !out(new) || old.as_ref().is_some_and(|old| !out(old)));
     Ok(Pair {
         base,

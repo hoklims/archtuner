@@ -115,7 +115,7 @@ jobs:
           jq -e '.status != "regression"' "$RUNNER_TEMP/review/comparison.json"
 ```
 
-The stricter `--fail-on-regression` option also fails on `indeterminate`. Outside Rust, that is the usual result as soon as a source file changes. In a repository that accepts outside contributions, pin a release and supply your own policy. [Comparing commits and pull requests](docs/comparing.md)
+The stricter `--fail-on-regression` option also fails on `indeterminate`. In TypeScript and JavaScript, that happens only when the change could hide a new cycle, and the report names the file to look at. In the other languages outside Rust, it is the usual result as soon as a source file changes. In a repository that accepts outside contributions, pin a release and supply your own policy. [Comparing commits and pull requests](docs/comparing.md)
 
 ## What it understands
 

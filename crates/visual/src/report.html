@@ -239,6 +239,18 @@ function reviewSummary(r){
     'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués'};
   add(panel,'p',r.score.comparable?'Dérive · '+drift(r.base)+' → '+drift(r.head):
     'Dérive non comparée · '+r.score.reasons.map(x=>reasons[x]||x).join(', ')+'.');
+  const doubt=d=>{
+    const at=p=>p.line?p.file+':'+p.line:p.file;
+    return {open_import_changed:()=>at(d)+' · Import non résolu ajouté, déplacé ou modifié. Il pourrait fermer un cycle.',
+      new_link_reaches_open_import:()=>at(d)+' · Import non résolu, atteint par le lien nouveau ou déplacé '+at(d.link)+' → '+d.link.to+'. Un cycle peut être caché.',
+      unread_file_changed:()=>at(d)+' · Fichier modifié mais non lu. L’import '+at(d.open)+' pourrait y mener.',
+      language_without_open_imports:()=>at(d)+' · Les imports non résolus ne sont suivis qu’en TypeScript et JavaScript.',
+      hard_rule_not_decided:()=>d.detail+' · Cette règle obligatoire n’a pas pu être vérifiée.',
+      open_imports_not_listed:()=>'Une capture ne liste pas tous ses imports non résolus.'}[d.reason]?.()||d.reason
+  };
+  const doubts=r.doubts||[];
+  if(doubts.length)add(panel,'p',count(doubts.length,'doute','doutes')+' à lever.');
+  for(const d of doubts.slice(0,5))add(panel,'p',doubt(d),'mono');
   if(c.newly_observed.length)add(panel,'p','La résolution de certains imports a changé. Un cycle nouvellement visible peut être antérieur à cette révision.');
   for(const edge of (r.edges.newly_observed||[]).slice(0,4))
     add(panel,'p','Lien potentiellement antérieur · '+edge.file+':'+edge.line+' → '+edge.to,'mono');

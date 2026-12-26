@@ -36,6 +36,40 @@ fn cycle_path(path: &J) -> String {
     format!("{chain} → {end}")
 }
 
+/// What a doubt means, for a reader who knows neither files nor reasons.
+fn doubt(d: &J, code: impl Fn(&str) -> String) -> String {
+    let at = |p: &J| match p["line"].as_u64() {
+        Some(line) => code(&format!("{}:{line}", string(&p["file"]))),
+        None => code(string(&p["file"])),
+    };
+    match string(&d["reason"]) {
+        "open_import_changed" => format!(
+            "{} · This change adds, moves or alters an import that cannot be resolved. It could close a cycle.",
+            at(d)
+        ),
+        "new_link_reaches_open_import" => format!(
+            "{} · This import cannot be resolved, and the new or moved link {} → {} leads to it. A cycle could be hidden.",
+            at(d),
+            at(&d["link"]),
+            code(string(&d["link"]["to"]))
+        ),
+        "unread_file_changed" => format!(
+            "{} · This changed file is not read, and the import at {} could lead to it.",
+            at(d),
+            at(&d["open"])
+        ),
+        "language_without_open_imports" => format!(
+            "{} · Unresolved imports are followed only in TypeScript and JavaScript.",
+            at(d)
+        ),
+        "hard_rule_not_decided" => format!(
+            "{} · This hard rule could not be decided.",
+            code(string(&d["detail"]))
+        ),
+        _ => "A scan does not list all its unresolved imports.".into(),
+    }
+}
+
 pub(super) fn summary(v: &J) -> String {
     let mut out = String::new();
     let (a, b, c, pr) = (&v["base"], &v["head"], &v["cycles"], &v["pull_request"]);
@@ -91,6 +125,17 @@ pub(super) fn summary(v: &J) -> String {
                 .join(", ")
         )
         .unwrap();
+    }
+    let doubts = list(&v["doubts"]);
+    if !doubts.is_empty() {
+        out.push_str("### Why this is not clear\n\n");
+        for d in doubts.iter().take(8) {
+            writeln!(out, "- {}", doubt(d, code)).unwrap();
+        }
+        if doubts.len() > 8 {
+            writeln!(out, "\n{} in total.", doubts.len()).unwrap();
+        }
+        out.push('\n');
     }
     writeln!(out, "| Observed | {origin} | Head |\n|---|---:|---:|").unwrap();
     for (key, name) in [
@@ -252,6 +297,14 @@ pub(super) fn terminal(v: &J) -> String {
                 .join(", ")
         )
         .unwrap();
+    }
+    let doubts = list(&v["doubts"]);
+    for d in doubts.iter().take(5) {
+        let text = doubt(d, |s| s.escape_debug().to_string());
+        writeln!(out, "Doubt: {text}").unwrap();
+    }
+    if doubts.len() > 5 {
+        writeln!(out, "Doubts: {} in total", doubts.len()).unwrap();
     }
     for item in list(&v["imports"]["added"])
         .iter()

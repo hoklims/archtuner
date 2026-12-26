@@ -161,7 +161,7 @@ fn validate_path(path: &str) -> R<()> {
     Ok(())
 }
 
-fn ignored(path: &str) -> bool {
+pub(crate) fn ignored(path: &str) -> bool {
     path.split('/').any(|p| {
         let p = p.to_ascii_lowercase();
         p.starts_with(".env")
@@ -380,6 +380,7 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
     )?;
     let mut fields = diff.split_terminator('\0');
     let mut result = Vec::new();
+    let mut entries = 0;
     while let Some(status) = fields.next() {
         let old = if status.starts_with('R') {
             let path = fields.next().ok_or("missing old Git path")?;
@@ -390,18 +391,31 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
         };
         let path = fields.next().ok_or("missing Git path")?;
         validate_path(path)?;
-        let entry = match (old.filter(|p| !ignored(p)), ignored(path)) {
-            (Some(from), true) => ("D", None, from),
-            (Some(from), false) => ("R", Some(from.to_owned()), path),
+        let mut from = old.filter(|p| !ignored(p));
+        let hidden = ignored(path);
+        // Two changes, as an import can lead to the new path.
+        if let Some(from) = from.take_if(|_| hidden) {
+            result.push(("D".to_owned(), None, from.to_owned()));
+        }
+        let entry = match (from, hidden) {
+            (Some(from), _) => ("R", Some(from.to_owned()), path),
+            // An import can still lead to this code, which is never read.
+            (None, true)
+                if portable::script(path) == Some(true)
+                    && !path.split('/').any(|p| p == "node_modules") =>
+            {
+                (if status == "D" { status } else { "M" }, None, path)
+            }
             (None, true) => continue,
             (None, false) if old.is_some() => ("A", None, path),
             (None, false) if matches!(status, "A" | "D" | "M") => (status, None, path),
             (None, false) if status == "T" && !reject_symlink(path) => continue,
             _ => return Err(format!("unsupported Git change {status}: {path}")),
         };
-        if result.len() == MAX_FILES {
+        if entries == MAX_FILES {
             return Err("too many changed files".into());
         }
+        entries += 1;
         result.push((entry.0.to_owned(), entry.1, entry.2.to_owned()));
     }
     Ok(result)

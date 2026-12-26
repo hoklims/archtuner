@@ -18,6 +18,19 @@ pub(super) fn language(file: &str) -> Option<Lang> {
     })
 }
 
+/// Whether a changed file can hold JavaScript (`Some(true)`) or decides the links
+/// of another language (`Some(false)`).
+pub fn script(path: &str) -> Option<bool> {
+    let path = path.to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or("");
+    match name.rsplit_once('.')?.1 {
+        "vue" | "svelte" | "astro" | "mdx" | "gts" | "gjs" | "marko" | "riot" => Some(true),
+        "coffee" | "es6" | "jsm" | "ls" | "civet" | "imba" => Some(true),
+        _ if name == "go.mod" => Some(false),
+        _ => language(name).map(|l| matches!(l, "javascript" | "typescript")),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Token<'a> {
     pub line: usize,
