@@ -935,7 +935,7 @@ impl JsResolver {
 
     /// Other files that this import loads on another platform or by another
     /// entry of a manifest. `target` is the one that `resolve` found. `unread`
-    /// tells which files exist or can exist without being a source.
+    /// gives the file behind a path that is no source, if there can be one.
     pub fn others(
         &self,
         file: &str,
@@ -943,7 +943,7 @@ impl JsResolver {
         import_kind: &str,
         target: &str,
         sources: &Map<String, (Lang, String)>,
-        unread: impl Fn(&str) -> bool,
+        unread: impl Fn(&str) -> Option<String>,
     ) -> Set<String> {
         let mut found = Set::new();
         let missed = RefCell::default();
@@ -1005,9 +1005,10 @@ impl JsResolver {
             }
         }
         found.remove(target);
-        found.remove(file);
-        let missed = missed.into_inner().into_iter().filter(|path| unread(path));
-        missed.chain(found.into_iter().map(str::to_owned)).collect()
+        let missed = missed.into_inner();
+        let missed = missed.iter().filter_map(|path| unread(path));
+        let found = found.into_iter().map(str::to_owned);
+        found.chain(missed).filter(|f| f != file).collect()
     }
 
     fn find<'a>(
@@ -1939,7 +1940,7 @@ fn split_package_spec(spec: &str) -> (&str, String) {
     }
 }
 
-fn strip_js_extension(s: &str) -> Option<&str> {
+pub(super) fn strip_js_extension(s: &str) -> Option<&str> {
     for ext in [".js", ".mjs", ".cjs", ".jsx", ".d.ts", ".d.mts", ".d.cts"] {
         if let Some(stripped) = s.strip_suffix(ext) {
             return Some(stripped);

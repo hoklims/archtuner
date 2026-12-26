@@ -3,7 +3,7 @@
 
 use super::{
     extract::{imports, may_hold_elements, overlooked, Import},
-    js_config::{JsResolver, Settings},
+    js_config::{strip_js_extension, JsResolver, Settings},
     lex::{language, script, Lang},
     paths::{dir, join, skip},
     resolve::Index,
@@ -132,14 +132,28 @@ impl<'a> Project<'a> {
         asset(path) && !self.stems.contains(&name)
     }
 
-    /// Whether a manifest that names this file leads to code that is not read. A
-    /// file of a build folder counts as the source that it comes from.
-    pub fn unread(&self, path: &str) -> bool {
+    /// The code to which a manifest leads with this path when no source fits: a
+    /// test, a file too large to read or one that is never read. A file of a build
+    /// folder counts as the source that it comes from.
+    pub fn unread(&self, path: &str) -> Option<String> {
+        let code = |f: &str| matches!(language(f), Some("javascript" | "typescript"));
         let built = |name: &str| matches!(name, "dist" | "build" | "out");
-        let mut names = dir(path).split('/');
-        component(path)
-            || script(path) == Some(true) && self.digests.contains_key(path)
-            || names.any(|name| skip(&name.to_ascii_lowercase()) && !built(name))
+        let hidden = |name: &str| skip(&name.to_ascii_lowercase()) && !built(name);
+        if component(path)
+            || path.split('/').any(hidden)
+            || code(path) && self.digests.contains_key(path)
+        {
+            return Some(path.to_owned());
+        }
+        let stem = strip_js_extension(path).unwrap_or(path);
+        ["", "/index"].iter().find_map(|index| {
+            let start = format!("{stem}{index}.");
+            let files = self.digests.range(start.clone()..).map(|(f, _)| f);
+            let mut files = files.take_while(|f| f.starts_with(&start));
+            // Not `b.test.ts` for `b`.
+            let found = files.find(|f| code(f) && !f[start.len()..].contains(['.', '/']));
+            found.cloned()
+        })
     }
 
     /// Whether `baseUrl` can give a package name to a file that is not read.
@@ -241,8 +255,10 @@ impl<'a> Open<'a> {
         let whole = path.is_empty().then(|| &project.digests[file]);
         let sources = project.candidates(file, lang, import, project.sources);
         let tests = project.candidates(file, lang, import, project.tests);
-        let (mut sources, tests) = (sources.unwrap_or_default(), tests.unwrap_or_default());
+        let (mut sources, mut tests) = (sources.unwrap_or_default(), tests.unwrap_or_default());
         sources.extend(others.iter().map(String::as_str));
+        let others = others.iter().filter_map(|f| project.tests.get_key_value(f));
+        tests.extend(others.map(|(f, _)| f.as_str()));
         // `.` and `..` name a folder.
         let target = match path.starts_with('.') {
             true => join(dir(file), path).unwrap_or_default(),

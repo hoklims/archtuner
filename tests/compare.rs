@@ -2116,6 +2116,21 @@ fn a_manifest_can_also_lead_to_a_file_that_is_not_read() {
             "core/big.ts",
         ),
         (
+            core(r#"{"browser":"./big.js","default":"./node.ts"}"#),
+            "core",
+            "core/big.ts",
+        ),
+        (
+            core(r#"{"browser":"./password.ts","default":"./node.ts"}"#),
+            "core",
+            "core/password.ts",
+        ),
+        (
+            r#"{"browser":{"./node.ts":"./spec/web.ts"}}"#.to_owned(),
+            "./core/node",
+            "core/spec/web.ts",
+        ),
+        (
             r#"{"browser":{"./node.ts":"./App.vue"}}"#.to_owned(),
             "./core/node",
             "core/App.vue",
@@ -2139,9 +2154,11 @@ fn a_manifest_can_also_lead_to_a_file_that_is_not_read() {
             entry,
             (unread, text),
         ];
-        let back = format!("import '../main';\n{text}");
+        let up = "../".repeat(unread.matches('/').count());
+        let back = format!("import '{up}main';\n{text}");
         let doubt = format!("unread_file_changed {unread}:null");
-        commits(&base, &[(unread, &back)], "indeterminate", &[&doubt]);
+        let v = commits(&base, &[(unread, &back)], "indeterminate", &[&doubt]);
+        assert_eq!(v["doubts"][0]["open"], json!({"file":"main.ts","line":1}));
         commits(&base, &[("core/other.ts", "f();\n")], "clear", &[]);
     }
     // A compiled file stands for its source, and declarations hold no code.

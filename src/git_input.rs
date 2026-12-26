@@ -412,10 +412,10 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
             (None, false) if status == "T" && !reject_symlink(path) => continue,
             _ => return Err(format!("unsupported Git change {status}: {path}")),
         };
-        if result.len() >= MAX_FILES {
-            return Err("too many changed files".into());
-        }
         result.push((entry.0.to_owned(), entry.1, entry.2.to_owned()));
+    }
+    if result.len() > MAX_FILES {
+        return Err("too many changed files".into());
     }
     Ok(result)
 }
