@@ -3,7 +3,10 @@
 //! This profile cannot attest to compile-time bindings, tests, or public APIs.
 
 use crate::fingerprint::digest;
+use js_config::is_js_config_manifest;
+pub use js_config::{extends_candidates, is_extends_root};
 use lex::{language, Lang};
+use open::MAX_UNKNOWN;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs;
@@ -14,6 +17,7 @@ mod declarations;
 mod extract;
 mod js_config;
 mod lex;
+mod open;
 mod paths;
 mod resolve;
 mod scan;
@@ -26,7 +30,6 @@ pub const MAX_CONFIG_FILE: usize = 512 * 1024;
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 const MAX_EVIDENCE: usize = 5;
-const MAX_UNKNOWN: usize = 1_000;
 /// Imported names, declarations and uses described for one project. Files that
 /// do not fit keep only their links.
 const MAX_DETAILS: usize = 200_000;
@@ -83,14 +86,6 @@ fn skip(name: &str) -> bool {
         || name.contains("api_key")
 }
 
-fn is_js_config_manifest(name: &str) -> bool {
-    name == "package.json"
-        || name == "tsconfig.json"
-        || name == "jsconfig.json"
-        || (name.starts_with("tsconfig.") && name.ends_with(".json"))
-        || (name.starts_with("jsconfig.") && name.ends_with(".json"))
-}
-
 fn manifest(name: &str) -> bool {
     is_js_config_manifest(name)
         || matches!(
@@ -116,6 +111,18 @@ fn manifest(name: &str) -> bool {
         || name.ends_with(".csproj")
 }
 
+/// Whether a changed file can hold JavaScript (`Some(true)`) or decides the links
+/// of another language (`Some(false)`).
+pub fn script(path: &str) -> Option<bool> {
+    let path = path.to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or("");
+    match name.rsplit_once('.')?.1 {
+        "vue" | "svelte" | "astro" | "mdx" => Some(true),
+        _ if name == "go.mod" => Some(false),
+        _ => language(name).map(|l| matches!(l, "javascript" | "typescript")),
+    }
+}
+
 /// Apply the same source and manifest filters when reading Git objects.
 pub fn accepts_path(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
@@ -132,34 +139,6 @@ pub fn accepts_referenced_config(path: &str) -> bool {
     !path.split('/').any(skip)
         && path.ends_with(".json")
         && path.rsplit('/').next() != Some("package.json")
-}
-
-/// Whether capture starts following `extends` from this file.
-pub fn is_extends_root(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-    name != "package.json" && is_js_config_manifest(&name)
-}
-
-/// Candidate files for each relative `extends` entry, in lookup order.
-/// Lazy because joined paths can be far larger than the config that lists them.
-pub fn extends_candidates<'a>(
-    path: &'a str,
-    text: &str,
-) -> impl Iterator<Item = Vec<String>> + use<'a> {
-    let base = paths::dir(path);
-    js_config::extract_extends(text)
-        .into_iter()
-        .filter(|spec| spec.starts_with("./") || spec.starts_with("../"))
-        .filter_map(move |spec| paths::join(base, &spec))
-        .map(|target| {
-            if target.ends_with(".json") {
-                vec![target]
-            } else if target.is_empty() {
-                vec![".json".to_owned(), "tsconfig.json".to_owned()]
-            } else {
-                vec![format!("{target}.json"), format!("{target}/tsconfig.json")]
-            }
-        })
 }
 
 fn test_file(path: &str) -> bool {
@@ -320,6 +299,8 @@ struct Inventory {
     unread_configs: Set<String>,
     excludes: Vec<String>,
     tests: Set<String>,
+    /// Text of the JavaScript and TypeScript tests.
+    test_sources: Map<String, (Lang, String)>,
     names: Set<String>,
     skipped: usize,
     bytes: u64,
@@ -448,7 +429,11 @@ impl Inventory {
                 return Err("PORTABLE_INPUT_LIMIT".into());
             }
             self.files.insert(relative.clone(), digest(&data));
-            if test_file(&relative) && lang.is_some() {
+            if let Some(lang) = lang.filter(|_| test_file(&relative)) {
+                if matches!(lang, "javascript" | "typescript") {
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    self.test_sources.insert(relative.clone(), (lang, text));
+                }
                 self.tests.insert(relative);
                 continue;
             }
@@ -623,22 +608,6 @@ fn looping<'a>(links: &Links<'a>) -> Set<&'a str> {
     left.into_keys().collect()
 }
 
-/// Files that hold no code, such as styles or images.
-fn asset(path: &str) -> bool {
-    let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
-    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
-    matches!(
-        ext,
-        "css" | "scss" | "sass" | "less" | "json" | "svg" | "png" | "jpg" | "jpeg"
-    ) || matches!(
-        ext,
-        "gif" | "webp" | "avif" | "ico" | "woff" | "woff2" | "ttf" | "otf"
-    ) || matches!(
-        ext,
-        "mp3" | "mp4" | "webm" | "wav" | "txt" | "md" | "html" | "wasm"
-    )
-}
-
 /// The names one file takes from others and what its declarations need, with
 /// the number of entries. `find` gives a module, nothing for code outside the
 /// project, or an error.
@@ -800,9 +769,15 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
     let mut resolved = 0usize;
     // Files with an import that can lead anywhere in the project.
     let mut unsettled = Set::new();
-    let outside = |file: &str, path: &str, reason: &str| {
-        reason == "package_or_alias" && js_resolver.installs(file, path) || asset(path)
-    };
+    let project = open::Project::new(
+        &index,
+        [&analyzed_sources, &inv.test_sources],
+        &inv.files,
+        &inv.go_roots,
+        &js_resolver,
+        js_config::Settings::new(&inv.json_configs, &inv.files),
+    );
+    let mut open = open::Open::default();
     for (file, lang, imports) in &extracted {
         for import in imports {
             let result = index.resolve(
@@ -845,9 +820,10 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                     if other.is_err()
                         && matches!(*lang, "javascript" | "typescript")
                         && import.kind != "type"
-                        && !outside(file, &import.path, reason)
+                        && !project.outside(file, &import.path, reason)
                     {
                         unsettled.insert(&mapping[file]);
+                        open.add(&project, file, lang, import, reason);
                     }
                     *unknown_reasons.entry(reason).or_insert(0usize) += 1;
                     if unknown.len() < MAX_UNKNOWN {
@@ -858,7 +834,12 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 }
             }
         }
+        if matches!(*lang, "javascript" | "typescript") {
+            open.add_overlooked(&project, file, lang, imports);
+        }
     }
+    let runtime = links.iter().filter(|(_, e)| e.count > e.type_only);
+    let open_imports = open.report(&project, runtime.map(|(link, _)| *link));
     let mut described = Map::new();
     let mut room = MAX_DETAILS;
     for file in looping(&links) {
@@ -866,9 +847,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         if !matches!(*lang, "javascript" | "typescript") {
             continue;
         }
-        // Type assertions look like elements, so these files cannot hold any.
-        let jsx = !file.ends_with(".ts") && !file.ends_with(".mts") && !file.ends_with(".cts");
-        let Some(found) = declarations::declarations(text, jsx) else {
+        let Some(found) = declarations::declarations(text, extract::may_hold_elements(file)) else {
             continue;
         };
         let find = |path: &str, kind| {
@@ -882,7 +861,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             let roots = &inv.go_roots;
             match index.resolve(file, lang, &import, &analyzed_sources, roots, &js_resolver) {
                 Ok(to) if to != file => Ok(Some(to)),
-                Err(reason) if outside(file, path, reason) => Ok(None),
+                Err(reason) if project.outside(file, path, reason) => Ok(None),
                 _ => Err(()),
             }
         };
@@ -961,7 +940,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             "unresolved_imports":unresolved,"public_signatures":0,
             "complete":false,"imports_complete":false,"public_api_complete":false,
             "syntax_complete":false,"semantic_complete":false,
-            "limitations":limitations}
+            "limitations":limitations,"open_imports":open_imports}
     });
     if !described.is_empty() {
         report["declarations"] = json!({"modules":described,"unsettled":unsettled});

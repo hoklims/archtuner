@@ -1385,3 +1385,243 @@ fn portable_declarations_stay_small() {
     let described = v["declarations"]["modules"].as_object().unwrap().len();
     assert!((2..6).contains(&described), "{described}");
 }
+
+/// Each import that can lead anywhere, as `file:line reason`.
+fn open(v: &Value) -> Vec<String> {
+    let list = &v["coverage"]["open_imports"];
+    let items = list["items"].as_array().expect("open imports are listed");
+    assert_eq!(list["count"], items.len());
+    assert_eq!(list["truncated"], false);
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    items
+        .iter()
+        .map(|i| format!("{}:{} {}", text(&i["file"]), i["line"], text(&i["reason"])))
+        .collect()
+}
+
+#[test]
+fn portable_lists_open_imports_without_their_text() {
+    let v = Tree::new(&[
+        ("package.json", r#"{"dependencies":{"react":"^19"}}"#),
+        (
+            "a.ts",
+            "import 'react';\nimport 'node:fs';\nimport './a.css';\nimport './b';\nimport type { T } from '@/types';\nimport '@/hidden';\nimport(`./p/${n}`);\n",
+        ),
+        ("b.ts", "import './App.vue';\n"),
+        ("m.py", "import missing\n"),
+    ])
+    .read();
+    assert_eq!(
+        open(&v),
+        [
+            "a.ts:6 package_or_alias",
+            "a.ts:7 unsupported_or_dynamic",
+            "b.ts:1 external_or_missing"
+        ]
+    );
+    assert!(!v["coverage"].to_string().contains("hidden"));
+    assert_eq!(v["coverage"]["imports_complete"], false);
+}
+
+#[test]
+fn portable_lists_imports_that_the_graph_overlooks() {
+    let names: String = (0..300).map(|i| format!("n{i}, ")).collect();
+    let long = format!("import {{ {names} }} from './b';\n");
+    let named = format!("import all, {{ {names} }} from './b';\n");
+    let types = format!("import type {{ {names} }} from './b';\n");
+    let object = format!("export default {{ {names} }};\n");
+    let request = "const { createRequire } = modules;\n";
+    let renamed = format!("{request}const load = createRequire(import.meta.url);\n");
+    let usual = format!("{request}const require = createRequire(import.meta.url);\n");
+    let quote =
+        "export const A = () => <p>Don't</p>;\nexport const L = lazy(() => import('./b'));\n";
+    let slashes = "export const A = () => <p>a // b</p>; import('./b');\n";
+    let comment = "export const A = () => <p>image/* only</p>;\nimport('./b');\n";
+    for (file, text, lines) in [
+        (
+            "a.ts",
+            "export const m = import.meta.glob('./*.ts');\n",
+            &[1][..],
+        ),
+        ("a.ts", "\nconst m = require.context('./', true);\n", &[2]),
+        ("a.ts", "import.meta.webpackContext('./');\n", &[1]),
+        ("a.ts", "module.require('./b');\n", &[1]),
+        ("a.ts", &renamed, &[2]),
+        ("a.ts", &usual, &[]),
+        ("a.ts", &long, &[1]),
+        ("a.ts", &named, &[1]),
+        ("a.ts", &types, &[]),
+        ("a.ts", &object, &[]),
+        ("a.tsx", quote, &[2]),
+        ("a.tsx", slashes, &[1]),
+        ("a.tsx", comment, &[2]),
+        // The strict reader gives up, so something may be left out.
+        ("a.ts", "f() 'x import(' y\n", &[1]),
+        (
+            "a.ts",
+            "// import './b'\nconst s = \"import './b'\";\n",
+            &[],
+        ),
+    ] {
+        let v = Tree::new(&[(file, text), ("b.ts", "")]).read();
+        let found = &v["coverage"]["open_imports"]["items"];
+        let found = found.as_array().expect("open imports are listed").iter();
+        let found: Vec<_> = found.map(|i| i["line"].as_u64().unwrap()).collect();
+        assert_eq!(found, lines, "{text:.60}");
+        // The graph and its diagnostics keep their meaning.
+        assert_eq!(v["graph"]["edges"], json!([]), "{text:.60}");
+        assert_eq!(v["coverage"]["unresolved_imports"], 0, "{text:.60}");
+    }
+}
+
+#[test]
+fn portable_does_not_take_project_code_for_external() {
+    let workspace = r#"{"workspaces":["packages/*"]}"#;
+    let app =
+        r#"{"name":"@acme/app","dependencies":{"@acme/keys":"^1.0.0","zod":"^3","@other/x":"1"}}"#;
+    let v = Tree::new(&[
+        ("package.json", workspace),
+        ("packages/app/package.json", app),
+        (
+            "packages/app/a.ts",
+            "import '@acme/keys';\nimport 'zod';\nimport '@other/x';\nimport '~/theme.css';\nimport '~/plain.css';\nimport '~/data.json';\n",
+        ),
+        ("packages/app/theme.css.ts", ""),
+        ("packages/app/tests/data.json.ts", ""),
+        ("packages/keys/package.json", r#"{"name":"@acme/keys"}"#),
+        ("packages/keys/index.ts", ""),
+    ])
+    .read();
+    assert_eq!(
+        open(&v),
+        [
+            "packages/app/a.ts:1 package_or_alias",
+            "packages/app/a.ts:4 package_or_alias",
+            "packages/app/a.ts:6 package_or_alias"
+        ]
+    );
+    // One package alone can use others of the same scope from a registry.
+    let v = Tree::new(&[
+        ("package.json", app),
+        ("a.ts", "import '@acme/keys';\nimport '@acme/none';\n"),
+    ])
+    .read();
+    assert_eq!(open(&v), ["a.ts:2 package_or_alias"]);
+}
+
+#[test]
+fn portable_open_imports_keep_their_identity_until_their_meaning_changes() {
+    let id = |files: &[(&str, &str)]| {
+        let v = Tree::new(files).read();
+        let list = &v["coverage"]["open_imports"]["items"];
+        assert_eq!(list.as_array().map(Vec::len), Some(1), "{files:?}");
+        list[0]["id"].as_str().unwrap().to_owned()
+    };
+    let source = ("p/a.ts", "import '@/x';\n");
+    let known = id(&[source]);
+    // A comment above, other settings elsewhere, a release.
+    assert_eq!(id(&[("p/a.ts", "// x\nimport '@/x';\n")]), known);
+    assert_eq!(id(&[source, ("q/tsconfig.json", "{}")]), known);
+    let package = |text| id(&[source, ("package.json", text)]);
+    let first = package(r#"{"version":"1.0.0","dependencies":{"x":"1"}}"#);
+    let release = package(r#"{"version":"1.0.1","dependencies":{"x":"2"}}"#);
+    assert_eq!(first, release);
+    for files in [
+        &[("p/a.ts", "import '@/y';\n")][..],
+        &[("q/a.ts", "import '@/x';\n")],
+        &[("p/a.ts", "export * from '@/x';\n")],
+        &[source, ("p/tsconfig.json", "{}")],
+        &[source, ("package.json", r##"{"imports":{"#x":"./x.ts"}}"##)],
+        &[
+            source,
+            ("package.json", r#"{"dependencies":{"@/x":"file:x"}}"#),
+        ],
+    ] {
+        assert_ne!(id(files), known, "{files:?}");
+    }
+    // The settings that a config extends or references count too.
+    let through = |text| {
+        let base = ("shared/base.json", text);
+        id(&[
+            source,
+            ("p/tsconfig.json", r#"{"extends":"../shared/base"}"#),
+            base,
+        ])
+    };
+    assert_ne!(
+        through("{}"),
+        through(r#"{"compilerOptions":{"strict":true}}"#)
+    );
+    // Settings do not decide where a relative path leads.
+    let relative = ("p/a.ts", "import './App.vue';\n");
+    assert_eq!(id(&[relative]), id(&[relative, ("p/tsconfig.json", "{}")]));
+    // Without its text, any edit of the file can change where an import leads.
+    let computed = |text| id(&[("a.ts", text)]);
+    assert_ne!(
+        computed("const D = './p/';\nimport(D + n);\n"),
+        computed("const D = './q/';\nimport(D + n);\n")
+    );
+    // Several files fit: which ones is part of the identity.
+    let several = |file| id(&[("a.ts", "import './x';\n"), ("x.js", ""), (file, "")]);
+    assert_ne!(several("x.ts"), several("x/index.ts"));
+}
+
+#[test]
+fn portable_open_import_list_is_bounded_apart_from_the_diagnostics() {
+    let many = |name: &str| -> String {
+        (0..1001)
+            .map(|i| format!("import '{name}{i}';\n"))
+            .collect()
+    };
+    let packages: Vec<_> = (0..1001).map(|i| format!("\"x{i}\":\"1\"")).collect();
+    let packages = format!("{{\"dependencies\":{{{}}}}}", packages.join(","));
+    let v = Tree::new(&[("a.ts", &many("x")), ("package.json", &packages)]).read();
+    assert_eq!(v["graph"]["unresolved"]["truncated"], true);
+    assert_eq!(
+        v["coverage"]["open_imports"],
+        json!({"count":0,"items":[],"tests":[],"truncated":false})
+    );
+    let v = Tree::new(&[("a.ts", &many("@/x"))]).read();
+    let list = &v["coverage"]["open_imports"];
+    assert_eq!(list["count"], 1001);
+    assert_eq!(list["truncated"], true);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1000);
+}
+
+#[test]
+fn portable_lists_tests_that_lead_back_to_the_program() {
+    let entered = |files: &[(&str, &str)]| {
+        let v = Tree::new(files).read();
+        let list = v["coverage"]["open_imports"]["tests"].as_array();
+        let list = list.expect("tests are listed").iter();
+        list.map(|t| format!("{} {}:{}", t["file"], t["open"]["file"], t["open"]["line"]))
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (
+        ("a.ts", "\nimport './tests/h';\n"),
+        ("b.ts", "import './a';\n"),
+    );
+    let found = "\"tests/h.ts\" \"a.ts\":2";
+    // Back to the importer, even if nothing else imports it.
+    assert_eq!(entered(&[a, ("tests/h.ts", "import '../a';\n")]), [found]);
+    assert_eq!(
+        entered(&[a, b, ("tests/h.ts", "import '../b';\n")]),
+        [found]
+    );
+    assert_eq!(entered(&[a, ("tests/h.ts", "import(name);\n")]), [found]);
+    // Through another test.
+    assert_eq!(
+        entered(&[
+            a,
+            b,
+            ("tests/h.ts", "import './k';\n"),
+            ("tests/k.ts", "import '../b';\n"),
+            ("tests/other.ts", "import '../b';\n"),
+        ]),
+        [found, "\"tests/k.ts\" \"a.ts\":2"]
+    );
+    for text in ["", "import '../c';\n", "import type { A } from '../a';\n"] {
+        let files = [a, ("tests/h.ts", text), ("c.ts", "")];
+        assert_eq!(entered(&files), [""; 0], "{text}");
+    }
+}

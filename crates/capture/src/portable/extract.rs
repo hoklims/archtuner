@@ -1,4 +1,8 @@
-use super::lex::{tokens, Lang, Token};
+use super::{
+    lex::{tokens, Lang, Token},
+    scan::scan,
+};
+use std::collections::BTreeMap as Map;
 
 pub(super) struct Import {
     pub kind: &'static str,
@@ -129,6 +133,99 @@ fn javascript(v: &[Token], lang: Lang, out: &mut Vec<Import>) {
             }
         }
     }
+}
+
+/// Calls that load files without naming them to `javascript`, and lists of
+/// names too long for it.
+fn unnamed(v: &[Token], out: &mut Vec<Import>) {
+    for (i, t) in v.iter().enumerate() {
+        let next = |n| word(v, i + n);
+        let before = |n| if i < n { "" } else { word(v, i - n) };
+        let member = |object, name: &str| {
+            before(1) == "." && before(2) == object && t.word().starts_with(name)
+        };
+        let call = match t.word() {
+            "require" => member("module", "require") && next(1) == "(",
+            "context" => member("require", "context"),
+            // The usual name of its result is read like any `require`.
+            "createRequire" => next(1) == "(" && (before(1), before(2)) != ("=", "require"),
+            _ => {
+                before(3) == "."
+                    && before(4) == "import"
+                    && (member("meta", "glob") || member("meta", "webpackContext"))
+            }
+        };
+        if call {
+            add(out, t.line, "pattern", None);
+        }
+        let names = match t.word() {
+            _ if before(1) == "." || type_only(v, i) => None,
+            "export" => (next(1) == "{").then_some(i + 1),
+            "import" if !matches!(next(1), ":" | "(") => {
+                (i + 1..i + 4).find(|j| word(v, *j) == "{")
+            }
+            _ => None,
+        };
+        // `javascript` must also see `from` and the path.
+        if names.is_some_and(|j| !(j..v.len().min(i + 511)).any(|j| word(v, j) == "}")) {
+            add(out, t.line, "unread", None);
+        }
+    }
+}
+
+/// First line with a word that loads files where it was read as a string or a
+/// comment. An apostrophe or `//` in an element can hide code this way.
+fn hidden(text: &str, v: &[Token]) -> Option<usize> {
+    let loads = |w: &str| matches!(w, "import" | "require" | "export" | "createRequire");
+    let mut read = Map::<_, usize>::new();
+    for t in v.iter().filter(|t| loads(t.word())) {
+        *read.entry(t.line).or_default() += 1;
+    }
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut lines = text.lines().zip(1..);
+    let (_, line) = lines.find(|(text, line)| {
+        let words = text.split(|c| !part(c)).filter(|w| loads(w)).count();
+        words > read.get(line).copied().unwrap_or(0)
+    })?;
+    Some(line)
+}
+
+/// Type assertions look like elements, so some files cannot hold any.
+pub(super) fn may_hold_elements(file: &str) -> bool {
+    !file.ends_with(".ts") && !file.ends_with(".mts") && !file.ends_with(".cts")
+}
+
+/// Runtime imports that `imports` left out, or one without a path where it may
+/// have left some out.
+pub(super) fn overlooked(text: &str, lang: Lang, jsx: bool, found: &[Import]) -> Vec<Import> {
+    let mut out = Vec::new();
+    let Ok(v) = tokens(text, lang) else {
+        return out;
+    };
+    unnamed(&v, &mut out);
+    let Some(line) = hidden(text, &v) else {
+        return out;
+    };
+    let Some(exact) = scan(text, jsx) else {
+        add(&mut out, line, "unread", None);
+        return out;
+    };
+    out.clear();
+    unnamed(&exact, &mut out);
+    let mut all = Vec::new();
+    javascript(&exact, lang, &mut all);
+    let mut known = Map::<_, usize>::new();
+    for i in found {
+        *known.entry((i.kind, i.path.clone())).or_default() += 1;
+    }
+    for i in all {
+        match known.get_mut(&(i.kind, i.path.clone())) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ if i.kind == "type" => (),
+            _ => out.push(i),
+        }
+    }
+    out
 }
 
 fn python(v: &[Token], out: &mut Vec<Import>) {

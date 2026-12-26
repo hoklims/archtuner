@@ -17,13 +17,33 @@ Le dossier de sortie doit être neuf. Ouvre `architecture.html` pour voir les de
 
 | État | Interprétation |
 |---|---|
-| `clear` | Aucune nouvelle régression observée dans le périmètre analysé. Des cycles peuvent déjà exister. |
+| `clear` | Aucune nouvelle régression observée dans le périmètre analysé. Cela signifie « pas de nouveau cycle », pas « correction confirmée » : des cycles peuvent déjà exister, et un cycle disparu d’une capture portable reste dans `cycles.uncertain`. |
 | `regression` | Nouveau groupe cyclique, groupe élargi, nouveau lien interne fermant un cycle ou nouvelle violation d’une règle obligatoire. |
 | `indeterminate` | La couverture ou les réglages ne permettent pas de conclure. Un cycle perdu faute de visibilité reste incertain. Un cycle qui apparaît quand un import non résolu du même fichier disparaît l’est aussi. Avec le profil portable, un paquet externe toujours importé ne masque pas un nouveau cycle. |
 
+### TypeScript et JavaScript
+
+ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou un alias défini dans un bundler. Un tel import peut mener à n’importe quel fichier du projet. La comparaison ne doute que de ce que le changement touche : les imports qu’il ne modifie pas et n’atteint pas ne comptent pas. Dans le JSON, `doubts` donne chaque raison avec le fichier et la ligne qui l’expliquent.
+
+| `reason` | Signification |
+|---|---|
+| `open_import_changed` | Le changement ajoute, déplace ou modifie un tel import, ses réglages, ou un fichier qui contient un import calculé. |
+| `new_link_reaches_open_import` | Un nouveau lien, ou un lien d’un fichier déplacé, mène à un tel import. `link` le donne. |
+| `unread_file_changed` | Un fichier de code modifié n’est pas lu, par exemple un fichier `.vue`, généré ou trop gros, et `open` donne un import qui pourrait y mener. Un test ne compte que si le programme l’importe et qu’il y ramène. |
+| `language_without_open_imports` | Le changement touche un autre langage ou `go.mod`. |
+| `hard_rule_not_decided` | Une règle obligatoire de la politique ne peut pas être vérifiée. |
+| `open_imports_not_listed` | Une capture ne liste pas ces imports, ou en compte plus de 1 000. |
+
+Les paquets déclarés, les modules de Node.js, les styles et les images ne créent aucun doute. Certains changements restent invisibles :
+
+- Les captures enregistrées ne gardent pas trace des fichiers écartés, comme les fichiers `.vue` et les dossiers générés. Compare des commits pour les voir.
+- Les réglages de Vite, webpack ou Babel, et un `tsconfig` hérité d’un paquet, ne sont pas lus. Modifier leur seul contenu ne crée aucun doute.
+- Un import calculé peut recevoir une nouvelle valeur d’un fichier modifié sans nouveau lien.
+- Un import calculé est supposé ne pas charger un test.
+
 Si des fichiers ajoutés après détection des renommages agrandissent un groupe cyclique, le rapport signale la régression même si un ancien import devient visible en même temps. Le champ `edges.newly_observed` isole les liens de `edges.added` qui pourraient déjà exister entre anciens fichiers. L’écart de score reste indisponible si la couverture est incomplète.
 
-Par défaut, un rapport produit avec succès renvoie 0. Avec `--fail-on-regression`, les deux derniers états renvoient 1 après écriture du rapport. Avec le profil portable, modifier une source analysée donne `indeterminate` si aucune régression n’est trouvée. Cette option y bloque donc la plupart des PR. Pour échouer seulement sur une régression, teste `status` dans `comparison.json`, comme dans [l’exemple du README](../../README.fr.md#relire-les-pr-en-ci). En cas d’erreur d’entrée, la commande échoue aussi. Pour obtenir un résumé de PR dans GitHub Actions, fournir les deux SHA et leur historique, puis lancer un binaire de confiance avec une politique approuvée.
+Par défaut, un rapport produit avec succès renvoie 0. Avec `--fail-on-regression`, les deux derniers états renvoient 1 après écriture du rapport. Avec le profil portable, modifier une source autre que TypeScript ou JavaScript donne `indeterminate` si aucune régression n’est trouvée. Pour ces langages, cette option bloque donc la plupart des PR. Pour échouer seulement sur une régression, teste `status` dans `comparison.json`, comme dans [l’exemple du README](../../README.fr.md#relire-les-pr-en-ci). En cas d’erreur d’entrée, la commande échoue aussi. Pour obtenir un résumé de PR dans GitHub Actions, fournir les deux SHA et leur historique, puis lancer un binaire de confiance avec une politique approuvée.
 
 ```sh
 archtuner pr --base "$BASE_SHA" --head "$HEAD_SHA" --policy "$POLICY_PATH" --markdown --fail-on-regression >> "$GITHUB_STEP_SUMMARY"

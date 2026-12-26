@@ -161,7 +161,7 @@ fn validate_path(path: &str) -> R<()> {
     Ok(())
 }
 
-fn ignored(path: &str) -> bool {
+pub(crate) fn ignored(path: &str) -> bool {
     path.split('/').any(|p| {
         let p = p.to_ascii_lowercase();
         p.starts_with(".env")
@@ -393,6 +393,14 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
         let entry = match (old.filter(|p| !ignored(p)), ignored(path)) {
             (Some(from), true) => ("D", None, from),
             (Some(from), false) => ("R", Some(from.to_owned()), path),
+            // An import can still lead to this code, which is never read.
+            (None, true)
+                if status != "D"
+                    && portable::script(path) == Some(true)
+                    && !path.split('/').any(|p| p == "node_modules") =>
+            {
+                ("M", None, path)
+            }
             (None, true) => continue,
             (None, false) if old.is_some() => ("A", None, path),
             (None, false) if matches!(status, "A" | "D" | "M") => (status, None, path),

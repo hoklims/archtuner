@@ -4,7 +4,7 @@
 
 use super::lex::Lang;
 use super::paths::{dir, join};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
@@ -146,6 +146,122 @@ pub(super) struct JsResolver {
     drops_types: Map<String, bool>,
     /// Directories whose main settings could not be read.
     unread: Set<String>,
+    /// Scopes such as `@acme` that name packages of this repository.
+    scopes: Set<String>,
+}
+
+/// The settings files, to tell which ones decide where an import leads.
+pub(super) struct Settings<'a> {
+    digests: &'a Map<String, String>,
+    /// Each `package.json`, without its content if it could not be read.
+    packages: Map<&'a str, Option<Value>>,
+    /// Compiler settings and the files each one extends or references.
+    configs: Map<&'a str, Vec<String>>,
+}
+
+impl<'a> Settings<'a> {
+    pub fn new(manifests: &'a Map<String, String>, digests: &'a Map<String, String>) -> Self {
+        let mut packages = Map::new();
+        let mut configs = Map::new();
+        for path in digests.keys() {
+            let text = manifests.get(path);
+            let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if name == "package.json" {
+                packages.insert(
+                    path.as_str(),
+                    text.and_then(|t| serde_json::from_str(t).ok()),
+                );
+            } else if text.is_some() || is_extends_root(path) {
+                let text = text.map_or("", String::as_str);
+                let mut next: Vec<_> = extends_candidates(path, text).flatten().collect();
+                let raw = parse_jsonc(text).map(|v| parse_raw_tsconfig(&v));
+                for reference in raw.into_iter().flat_map(|raw| raw.references) {
+                    if let Some(target) = join(dir(path), &reference) {
+                        next.extend(join(&target, "tsconfig.json"));
+                        next.push(target);
+                    }
+                }
+                configs.insert(path.as_str(), next);
+            }
+        }
+        Self {
+            digests,
+            packages,
+            configs,
+        }
+    }
+
+    /// What decides where this file finds a package or an alias. A release of
+    /// the project or another dependency does not count.
+    pub fn context(&self, file: &str, spec: &str) -> Map<&str, Value> {
+        let above = |path: &str| {
+            let folder = dir(path);
+            folder.is_empty() || strip_dir_prefix(file, folder).is_some()
+        };
+        let (package, _) = split_package_spec(spec);
+        let mut seen = Map::new();
+        for (path, manifest) in &self.packages {
+            let Some(manifest) = manifest else {
+                if above(path) {
+                    seen.insert(*path, json!(self.digests[*path]));
+                }
+                continue;
+            };
+            if above(path) || manifest["name"] == package {
+                let entry = ["name", "exports", "imports", "main", "module", "types"]
+                    .iter()
+                    .chain(&["typings", "browser", "workspaces"])
+                    .map(|key| &manifest[key])
+                    .chain(DEPENDENCIES.iter().map(|key| &manifest[key][package]));
+                seen.insert(*path, entry.cloned().collect());
+            }
+        }
+        let roots = self.configs.keys().filter(|path| above(path));
+        let mut queue: Vec<_> = roots.filter(|path| is_extends_root(path)).collect();
+        while let Some(path) = queue.pop() {
+            if seen.insert(*path, json!(self.digests[*path])).is_none() {
+                let next = self.configs[path].iter();
+                queue.extend(next.filter_map(|p| Some(self.configs.get_key_value(p.as_str())?.0)));
+            }
+        }
+        seen
+    }
+}
+
+pub(super) fn is_js_config_manifest(name: &str) -> bool {
+    name == "package.json"
+        || name == "tsconfig.json"
+        || name == "jsconfig.json"
+        || (name.starts_with("tsconfig.") && name.ends_with(".json"))
+        || (name.starts_with("jsconfig.") && name.ends_with(".json"))
+}
+
+/// Whether capture starts following `extends` from this file.
+pub fn is_extends_root(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    name != "package.json" && is_js_config_manifest(&name)
+}
+
+/// Candidate files for each relative `extends` entry, in lookup order.
+/// Lazy because joined paths can be far larger than the config that lists them.
+pub fn extends_candidates<'a>(
+    path: &'a str,
+    text: &str,
+) -> impl Iterator<Item = Vec<String>> + use<'a> {
+    let base = dir(path);
+    extract_extends(text)
+        .into_iter()
+        .filter(|spec| spec.starts_with("./") || spec.starts_with("../"))
+        .filter_map(move |spec| join(base, &spec))
+        .map(|target| {
+            if target.ends_with(".json") {
+                vec![target]
+            } else if target.is_empty() {
+                vec![".json".to_owned(), "tsconfig.json".to_owned()]
+            } else {
+                vec![format!("{target}.json"), format!("{target}/tsconfig.json")]
+            }
+        })
 }
 
 /// Strip JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`.
@@ -575,26 +691,28 @@ fn drops_types(
     true
 }
 
+const DEPENDENCIES: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+];
+
 fn installed(manifest: &Value) -> Set<String> {
-    [
-        "dependencies",
-        "devDependencies",
-        "peerDependencies",
-        "optionalDependencies",
-    ]
-    .iter()
-    .filter_map(|key| manifest.get(key)?.as_object())
-    .flatten()
-    .filter(|(_, version)| {
-        // The others point to local folders.
-        version.as_str().is_some_and(|v| {
-            !["workspace:", "file:", "link:", "portal:", ".", "/", "~/"]
-                .iter()
-                .any(|p| v.starts_with(p))
+    DEPENDENCIES
+        .iter()
+        .filter_map(|key| manifest.get(key)?.as_object())
+        .flatten()
+        .filter(|(_, version)| {
+            // The others point to local folders.
+            version.as_str().is_some_and(|v| {
+                !["workspace:", "file:", "link:", "portal:", ".", "/", "~/"]
+                    .iter()
+                    .any(|p| v.starts_with(p))
+            })
         })
-    })
-    .map(|(name, _)| name.clone())
-    .collect()
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// Modules that ship with Node.js, besides the `node:` prefix.
@@ -743,6 +861,12 @@ impl JsResolver {
                 .iter()
                 .any(|glob| matches_workspace_glob(glob, &pkg.dir));
             if let Some(name) = &pkg.name {
+                // A repository of several packages can hold others in folders
+                // that are not read.
+                let several = !workspace_globs.is_empty() || !pkg.dir.is_empty();
+                if let Some((scope, _)) = name.split_once('/').filter(|_| several) {
+                    resolver.scopes.insert(scope.to_owned());
+                }
                 resolver
                     .packages_by_name
                     .entry(name.clone())
@@ -878,7 +1002,11 @@ impl JsResolver {
         }
         let parts = if spec.starts_with('@') { 2 } else { 1 };
         let name = spec.split('/').take(parts).collect::<Vec<_>>().join("/");
-        if self.packages_by_name.contains_key(&name) || self.aliases(file, spec) {
+        let scope = name.split_once('/').map_or("", |(scope, _)| scope);
+        if self.packages_by_name.contains_key(&name)
+            || self.scopes.contains(scope)
+            || self.aliases(file, spec)
+        {
             return false;
         }
         let mut cur = dir(file);

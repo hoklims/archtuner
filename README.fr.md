@@ -115,7 +115,7 @@ jobs:
           jq -e '.status != "regression"' "$RUNNER_TEMP/review/comparison.json"
 ```
 
-L’option `--fail-on-regression`, plus stricte, échoue aussi sur `indeterminate`. Hors Rust, c’est le résultat habituel dès qu’un fichier source change. Si ton dépôt accepte des contributions externes, fixe une version et fournis ta propre politique. [Comparer des commits et des PR](docs/fr/comparing.md)
+L’option `--fail-on-regression`, plus stricte, échoue aussi sur `indeterminate`. En TypeScript et JavaScript, cela n’arrive que si le changement peut cacher un nouveau cycle, et le rapport nomme le fichier à regarder. Dans les autres langages hors Rust, c’est le résultat habituel dès qu’un fichier source change. Si ton dépôt accepte des contributions externes, fixe une version et fournis ta propre politique. [Comparer des commits et des PR](docs/fr/comparing.md)
 
 ## Ce qu’il comprend
 
