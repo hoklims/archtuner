@@ -683,6 +683,8 @@ fn a_variable_moves_with_the_code_that_sets_it() {
         "for (h as any in x) {}",
         "for (<any>h in x) {}",
         "for (<any>h of x) {}",
+        "for (<any>h as any in x) {}",
+        "for ([x[0], h] of x) {}",
         "for await (h as any of x) {}",
         "for await (const y of x) [h] = y",
         "for (const y of [h] = x) {}",
@@ -717,6 +719,8 @@ fn a_variable_moves_with_the_code_that_sets_it() {
         "x++\nh(x)",
         "x = h\n++x",
         "for (x of h) {}",
+        "for (const y in h) {}",
+        "for (; h in x; ) {}",
         "if (h in x) {}",
     ] {
         let b = format!(

@@ -204,20 +204,18 @@ fn statements<'a>(v: &[Token<'a>]) -> Vec<Statement<'a>> {
     list
 }
 
-/// Whether code around `from..to` can assign what it holds, as in `a = 1`,
-/// `a++` or `for (a of b)`.
+/// Whether code around `from..to` can assign what it holds, as in `a = 1` or
+/// `a++`.
 fn assigned(v: &[Token], from: usize, mut to: usize) -> bool {
-    let before = |n: usize| from.checked_sub(n).map_or("", |i| word(v, i));
     // `a! = 1`
     while word(v, to) == "!" && v[to].ends {
         to += 1;
     }
     let next = word(v, to);
     let repeated = || (to..to + 3).take_while(|i| word(v, *i) == next).count();
-    // `++a` and `for (a as any of b)`, not `++a.b`.
-    let prefix = matches!(before(1), "++" | "--") && !v[from - 1].ends;
-    let head = before(1) == "(" && (before(2) == "for" || before(3) == "for");
-    if (prefix || head) && !matches!(next, "." | "[") {
+    // `++a`, not `++a.b`.
+    let prefix = from > 0 && matches!(word(v, from - 1), "++" | "--") && !v[from - 1].ends;
+    if prefix && !matches!(next, "." | "[") {
         return true;
     }
     match next {
@@ -226,9 +224,6 @@ fn assigned(v: &[Token], from: usize, mut to: usize) -> bool {
         // Not `a >= 1`.
         "<" | ">" => repeated() > 1 && word(v, to + repeated()) == "=",
         "++" | "--" => v[to].ends,
-        "of" => true,
-        // `for (<any>a in b)`, not `if (a in b)`.
-        "in" => before(1) == ">",
         _ => false,
     }
 }
@@ -428,6 +423,18 @@ impl<'a> Declarations<'a> {
                         && !matches!(word(v, i - 1), "}" | "yield" | "of");
                     if !member && assigned(v, i, ends[i] + 1) {
                         until = until.max(ends[i]);
+                    }
+                    // All that comes before `of` in `for (a as any of b)`.
+                    let head = i > 0 && word(v, i - 1) == "for"
+                        || i > 1 && word(v, i - 1) == "await" && word(v, i - 2) == "for";
+                    let mut at = i + 1;
+                    while head && at < ends[i] && word(v, at) != ";" {
+                        if matches!(word(v, at), "of" | "in") {
+                            until = until.max(at);
+                            break;
+                        }
+                        // Skip inner brackets.
+                        at = ends[at].max(at) + 1;
                     }
                 }
                 let member = i > 0 && matches!(word(v, i - 1), "." | "#");
