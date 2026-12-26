@@ -253,7 +253,7 @@ fn no_command_of_the_project_runs() {
     write(root, &[("b.ts", LOOP), ("new.ts", "import './a';\n")]);
     // The user can have the same commands for every project.
     let user = tempdir().unwrap();
-    let config = user.path().join("config");
+    let config = user.path().join(".gitconfig");
     let hooks = root.join(".git/hooks").display().to_string();
     for (key, value) in [
         ("filter.spy.clean", mark.as_str()),
@@ -264,21 +264,29 @@ fn no_command_of_the_project_runs() {
         let config = config.to_str().unwrap();
         git(root, &["config", "--file", config, key, value]);
     }
+    let other = user.path().join("other-index");
+    let home = [("HOME", user.path().to_str().unwrap())];
+    // And a Git hook hands over what was asked for its own command.
+    let caller = [
+        ("GIT_INDEX_FILE", other.to_str().unwrap()),
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", "filter.spy.clean"),
+        ("GIT_CONFIG_VALUE_0", &mark),
+        ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
+        ("GIT_CONFIG_VALUE_1", &monitor),
+    ];
     let before = state(root);
-    for global in [None, Some(&config)] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_archtuner"));
-        command.args(["diff", &base, "--worktree", "--json", "--root"]);
-        command.arg(root);
-        if let Some(config) = global {
-            command.env("GIT_CONFIG_GLOBAL", config);
-            // What a hook hands over to its commands.
-            command.env("GIT_INDEX_FILE", user.path().join("other-index"));
-            command.env("GIT_LITERAL_PATHSPECS", "1");
-        }
-        let output = command.output().unwrap();
+    for variables in [&[][..], &home, &caller] {
+        let output = Command::new(env!("CARGO_BIN_EXE_archtuner"))
+            .args(["diff", &base, "--worktree", "--json", "--root"])
+            .arg(root)
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
         let v: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(v["status"], "regression");
-        assert!(before == state(root), "a command ran or a file was written");
+        let same = before == state(root);
+        assert!(same, "a command ran or a file was written: {variables:?}");
     }
     // The spy works: adding the same files with Git calls it.
     git(root, &["add", "-A"]);
