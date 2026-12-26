@@ -77,10 +77,20 @@ fn inline_types(v: &[Token], i: usize) -> bool {
     found
 }
 
+/// The word `n` places before this one.
+fn earlier<'a>(v: &[Token<'a>], i: usize, n: usize) -> &'a str {
+    i.checked_sub(n).map_or("", |i| word(v, i))
+}
+
+/// Whether this word names a property, as in `x.import` but not `...import()`.
+fn member(v: &[Token], i: usize) -> bool {
+    earlier(v, i, 1) == "." && (earlier(v, i, 2), earlier(v, i, 3)) != (".", ".")
+}
+
 fn javascript(v: &[Token], lang: Lang, out: &mut Vec<Import>) {
     for (i, t) in v.iter().enumerate() {
         let w = t.word();
-        if !matches!(w, "import" | "export" | "require") || i > 0 && word(v, i - 1) == "." {
+        if !matches!(w, "import" | "export" | "require") || member(v, i) {
             continue;
         }
         let next = word(v, i + 1);
@@ -135,27 +145,102 @@ fn javascript(v: &[Token], lang: Lang, out: &mut Vec<Import>) {
     }
 }
 
-/// Calls that load files without naming them to `javascript`, and lists of
-/// names too long for it.
+/// Whether `require` loads nothing here, or `javascript` reads what it loads.
+fn known_require(v: &[Token], i: usize) -> bool {
+    let (before, next) = (earlier(v, i, 1), word(v, i + 1));
+    if member(v, i) {
+        // `module.require`, `module?.require`, `require.main.require`
+        let object = (2..5).map(|n| earlier(v, i, n));
+        let object = object.into_iter().find(|w| !matches!(*w, "?" | "!"));
+        return !matches!(
+            object,
+            Some("module" | "main" | "mainModule" | "globalThis" | "global" | "window" | "self")
+        ) && !matches!(next, "(" | "?" | "!" | "<");
+    }
+    let variable = matches!(before, "const" | "let" | "var");
+    match next {
+        "(" => true,
+        "." => matches!(word(v, i + 2), "resolve" | "main" | "cache" | "extensions"),
+        "=" if word(v, i + 2) != "=" => variable || before == ",",
+        // A key or a type, unlike `x ? require : y`.
+        ":" | "?" if next == ":" || word(v, i + 2) == ":" => {
+            let above = i > 0 && v[i - 1].line < v[i].line;
+            variable
+                || matches!(before, "{" | "}" | "," | ";" | "(")
+                || above && (v[i - 1].quoted || ident(before))
+        }
+        _ => before == "typeof",
+    }
+}
+
+/// Whether `createRequire` is only imported here, or gives a `require` that
+/// starts from this file.
+fn known_create_require(v: &[Token], i: usize) -> bool {
+    let next = |n| word(v, i + n);
+    match next(1) {
+        "(" => {
+            let here = next(2) == "__filename" && next(3) == ")"
+                || (2..8)
+                    .map(next)
+                    .eq(["import", ".", "meta", ".", "url", ")"]);
+            here && (earlier(v, i, 1), earlier(v, i, 2)) == ("=", "require")
+        }
+        "," | "}" => {
+            let mut names = v[..i].iter().rev().map(|t| t.word());
+            names.find(|w| *w != "," && !ident(w)) == Some("{")
+        }
+        _ => earlier(v, i, 1) == "typeof",
+    }
+}
+
+/// Whether `import.meta` gives a value that loads no file.
+fn known_meta(v: &[Token], i: usize) -> bool {
+    let mut j = i + 3;
+    if word(v, j) == "as" {
+        let mut depth = 0usize;
+        while j < v.len().min(i + 64) && (depth > 0 || word(v, j) != ")") {
+            match word(v, j) {
+                "(" | "{" | "[" => depth += 1,
+                ")" | "}" | "]" => depth = depth.saturating_sub(1),
+                _ => (),
+            }
+            j += 1;
+        }
+    }
+    while matches!(word(v, j), ")" | "!" | "?") {
+        j += 1;
+    }
+    if word(v, j) != "." {
+        return earlier(v, i, 1) == "typeof";
+    }
+    let name = word(v, j + 1);
+    matches!(
+        name,
+        "env" | "url" | "hot" | "main" | "dir" | "dirname" | "file" | "filename" | "path"
+    ) || matches!(
+        name,
+        "resolve" | "client" | "server" | "browser" | "dev" | "prod" | "test" | "vitest"
+    )
+}
+
+/// Code that can load files without naming them to `javascript`: any use of a
+/// loader that is not known to be harmless. Also lists of names too long for it.
 fn unnamed(v: &[Token], out: &mut Vec<Import>) {
     for (i, t) in v.iter().enumerate() {
         let next = |n| word(v, i + n);
-        let before = |n| if i < n { "" } else { word(v, i - n) };
-        let member = |object, name: &str| {
-            before(1) == "." && before(2) == object && t.word().starts_with(name)
-        };
-        let call = match t.word() {
-            "require" => member("module", "require") && next(1) == "(",
-            "context" => member("require", "context"),
-            // The usual name of its result is read like any `require`.
-            "createRequire" => next(1) == "(" && (before(1), before(2)) != ("=", "require"),
-            _ => {
-                before(3) == "."
-                    && before(4) == "import"
-                    && (member("meta", "glob") || member("meta", "webpackContext"))
+        let before = |n| earlier(v, i, n);
+        let known = match t.word() {
+            "require" => known_require(v, i),
+            "createRequire" => known_create_require(v, i),
+            "import" if next(1) == "." && !member(v, i) => next(2) == "meta" && known_meta(v, i),
+            // `define(["./a"], f)`, `define("name", ["./a"], f)`
+            "define" if next(1) == "(" && !member(v, i) => {
+                let list = i + if next(3) == "," { 4 } else { 2 };
+                word(v, list) != "[" || !v.get(list + 1).is_some_and(|t| t.quoted)
             }
+            _ => true,
         };
-        if call {
+        if !known {
             add(out, t.line, "pattern", None);
         }
         let names = match t.word() {
@@ -203,11 +288,14 @@ pub(super) fn overlooked(text: &str, lang: Lang, jsx: bool, found: &[Import]) ->
         return out;
     };
     unnamed(&v, &mut out);
-    let Some(line) = hidden(text, &v) else {
+    let line = hidden(text, &v);
+    if out.is_empty() && line.is_none() {
         return out;
-    };
+    }
     let Some(exact) = scan(text, jsx) else {
-        add(&mut out, line, "unread", None);
+        if let Some(line) = line {
+            add(&mut out, line, "unread", None);
+        }
         return out;
     };
     out.clear();

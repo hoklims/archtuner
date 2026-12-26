@@ -19,17 +19,17 @@ Le dossier de sortie doit être neuf. Ouvre `architecture.html` pour voir les de
 |---|---|
 | `clear` | Aucune nouvelle régression observée dans le périmètre analysé. Cela signifie « pas de nouveau cycle », pas « correction confirmée » : des cycles peuvent déjà exister, et un cycle disparu d’une capture portable reste dans `cycles.uncertain`. |
 | `regression` | Nouveau groupe cyclique, groupe élargi, nouveau lien interne fermant un cycle ou nouvelle violation d’une règle obligatoire. |
-| `indeterminate` | La couverture ou les réglages ne permettent pas de conclure. Un cycle perdu faute de visibilité reste incertain. Un cycle qui apparaît quand un import non résolu du même fichier disparaît l’est aussi. Avec le profil portable, un paquet externe toujours importé ne masque pas un nouveau cycle. |
+| `indeterminate` | La couverture ou les réglages ne permettent pas de conclure. Un cycle perdu faute de visibilité reste incertain. Un cycle qui apparaît quand un import non résolu du même fichier disparaît l’est aussi. Avec le profil portable, un paquet externe toujours importé ne masque pas un nouveau cycle. En TypeScript et JavaScript, un paquet déclaré qui disparaît non plus. |
 
 ### TypeScript et JavaScript
 
-ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou un alias défini dans un bundler. Un tel import peut mener à n’importe quel fichier du projet. La comparaison ne doute que de ce que le changement touche : les imports qu’il ne modifie pas et n’atteint pas ne comptent pas. Dans le JSON, `doubts` donne chaque raison avec le fichier et la ligne qui l’expliquent.
+ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou un alias défini dans un bundler. D’autres ont plusieurs cibles, comme `b.ts` et `b.ios.ts`, ou une par condition d’un `package.json`. Un tel import peut mener à n’importe quel fichier du projet. La comparaison ne doute que de ce que le changement touche : les imports qu’il ne modifie pas et n’atteint pas ne comptent pas. Dans le JSON, `doubts` donne chaque raison avec le fichier et la ligne qui l’expliquent.
 
 | `reason` | Signification |
 |---|---|
 | `open_import_changed` | Le changement ajoute, déplace ou modifie un tel import, ses réglages, ou un fichier qui contient un import calculé. |
 | `new_link_reaches_open_import` | Un nouveau lien, ou un lien d’un fichier déplacé, mène à un tel import. `link` le donne. |
-| `unread_file_changed` | Un fichier de code modifié n’est pas lu, par exemple un fichier `.vue`, généré ou trop gros, et `open` donne un import qui pourrait y mener. Un test ne compte que si le programme l’importe et qu’il y ramène. |
+| `unread_file_changed` | Un fichier modifié n’est pas lu, par exemple un fichier `.vue`, généré, trop gros ou d’un type inconnu qu’un import nomme, et `open` donne un import qui pourrait y mener. Un test ne compte que s’il ramène au programme et qu’un import y mène, peut le nommer ou mène à un fichier non lu. |
 | `language_without_open_imports` | Le changement touche un autre langage ou `go.mod`. |
 | `hard_rule_not_decided` | Une règle obligatoire de la politique ne peut pas être vérifiée. |
 | `open_imports_not_listed` | Une capture ne liste pas ces imports, ou en compte plus de 1 000. |
@@ -39,7 +39,9 @@ Les paquets déclarés, les modules de Node.js, les styles et les images ne cré
 - Les captures enregistrées ne gardent pas trace des fichiers écartés, comme les fichiers `.vue` et les dossiers générés. Compare des commits pour les voir.
 - Les réglages de Vite, webpack ou Babel, et un `tsconfig` hérité d’un paquet, ne sont pas lus. Modifier leur seul contenu ne crée aucun doute.
 - Un import calculé peut recevoir une nouvelle valeur d’un fichier modifié sans nouveau lien.
-- Un import calculé est supposé ne pas charger un test.
+- Un import calculé est supposé ne pas charger un test. Un fichier généré non plus, ni un alias dont la dernière partie n’est pas le nom du test. Seul un import qui nomme `x.test.ts` le charge.
+- Un paquet déclaré avec une vraie version compte comme externe, même si un dossier non lu contient un paquet de ce nom. Les noms fréquents de ces dossiers, comme `keys`, font exception.
+- Les réglages d’un bundler peuvent remplacer un paquet déclaré ou un module de Node.js par un fichier du projet.
 
 Si des fichiers ajoutés après détection des renommages agrandissent un groupe cyclique, le rapport signale la régression même si un ancien import devient visible en même temps. Le champ `edges.newly_observed` isole les liens de `edges.added` qui pourraient déjà exister entre anciens fichiers. L’écart de score reste indisponible si la couverture est incomplète.
 

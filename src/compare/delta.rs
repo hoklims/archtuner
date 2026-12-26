@@ -182,7 +182,15 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
     let tests: Set<_> = tests.filter_map(J::as_str).collect();
     // Only these tests can lead from the program back to it.
     let entered = coverage["open_imports"]["tests"].as_array();
+    let mut names = Map::new();
+    for i in &items {
+        if let Some(asked) = i["asked"].as_str() {
+            names.entry(asked).or_insert(*i);
+        }
+    }
     for (status, _, path) in &pair.files {
+        let asked = portable::asked_id(path);
+        let named = asked.and_then(|id| names.get(id.as_str()));
         let (reason, open) = match portable::script(path) {
             Some(false) => ("language_without_open_imports", J::Null),
             Some(true) if status != "D" && pair.head.graph["fileModules"].get(path).is_none() => {
@@ -190,11 +198,16 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
                     let entry = entered.into_iter().flatten().find(|t| t["file"] == *path);
                     entry.map(|t| place(&t["open"]))
                 } else {
-                    items.first().map(|i| place(i))
+                    named.or(items.first()).map(|i| place(i))
                 };
                 let Some(open) = open else { continue };
                 ("unread_file_changed", open)
             }
+            // A loader could make code of a file of any other kind.
+            None if status != "D" => match named {
+                Some(i) => ("unread_file_changed", place(i)),
+                None => continue,
+            },
             _ => continue,
         };
         let mut doubt = json!({"reason":reason,"file":path,"line":null});
@@ -342,6 +355,11 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         }
     }
     let same_settings = warnings.is_empty();
+    // This profile never lists every import. What the change can hide decides.
+    let local = same_settings
+        && [left, right]
+            .iter()
+            .all(|s| s["profile"] == "portable-static-v1");
     let complete = left["imports_complete"] == true && right["imports_complete"] == true;
     if !complete {
         warnings.push("incomplete import coverage")
@@ -379,10 +397,26 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     // Portable diagnostics identify each import. One that is still unresolved
     // cannot be the link that became visible.
     let identified = a.graph["unresolved"]["advisory"] == true;
+    let place = |i: &J| [&i["file"], &i["line"], &i["reason"]].map(J::to_string);
+    let listed = before.open.as_ref().filter(|_| local);
+    let listed: Option<Set<_>> = listed.map(|open| {
+        let open = open.values().flatten().filter(|i| i["borrowed"] != true);
+        open.map(place).collect()
+    });
+    // Nor can a style or a package, which the list of open imports leaves out,
+    // or marks when only another package of the repository declares it.
+    let outside = |i: &J| {
+        let script = portable::script(i["file"].as_str().unwrap_or(""));
+        script == Some(true)
+            && listed
+                .as_ref()
+                .is_some_and(|open| !open.contains(&place(i)))
+    };
     let formerly_opaque: Set<_> = before
         .issues
         .iter()
         .filter(|(k, list)| !identified || after.issues.get(k).map_or(0, Vec::len) < list.len())
+        .filter(|(_, list)| !list.iter().all(outside))
         .map(|(k, _)| &k.0)
         .collect();
     // A module outside a base cycle may still have existed. Only file
@@ -489,11 +523,6 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         && (!added.is_empty() || !grown.is_empty() || !changed.is_empty() || !new_rules.is_empty());
     let unchanged_inputs =
         same_settings && left["source_id"] == right["source_id"] && left["score"] == right["score"];
-    // This profile never lists every import. What the change can hide decides.
-    let local = same_settings
-        && [left, right]
-            .iter()
-            .all(|s| s["profile"] == "portable-static-v1");
     let mut doubts = if local {
         doubts(pair, &before, &after)
     } else {

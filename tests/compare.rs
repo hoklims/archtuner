@@ -1564,3 +1564,408 @@ fn breaking_a_cycle_is_clear_but_not_a_confirmed_fix() {
         assert_eq!(v["cycles"]["uncertain"], json!([["a.ts", "b.ts"]]));
     }
 }
+
+/// Files left out of the capture are only known when comparing commits.
+#[track_caller]
+fn commits(base: &Files, head: &Files, status: &str, expected: &[&str]) -> Value {
+    let [v, pr, _] = web(base, head);
+    for v in [&v, &pr] {
+        assert_eq!(v["status"], status, "{base:?} {head:?} {:?}", v["doubts"]);
+        assert_eq!(doubts(v), expected, "{base:?} {head:?}");
+    }
+    v
+}
+
+#[test]
+fn a_declared_package_that_disappears_does_not_hide_a_new_cycle() {
+    let base = [
+        ("package.json", r#"{"dependencies":{"clsx":"^2.0.0"}}"#),
+        ("a.ts", "import clsx from 'clsx';\n"),
+        ("b.ts", "import './a';\n"),
+    ];
+    let all = verdict(&base, &[("a.ts", "import './b';\n")], "regression", &[]);
+    for v in all {
+        assert_eq!(v["cycles"]["added"], json!([["a.ts", "b.ts"]]));
+        assert_eq!(v["edges"]["newly_observed"], json!([]));
+    }
+    // Another package of the repository declares it, so it is installed too.
+    let clsx = r#"{"name":"ui","dependencies":{"clsx":"^2.0.0"}}"#;
+    let app = r#"{"name":"app"}"#;
+    let base = [("app/package.json", app), ("ui/package.json", clsx)];
+    let import = "import clsx from 'clsx';\n";
+    let base = [
+        base[0],
+        base[1],
+        ("app/a.ts", import),
+        ("app/b.ts", "import './a';\n"),
+    ];
+    verdict(&base, &[("app/a.ts", "import './b';\n")], "regression", &[]);
+    let head = [("app/b.ts", import)];
+    let doubt = ["open_import_changed app/b.ts:1"];
+    verdict(&base, &head, "indeterminate", &doubt);
+    // An import that could already lead there keeps the doubt.
+    let base = [("a.ts", "import '@/b';\n"), ("b.ts", "import './a';\n")];
+    let all = verdict(&base, &[("a.ts", "import './b';\n")], "indeterminate", &[]);
+    assert_eq!(
+        all[0]["cycles"]["newly_observed"],
+        json!([["a.ts", "b.ts"]])
+    );
+}
+
+#[test]
+fn a_spread_import_is_a_link() {
+    let base = [("a.js", "require('./b');\n"), ("b.js", EMPTY)];
+    for text in [
+        "module.exports = { ...require('./a'), x: 1 };\n",
+        "module.exports = [\n  ...require('./a'),\n];\n",
+        "export const l = async () => [...(await import('./a')).x, ...import('./a')];\n",
+    ] {
+        let all = verdict(&base, &[("b.js", text)], "regression", &[]);
+        assert_eq!(all[0]["cycles"]["added"], json!([["a.js", "b.js"]]));
+    }
+    // The spread was there before, and another file closes the cycle.
+    let base = [
+        base[0],
+        base[1],
+        ("c.js", "module.exports = {...require('./a')};\n"),
+    ];
+    let head = [("b.js", "module.exports = require('./c');\n")];
+    verdict(&base, &head, "regression", &[]);
+}
+
+#[test]
+fn unusual_ways_to_load_a_file_raise_a_doubt() {
+    let base = [("a.ts", "import './b';\n"), ("b.ts", EMPTY)];
+    for (text, line) in [
+        ("const load = require;\nload('./a');\n", 1),
+        ("(0, require)('./a');\n", 1),
+        (
+            "const { createRequire: cr } = require('node:module');\ncr(__filename)('./a');\n",
+            1,
+        ),
+        ("export const m = (import.meta as any).glob('./*.ts');\n", 1),
+    ] {
+        let doubt = format!("open_import_changed b.ts:{line}");
+        verdict(&base, &[("b.ts", text)], "indeterminate", &[&doubt]);
+    }
+}
+
+#[test]
+fn an_unresolved_import_can_lead_to_a_folder_of_tests() {
+    let exam = "import { run } from '@/test/runner';\nrun();\n";
+    let doubt = ["unread_file_changed src/test/runner.ts:null"];
+    let open = json!({"file":"src/exam.ts","line":1});
+    let base = [
+        ("tsconfig.json", r#"{"extends":"@cfg/base"}"#),
+        ("src/exam.ts", exam),
+        ("src/test/runner.ts", "export const run = () => 1;\n"),
+        ("src/test/other.ts", EMPTY),
+    ];
+    let back = "import '../exam';\nexport const run = () => 1;\n";
+    let all = verdict(
+        &base,
+        &[("src/test/runner.ts", back)],
+        "indeterminate",
+        &doubt,
+    );
+    assert_eq!(all[0]["doubts"][0]["open"], open);
+    // The alias names another file.
+    let other = [("src/test/other.ts", "import '../exam';\n")];
+    verdict(&base, &other, "clear", &[]);
+    // A new file, then a folder that the alias names.
+    let base = [("src/exam.ts", "import '@/spec/engine';\n")];
+    for file in ["src/spec/engine.ts", "src/spec/engine/index.ts"] {
+        let depth = "../".repeat(file.matches('/').count() - 1);
+        let text = format!("import '{depth}exam';\n");
+        let doubt = format!("unread_file_changed {file}:null");
+        verdict(&base, &[(file, &text)], "indeterminate", &[&doubt]);
+    }
+    // Code that writes imports, and generated files, load no test.
+    let writer = "const s = `${names.map((n) => `import { ${n} } from './${n}';`)}`;\n";
+    for text in [writer, "import './generated/client';\n"] {
+        let base = [("a.ts", text), ("test/h.ts", EMPTY)];
+        verdict(&base, &[("test/h.ts", "import '../a';\n")], "clear", &[]);
+    }
+    // An alias of one name says nothing about the file, nor does a file that is
+    // not read. Neither loads a file named like a test.
+    for (import, name) in [("#kit", "t.ts"), ("./T.vue", "T.vue"), ("./T", "T.vue")] {
+        let import = format!("import '{import}';\n");
+        let base = [
+            ("a.ts", import.as_str()),
+            (name, "x\n"),
+            ("test/h.ts", EMPTY),
+            ("a.test.ts", EMPTY),
+        ];
+        let doubt = ["unread_file_changed test/h.ts:null"];
+        let head = [("test/h.ts", "import '../a';\n")];
+        commits(&base, &head, "indeterminate", &doubt);
+        commits(&base, &[("a.test.ts", "import './a';\n")], "clear", &[]);
+    }
+}
+
+#[test]
+fn local_packages_that_are_not_read_are_not_external() {
+    let root = ("package.json", r#"{"workspaces":["packages/*"]}"#);
+    let doubt = ["open_import_changed packages/app/index.ts:1"];
+    let app = |dependencies: &str| {
+        format!(r#"{{"name":"app","main":"index.ts","dependencies":{{{dependencies}}}}}"#)
+    };
+    for (folder, manifest, version) in [
+        ("test", r#"{"name":"test","main":"index.ts"}"#, "*"),
+        ("test", r#"{"name":"test","main":"index.ts"}"#, "^1.0.0"),
+        ("keys", r#"{"name":"keys","main":"index.ts"}"#, "^1.0.0"),
+        ("private_key", r#"{"name":"vault","main":"index.ts"}"#, "*"),
+        ("core", "{ broken", "^1.0.0"),
+    ] {
+        let name = if folder == "private_key" {
+            "vault"
+        } else {
+            folder
+        };
+        let app = app(&format!(r#""{name}":"{version}""#));
+        let base = [
+            root,
+            ("packages/app/package.json", app.as_str()),
+            ("packages/app/index.ts", EMPTY),
+            (&format!("packages/{folder}/package.json"), manifest),
+            (&format!("packages/{folder}/index.ts"), "import 'app';\n"),
+        ];
+        let import = format!("import '{name}';\n");
+        let head = [("packages/app/index.ts", import.as_str())];
+        verdict(&base, &head, "indeterminate", &doubt);
+    }
+    // An invisible mark at the start does not make a manifest unreadable.
+    let core = app(r#""core":"^1.0.0""#);
+    let base = [
+        root,
+        ("packages/app/package.json", core.as_str()),
+        ("packages/app/index.ts", EMPTY),
+        (
+            "packages/core/package.json",
+            "\u{feff}{\"name\":\"core\",\"main\":\"index.ts\"}",
+        ),
+        ("packages/core/index.ts", "import 'app';\n"),
+    ];
+    let head = [("packages/app/index.ts", "import 'core';\n")];
+    verdict(&base, &head, "regression", &[]);
+    // A real version in the project tells that the package is published.
+    let ui = r#"{"name":"ui","peerDependencies":{"react":"*"},"dependencies":{"dotenv":"^16"}}"#;
+    let web = r#"{"name":"web","dependencies":{"react":"^19.0.0"}}"#;
+    let base = [
+        root,
+        ("packages/ui/package.json", ui),
+        ("packages/ui/index.ts", EMPTY),
+        ("packages/web/package.json", web),
+    ];
+    let head = [(
+        "packages/ui/index.ts",
+        "import 'react';\nimport 'dotenv/config';\n",
+    )];
+    verdict(&base, &head, "clear", &[]);
+}
+
+#[test]
+fn a_base_folder_comes_before_a_package_of_the_same_name() {
+    let settings = r#"{"compilerOptions":{"baseUrl":"src"}}"#;
+    let packages = r#"{"dependencies":{"config":"1","react":"19"}}"#;
+    let base = [
+        ("tsconfig.json", settings),
+        ("package.json", packages),
+        ("src/a.ts", EMPTY),
+        ("src/config/b.ts", EMPTY),
+    ];
+    let doubt = ["open_import_changed src/a.ts:1"];
+    for path in ["config/X.vue", "config/x", "react/generated/x"] {
+        let import = format!("import '{path}';\n");
+        verdict(&base, &[("src/a.ts", &import)], "indeterminate", &doubt);
+    }
+    let alone = [base[0], base[1], base[2]];
+    let component = [("src/a.ts", "import 'config/X.vue';\n")];
+    verdict(&alone, &component, "indeterminate", &doubt);
+    let head = [("src/a.ts", "import 'react';\nimport 'react/jsx-runtime';\n")];
+    verdict(&base, &head, "clear", &[]);
+}
+
+#[test]
+fn unread_code_of_any_extension_raises_a_doubt_when_it_changes() {
+    for (file, import) in [
+        ("b.gts", "./b.gts"),
+        ("b.coffee", "./b"),
+        ("b.civet", "@/b"),
+        ("b/index.imba", "./b"),
+        // An extension that nothing here knows.
+        ("b.unheard", "./b.unheard"),
+        ("b.unheard", "~/b"),
+        ("b/index.unheard", "./b"),
+    ] {
+        let import = format!("import '{import}';\n");
+        let base = [
+            ("a.ts", import.as_str()),
+            (file, "x\n"),
+            ("q.ts", EMPTY),
+            ("0.ts", "import './missing';\n"),
+        ];
+        let doubt = format!("unread_file_changed {file}:null");
+        let body = ("q.ts", "export const q = 1;\n");
+        for head in [&[(file, "y\n"), body][..], &[(file, "y\n")]] {
+            let v = commits(&base, head, "indeterminate", &[&doubt]);
+            assert_eq!(
+                v["doubts"][0]["open"],
+                json!({"file":"a.ts","line":1}),
+                "{file}"
+            );
+        }
+    }
+    // Nothing names these files, or they hold no code.
+    let base = [
+        ("a.ts", "import './b';\n"),
+        ("c.unheard", "x\n"),
+        ("b.md", "x\n"),
+        (".b", "x\n"),
+    ];
+    let head = [("c.unheard", "y\n"), ("b.md", "y\n"), (".b", "y\n")];
+    commits(&base, &head, "clear", &[]);
+}
+
+#[test]
+fn an_import_with_several_targets_can_lead_to_each_of_them() {
+    let conditions = r##"{"imports":{"#b":{"node":"./node.ts","browser":"./web.ts"}}}"##;
+    let map = r#"{"browser":{"./node.ts":"./web.ts"}}"#;
+    let replaced = r#"{"dependencies":{"net":"1"},"browser":{"net":"./web.ts"}}"#;
+    let back = "import './a';\n";
+    for (base, file) in [
+        (
+            &[
+                ("a.ts", "import './b';\n"),
+                ("b.ts", EMPTY),
+                ("b.ios.ts", EMPTY),
+            ][..],
+            "b.ios.ts",
+        ),
+        (
+            &[
+                ("package.json", conditions),
+                ("a.ts", "import '#b';\n"),
+                ("node.ts", EMPTY),
+                ("web.ts", EMPTY),
+            ],
+            "web.ts",
+        ),
+        (
+            &[
+                ("package.json", map),
+                ("a.ts", "import './node';\n"),
+                ("node.ts", EMPTY),
+                ("web.ts", EMPTY),
+            ],
+            "web.ts",
+        ),
+        (
+            &[
+                ("package.json", replaced),
+                ("a.ts", "import 'net';\n"),
+                ("web.ts", EMPTY),
+            ],
+            "web.ts",
+        ),
+        (
+            &[
+                ("a.ts", "import './lib';\n"),
+                ("lib/package.json", r#"{"main":"real.js"}"#),
+                ("lib/index.js", EMPTY),
+                ("lib/real.js", EMPTY),
+            ],
+            "lib/real.js",
+        ),
+    ] {
+        let back = if file.contains('/') {
+            "import '../a';\n"
+        } else {
+            back
+        };
+        let doubt = ["new_link_reaches_open_import a.ts:1"];
+        let all = verdict(base, &[(file, back)], "indeterminate", &doubt);
+        assert_eq!(all[0]["cycles"]["added"], json!([]));
+    }
+    // Entries of one package that end at different sources.
+    let package = |entry: &str| format!(r#"{{"name":"@acme/core",{entry}}}"#);
+    for entry in [
+        r#""exports":{".":{"types":"./t.ts","import":"./index.ts","react-server":"./rsc.ts"}}"#,
+        r#""main":"./index.ts","module":"./rsc.ts""#,
+        r#""main":"./index.ts","browser":"./rsc.ts""#,
+    ] {
+        let manifest = package(entry);
+        let base = [
+            ("packages/core/package.json", manifest.as_str()),
+            ("packages/core/index.ts", EMPTY),
+            ("packages/core/rsc.ts", EMPTY),
+            ("packages/core/t.ts", EMPTY),
+            ("a.ts", "import '@acme/core';\n"),
+        ];
+        let back = "import '../../a';\n";
+        for file in ["packages/core/index.ts", "packages/core/rsc.ts"] {
+            let [v, ..] = web(&base, &[(file, back)]);
+            assert_ne!(v["status"], "clear", "{entry} {file}");
+        }
+        verdict(
+            &base,
+            &[("packages/core/t.ts", back)],
+            "indeterminate",
+            &["new_link_reaches_open_import a.ts:1"],
+        );
+    }
+    // The types and the formats of one source are a single target.
+    let formats = package(
+        r#""exports":{".":{"types":"./dist/index.d.ts","import":"./dist/index.mjs","require":"./dist/index.cjs"}}"#,
+    );
+    let base = [
+        ("packages/core/package.json", formats.as_str()),
+        ("packages/core/src/index.ts", EMPTY),
+        ("a.ts", "import '@acme/core';\n"),
+        ("b.ts", EMPTY),
+    ];
+    verdict(&base, &[("b.ts", "import './a';\n")], "clear", &[]);
+    // A platform file that appears changes where the import leads.
+    let base = [("a.ts", "import './b';\n"), ("b.ts", EMPTY)];
+    let head = [("b.web.ts", "import './a';\n")];
+    let doubt = [
+        "open_import_changed a.ts:1",
+        "new_link_reaches_open_import a.ts:1",
+    ];
+    verdict(&base, &head, "indeterminate", &doubt);
+}
+
+#[test]
+fn the_manifest_of_a_named_local_package_decides_where_its_import_leads() {
+    let app = r#"{"name":"@acme/app","dependencies":{"@acme/core":"workspace:*"}}"#;
+    let core = |main: &str| format!(r#"{{"name":"@acme/core","main":"{main}"}}"#);
+    let base = [
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("packages/app/package.json", app),
+        ("packages/app/a.ts", "import '@acme/core';\n"),
+        ("packages/core/package.json", &core("./dist/index.js")),
+        (
+            "packages/core/generated/index.ts",
+            "import '../../app/a';\n",
+        ),
+    ];
+    // Not above the importer, yet the import now leads to the generated file.
+    let main = core("./generated/index.ts");
+    let doubt = ["open_import_changed packages/app/a.ts:1"];
+    let head = [("packages/core/package.json", main.as_str())];
+    verdict(&base, &head, "indeterminate", &doubt);
+}
+
+#[test]
+fn a_test_too_large_to_read_can_lead_back_to_the_program() {
+    let big = "x;".repeat(110_000);
+    let base = [
+        ("m.ts", "import './a';\n"),
+        ("a.ts", "import './tests/h';\n"),
+        ("tests/h.ts", big.as_str()),
+    ];
+    let head = format!("import '../m';\n{big}");
+    let doubt = ["unread_file_changed tests/h.ts:null"];
+    let all = verdict(&base, &[("tests/h.ts", &head)], "indeterminate", &doubt);
+    assert_eq!(all[0]["doubts"][0]["open"], json!({"file":"a.ts","line":1}));
+}

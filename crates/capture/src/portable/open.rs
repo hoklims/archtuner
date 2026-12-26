@@ -5,8 +5,9 @@ use super::{
     extract::{imports, may_hold_elements, overlooked, Import},
     js_config::{JsResolver, Settings},
     lex::{language, Lang},
-    paths::dir,
+    paths::{dir, join},
     resolve::Index,
+    script, skip,
 };
 use crate::fingerprint::digest;
 use serde_json::{json, Value};
@@ -18,7 +19,7 @@ pub(super) const MAX_UNKNOWN: usize = 1_000;
 type Sources = Map<String, (Lang, String)>;
 
 /// Files that hold no code, such as styles or images.
-fn asset(path: &str) -> bool {
+pub(super) fn asset(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
     let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
     matches!(
@@ -31,6 +32,44 @@ fn asset(path: &str) -> bool {
         ext,
         "mp3" | "mp4" | "webm" | "wav" | "txt" | "md" | "html" | "wasm"
     )
+}
+
+/// The name by which an import can ask for this file, without any extension: the
+/// one of its folder for an index.
+fn asked(path: &str) -> String {
+    let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let name = name.split('.').find(|part| !part.is_empty());
+    match name {
+        Some("index") => folder.rsplit('/').next().unwrap_or("").to_owned(),
+        _ => name.unwrap_or("").to_owned(),
+    }
+}
+
+/// Identifies `asked` without showing the text of an import.
+pub(super) fn asked_id(path: &str) -> String {
+    digest(asked(path))
+}
+
+/// Whether the file holds code in a language that is not read.
+fn component(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    script(&path) == Some(true) && language(&path).is_none()
+}
+
+/// Whether only its folder makes this file a test, so that it can also be a part
+/// of the program. Nothing but a test loads `a.test.ts`.
+fn helper(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    !name.contains(".test.") && !name.contains(".spec.") && !path.contains("__tests__/")
+}
+
+/// Which tests an import without a target could load.
+enum Guess {
+    None,
+    /// Those with this name, and whether they can be named like a test.
+    Named(String, bool),
+    Any,
 }
 
 /// The files read by a capture and what resolves their imports.
@@ -74,13 +113,57 @@ impl<'a> Project<'a> {
     /// Whether an import without a target leads out of the project or to a file
     /// that holds no code.
     pub fn outside(&self, file: &str, path: &str, reason: &str) -> bool {
-        if reason == "package_or_alias" && self.js.installs(file, path) {
+        if reason == "package_or_alias" && self.js.installs(file, path) && !self.based(file, path) {
             return true;
         }
         // `~/theme.css` can name `theme.css.ts`.
         let name = path.split('?').next().unwrap_or("").rsplit('/').next();
         let name = name.unwrap_or("").to_ascii_lowercase();
         asset(path) && !self.stems.contains(&name)
+    }
+
+    /// Whether `baseUrl` can give a package name to a file that is not read.
+    fn based(&self, file: &str, path: &str) -> bool {
+        let Some(base) = self.js.base_url(file) else {
+            return false;
+        };
+        let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+        let folder = join(base, first).map(|folder| folder + "/");
+        component(path)
+            || rest.to_ascii_lowercase().split('/').any(skip)
+            || folder.is_some_and(|folder| {
+                let mut inside = self.digests.range(folder.clone()..);
+                inside.next().is_some_and(|(f, _)| f.starts_with(&folder))
+            })
+    }
+
+    /// `path` is the text of an import that leads to no known file.
+    fn guess(&self, file: &str, path: &str, reason: &str) -> Guess {
+        // `${` comes from a template that writes code.
+        let literal = !path.is_empty() && !path.contains("${");
+        if !literal || !matches!(reason, "package_or_alias" | "external_or_missing") {
+            return Guess::None;
+        }
+        // Another file that is not read can load any test.
+        if component(path) {
+            return Guess::Any;
+        }
+        if path.starts_with('.') {
+            let target = join(dir(file), path).unwrap_or_default();
+            let built = target.to_ascii_lowercase().split('/').any(skip);
+            return if built || language(&target).is_some() {
+                Guess::None
+            } else {
+                Guess::Any
+            };
+        }
+        if path.contains('/') {
+            Guess::Named(asked(path), !helper(&format!("{path}.")))
+        } else if path.contains(':') {
+            Guess::None
+        } else {
+            Guess::Any
+        }
     }
 
     fn candidates(
@@ -100,8 +183,13 @@ struct Item<'a> {
     line: usize,
     reason: &'a str,
     id: String,
-    /// Tests that this import can lead to.
+    /// See `asked_id`.
+    asked: Option<String>,
+    /// See `JsResolver::borrows`.
+    borrowed: bool,
+    /// Tests that this import leads to.
     tests: Set<&'a str>,
+    guess: Guess,
 }
 
 /// The first imports that can lead anywhere, and the number of them all.
@@ -112,6 +200,7 @@ pub(super) struct Open<'a> {
 }
 
 impl<'a> Open<'a> {
+    /// `others` are the files that a known import can also lead to.
     pub fn add(
         &mut self,
         project: &Project<'a>,
@@ -119,6 +208,7 @@ impl<'a> Open<'a> {
         lang: Lang,
         import: &Import,
         reason: &'a str,
+        others: Set<&'a str>,
     ) {
         self.count += 1;
         if self.items.len() == MAX_UNKNOWN {
@@ -131,13 +221,24 @@ impl<'a> Open<'a> {
         let whole = path.is_empty().then(|| &project.digests[file]);
         let sources = project.candidates(file, lang, import, project.sources);
         let tests = project.candidates(file, lang, import, project.tests);
-        let (sources, tests) = (sources.unwrap_or_default(), tests.unwrap_or_default());
+        let (mut sources, tests) = (sources.unwrap_or_default(), tests.unwrap_or_default());
+        sources.extend(others);
+        // `.` and `..` name a folder.
+        let target = match path.starts_with('.') {
+            true => join(dir(file), path).unwrap_or_default(),
+            false => path.clone(),
+        };
         let place = (dir(file), import.kind, path, whole);
         self.items.push(Item {
             file,
             line: import.line,
             reason,
             id: digest(json!([place, sources, tests, settings]).to_string()),
+            asked: (!path.is_empty()).then(|| asked_id(&target)),
+            borrowed: reason == "package_or_alias"
+                && project.js.borrows(file, path)
+                && !project.based(file, path),
+            guess: project.guess(file, path, if tests.is_empty() { reason } else { "" }),
             tests,
         });
     }
@@ -161,7 +262,7 @@ impl<'a> Open<'a> {
                 Err(reason) => reason,
             };
             if !project.outside(file, &import.path, reason) {
-                self.add(project, file, lang, &import, reason);
+                self.add(project, file, lang, &import, reason, Set::new());
             }
         }
     }
@@ -177,13 +278,33 @@ impl<'a> Open<'a> {
         for (from, to) in links {
             previous.entry(to).or_default().push(from);
         }
+        let mut named = Map::<_, Vec<&str>>::new();
+        for test in project.tests.keys() {
+            named.entry(asked(test)).or_default().push(test);
+        }
+        let mut any = false;
+        let mut guessed = |guess: &Guess| -> Vec<&'a str> {
+            match guess {
+                Guess::Named(name, marked) => {
+                    let found = named.get(name).into_iter().flatten().copied();
+                    found.filter(|t| *marked || helper(t)).collect()
+                }
+                Guess::Any if !std::mem::replace(&mut any, true) => {
+                    let all = project.tests.keys().map(String::as_str);
+                    all.filter(|t| helper(t)).collect()
+                }
+                _ => Vec::new(),
+            }
+        };
         let mut back: Vec<&str> = self.items.iter().map(|i| i.file).collect();
         let mut entered = Map::new();
-        let first = self
-            .items
-            .iter()
-            .flat_map(|i| i.tests.iter().map(move |t| (*t, i)));
-        let mut queue: Vec<_> = first.collect();
+        // The last ones come out first: an import explains better than a guess.
+        let guesses = self.items.iter();
+        let guesses = guesses.flat_map(|i| guessed(&i.guess).into_iter().map(move |t| (t, i)));
+        let mut queue: Vec<_> = guesses.collect();
+        for item in &self.items {
+            queue.extend(item.tests.iter().map(|t| (*t, item)));
+        }
         while let Some((test, item)) = queue.pop() {
             if entered.contains_key(test) {
                 continue;
@@ -208,6 +329,8 @@ impl<'a> Open<'a> {
                     .collect();
                 if targets.is_empty() && !project.outside(test, &import.path, reason) {
                     back.push(test);
+                    let guess = project.guess(test, &import.path, reason);
+                    queue.extend(guessed(&guess).into_iter().map(|t| (t, item)));
                 }
                 for target in targets {
                     previous.entry(target).or_default().push(test);
@@ -234,7 +357,16 @@ impl<'a> Open<'a> {
         links: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Value {
         let items = self.items.iter();
-        let items = items.map(|i| json!({"file":i.file,"line":i.line,"reason":i.reason,"id":i.id}));
+        let items = items.map(|i| {
+            let mut item = json!({"file":i.file,"line":i.line,"reason":i.reason,"id":i.id});
+            if let Some(asked) = &i.asked {
+                item["asked"] = json!(asked);
+            }
+            if i.borrowed {
+                item["borrowed"] = json!(true);
+            }
+            item
+        });
         json!({"count":self.count,"truncated":self.count > MAX_UNKNOWN,
             "items":items.collect::<Vec<_>>(),"tests":self.tests(project, links)})
     }

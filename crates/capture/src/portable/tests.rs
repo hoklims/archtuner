@@ -1625,3 +1625,74 @@ fn portable_lists_tests_that_lead_back_to_the_program() {
         assert_eq!(entered(&files), [""; 0], "{text}");
     }
 }
+
+#[test]
+fn portable_doubts_every_form_of_loading_that_it_does_not_know() {
+    let found = |file: &str, text: &str| {
+        let v = Tree::new(&[(file, text), ("b.ts", "")]).read();
+        let items = v["coverage"]["open_imports"]["items"].as_array();
+        let items = items.expect("open imports are listed").iter();
+        items
+            .map(|i| i["line"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for text in [
+        "const load = require;",
+        "require?.('./b');",
+        "require!('./b');",
+        "require<any>('./b');",
+        "(0, require)('./b');",
+        "f(require);",
+        "const x = { require };",
+        "const r = ok ? a || require : c;",
+        "require.ensure(['./b'], f);",
+        "require.main.require('./b');",
+        "process.mainModule.require('./b');",
+        "module?.require('./b');",
+        "module!.require('./b');",
+        "const r = module.require;",
+        "loader.require('./b');",
+        "import { createRequire as cr } from 'node:module';",
+        "const { createRequire: cr } = modules;",
+        "const cr = modules.createRequire;",
+        "f(a, createRequire, b);",
+        "const require = createRequire(other);",
+        "import.defer('./b');",
+        "import.source('./b');",
+        "import.meta?.glob('./*.ts');",
+        "import.meta!.glob('./*.ts');",
+        "(import.meta as any).glob('./*.ts');",
+        "(import.meta).glob('./*.ts');",
+        "import.meta['glob']('./*.ts');",
+        "import.meta.anything('./*.ts');",
+        "const meta = import.meta;",
+        "const { glob } = import.meta;",
+        "define(['./b'], f);",
+        "define('name', ['./b'], f);",
+    ] {
+        assert_eq!(found("a.ts", &format!("\n{text}\n")), [2], "{text}");
+    }
+    for text in [
+        "if (typeof require === 'function' && require.main === module) f();",
+        "f(require.resolve('./b'), require.cache, require.extensions);",
+        "const o = { import: 'x', require: 'y' };",
+        "type O = {\n  import: string\n  require: string\n  x: 1; require?: string };",
+        "declare const require: any;",
+        "function f(require: any) {}",
+        "f(pkg.exports.require);",
+        "import {\n  isBuiltin,\n  createRequire,\n} from 'node:module';",
+        "import { createRequire } from 'node:module';\nconst require = createRequire(__filename);",
+        "f(import.meta.url, import.meta.env.MODE, import.meta.hot?.data);",
+        "f(import.meta?.env, (import.meta as any).env, (import.meta as { env: A }).env);",
+        "if (typeof import.meta !== 'undefined') f();",
+        "x.import.y; o.define(['./b']); define([1]);",
+    ] {
+        let lines = found("a.ts", text);
+        assert_eq!(lines, [0; 0], "{text}");
+    }
+    // `\r\n` ends one line.
+    assert_eq!(found("a.ts", "f();\r\nf();\r\nf(require);\r\n"), [3]);
+    // A sentence is not code.
+    let text = "export const A = () => <p>We require a name</p>;\n";
+    assert_eq!(found("a.tsx", text), [0; 0]);
+}

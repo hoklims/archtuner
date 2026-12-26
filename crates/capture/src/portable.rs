@@ -117,10 +117,18 @@ pub fn script(path: &str) -> Option<bool> {
     let path = path.to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or("");
     match name.rsplit_once('.')?.1 {
-        "vue" | "svelte" | "astro" | "mdx" => Some(true),
+        "vue" | "svelte" | "astro" | "mdx" | "gts" | "gjs" | "marko" | "riot" => Some(true),
+        "coffee" | "es6" | "jsm" | "ls" | "civet" | "imba" => Some(true),
         _ if name == "go.mod" => Some(false),
         _ => language(name).map(|l| matches!(l, "javascript" | "typescript")),
     }
+}
+
+/// Identifies the imports that could name this file, unless it holds no code.
+pub fn asked_id(path: &str) -> Option<String> {
+    let (stem, _) = path.rsplit('/').next()?.rsplit_once('.')?;
+    let code = !stem.is_empty() && !open::asset(path);
+    code.then(|| open::asked_id(path))
 }
 
 /// Apply the same source and manifest filters when reading Git objects.
@@ -803,6 +811,14 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                         edge.examples.pop();
                     }
                     edge.type_only += usize::from(type_only);
+                    if !type_only && matches!(*lang, "javascript" | "typescript") {
+                        let (path, kind) = (&import.path, import.kind);
+                        let sources = &analyzed_sources;
+                        let others = js_resolver.others(file, path, kind, target, sources);
+                        if !others.is_empty() {
+                            open.add(&project, file, lang, import, "several_targets", others);
+                        }
+                    }
                     if edge.examples.len() < MAX_EVIDENCE {
                         let mut e = json!({"file":file,"line":import.line,"to":target,
                             "contexts":["portable",import.kind]});
@@ -823,7 +839,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                         && !project.outside(file, &import.path, reason)
                     {
                         unsettled.insert(&mapping[file]);
-                        open.add(&project, file, lang, import, reason);
+                        open.add(&project, file, lang, import, reason, Set::new());
                     }
                     *unknown_reasons.entry(reason).or_insert(0usize) += 1;
                     if unknown.len() < MAX_UNKNOWN {

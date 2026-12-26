@@ -22,18 +22,18 @@ archtuner pr --base "$BASE_SHA" --head "$HEAD_SHA" --policy "$POLICY_PATH" --mar
 By default both commands exit 0 for a successfully generated report. With `--fail-on-regression`, both `regression` and `indeterminate` exit 1 after the report is written. With the portable profile, a change to a source other than TypeScript or JavaScript is `indeterminate` unless a regression is found, so this option blocks most pull requests in those languages. To fail only on regressions, test `status` in `comparison.json`, as in the [README example](../README.md#review-pull-requests-in-ci). Invalid input also exits nonzero. Read `status` in the JSON to distinguish a completed review from a command error.
 
 - **regression** · A new or expanded cyclic component, a new internal dependency closing another cycle, or a newly failing hard rule under equivalent settings. The score alone never triggers this status.
-- **indeterminate** · An incompatible profile, changed settings, incomplete evidence or an unknown hard rule prevents a conclusion. A newly visible cycle whose added link was previously obscured is flagged for review. With the portable profile, this applies only when an unresolved import of the same file disappeared, so an external package that is still imported does not hide a new cycle. Missing dependencies are kept uncertain when coverage deteriorates.
+- **indeterminate** · An incompatible profile, changed settings, incomplete evidence or an unknown hard rule prevents a conclusion. A newly visible cycle whose added link was previously obscured is flagged for review. With the portable profile, this applies only when an unresolved import of the same file disappeared, so an external package that is still imported does not hide a new cycle. In TypeScript and JavaScript, neither does a declared package that is no longer imported. Missing dependencies are kept uncertain when coverage deteriorates.
 - **clear** · No new structural regression was observed. It means no new cycle, not a confirmed fix: existing cycles can remain, and one that vanished from a portable capture stays in `cycles.uncertain`. Identical analyzed inputs can be clear even when the score is withheld. Check how many changed paths are in the module graph, especially on mixed projects.
 
 ### TypeScript and JavaScript
 
-ArchTuner cannot resolve every import, for example `import(name)` or an alias set in a bundler. Such an import could lead to any file of the project. A comparison doubts only what the change touches, so the ones that it neither edits nor reaches do not matter. `doubts` in the JSON gives each reason with the file and line that explain it.
+ArchTuner cannot resolve every import, for example `import(name)` or an alias set in a bundler. Others have several targets, such as `b.ts` and `b.ios.ts`, or one per condition of a `package.json`. Such an import could lead to any file of the project. A comparison doubts only what the change touches, so the ones that it neither edits nor reaches do not matter. `doubts` in the JSON gives each reason with the file and line that explain it.
 
 | `reason` | Meaning |
 |---|---|
 | `open_import_changed` | The change adds, moves or alters such an import, its settings, or a file with a computed import. |
 | `new_link_reaches_open_import` | A new link, or a link of a moved file, leads to such an import. `link` gives it. |
-| `unread_file_changed` | A changed code file is not read, such as a `.vue` file, a generated file or one that is too large, and `open` gives an import that could lead to it. A test counts only when the program imports it and it leads back. |
+| `unread_file_changed` | A changed file is not read, such as a `.vue` file, a generated file, one that is too large or one of an unknown kind that an import names, and `open` gives an import that could lead to it. A test counts only when it leads back to the program and an import leads to it, could name it, or leads to a file that is not read. |
 | `language_without_open_imports` | The change touches another language or `go.mod`. |
 | `hard_rule_not_decided` | A hard rule of the policy cannot be decided. |
 | `open_imports_not_listed` | A scan does not list these imports, or has more than 1,000. |
@@ -43,7 +43,9 @@ Declared packages, Node.js modules, styles and images give no doubt. Some change
 - Saved scans do not record files that the capture leaves out, such as `.vue` files and generated folders. Compare commits to see them.
 - Settings of Vite, webpack or Babel, and a `tsconfig` inherited from a package, are not read. A change to their content alone gives no doubt.
 - A computed import can receive a new value from a file that changes without any new link.
-- A computed import is assumed not to load a test.
+- A computed import is assumed not to load a test. Neither is a generated file, nor an alias whose last part is not the name of the test. Only an import that names `x.test.ts` loads it.
+- A package that a manifest declares with a real version counts as external, even if a folder that is not read holds a package of that name. Names that such folders often have, such as `keys`, are the exception.
+- The settings of a bundler can replace a declared package or a Node.js module with a file of the project.
 
 When files classified as additions after rename matching expand a cycle, the report flags the regression even if an old import becomes visible at the same time. `edges.newly_observed` lists the subset of `edges.added` that may have existed between older files. Incomplete import coverage still prevents a score comparison.
 
