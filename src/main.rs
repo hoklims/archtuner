@@ -17,7 +17,8 @@ const HELP: &str = "ArchTuner • local architecture diagnostics and planning
   archtuner check [DIR] [--max-drift 0..100] [--strict] [--json] [--portable]
   --strict requires complete imports. Portable scans are always advisory.
   archtuner diff BASE [HEAD] | diff --before SCAN_DIR --after SCAN_DIR
-  archtuner pr --base TARGET [--head HEAD]  (local merge base)
+  archtuner diff [BASE] --worktree  (files as they are now, committed or not)
+  archtuner pr --base TARGET [--head HEAD | --worktree]  (local merge base)
   archtuner pr NUMBER [--repo OWNER/REPO] | pr https://github.com/OWNER/REPO/pull/NUMBER
   Comparison flags: --root DIR --base REV --head REV --json | --markdown
     --out NEW_DIR --fail-on-regression --portable --policy FILE --forecast FILE --catalog FILE
@@ -221,7 +222,8 @@ fn run() -> R<()> {
     match cmd.as_str() {
         "mcp" => {
             args.req("--stdio")?;
-            arch_protocol::serve(service).map_err(|e| e.to_string())
+            let agent = std::sync::Arc::new(compare::Agent::new(service));
+            arch_protocol::serve(agent).map_err(|e| e.to_string())
         }
         "explain" => {
             print(&db.require("report", args.req("--plan")?)?);

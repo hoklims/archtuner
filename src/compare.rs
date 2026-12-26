@@ -1,8 +1,10 @@
 //! Read-only comparisons of two immutable Git trees or two saved scans.
+mod agent;
 mod delta;
 mod input;
 mod report;
 use crate::cli::{Args, print};
+pub(super) use agent::Agent;
 use arch_engine::{R, save};
 use std::{collections::BTreeMap as Map, fs};
 
@@ -12,7 +14,9 @@ fn parse(cmd: &str, input: Vec<String>) -> R<(Args, Option<String>)> {
     let mut values = Vec::new();
     while let Some(k) = it.next() {
         let value = match k.as_str() {
-            "--markdown" | "--json" | "--portable" | "--fail-on-regression" => "yes".to_owned(),
+            "--markdown" | "--json" | "--portable" | "--fail-on-regression" | "--worktree" => {
+                "yes".to_owned()
+            }
             "--base" | "--head" | "--root" | "--out" | "--before" | "--after" | "--repo"
             | "--policy" | "--forecast" | "--catalog" => it
                 .next()
@@ -52,7 +56,10 @@ fn parse(cmd: &str, input: Vec<String>) -> R<(Args, Option<String>)> {
             );
         }
     } else if cmd == "pr" && values.len() == 1 {
-        if flags.contains_key("--base") || flags.contains_key("--head") {
+        if ["--base", "--head", "--worktree"]
+            .iter()
+            .any(|k| flags.contains_key(*k))
+        {
             return Err("a GitHub PR supplies its own base and head".into());
         }
         return Ok((Args(flags), values.pop()));
@@ -67,6 +74,9 @@ fn parse(cmd: &str, input: Vec<String>) -> R<(Args, Option<String>)> {
             if flags.insert(k.into(), v).is_some() {
                 return Err(format!("duplicate {k}"));
             }
+        }
+        if flags.contains_key("--worktree") && flags.contains_key("--head") {
+            return Err("--worktree is the head, so choose only a base".into());
         }
     }
     Ok((Args(flags), None))

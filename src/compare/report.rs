@@ -9,6 +9,9 @@ fn list(j: &J) -> &[J] {
     j.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 fn label(meta: &J) -> String {
+    if meta["worktree"] == true {
+        return "working tree".into();
+    }
     let id = meta["commit"]
         .as_str()
         .unwrap_or_else(|| string(&meta["scan_id"]));
@@ -37,7 +40,7 @@ fn cycle_path(path: &J) -> String {
 }
 
 /// What a doubt means, for a reader who knows neither files nor reasons.
-fn doubt(d: &J, code: impl Fn(&str) -> String) -> String {
+pub(super) fn doubt(d: &J, code: impl Fn(&str) -> String) -> String {
     let at = |p: &J| match p["line"].as_u64() {
         Some(line) => code(&format!("{}:{line}", string(&p["file"]))),
         None => code(string(&p["file"])),

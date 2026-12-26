@@ -1,13 +1,17 @@
 //! Read two immutable trees or saved captures in a common coordinate system.
 use crate::{
     cli::{Args, note_unused},
-    git_input::{self, Change},
+    git_input::{self, Change, Materialized},
     pull, quickstart,
 };
 use arch_capture::portable;
 use arch_engine::{J, R, hash, now, read};
 use serde_json::json;
-use std::{collections::BTreeMap as Map, path::Path};
+use std::{
+    collections::BTreeMap as Map,
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub(super) struct Scan {
     pub(super) graph: J,
@@ -15,18 +19,20 @@ pub(super) struct Scan {
     pub(super) coverage: J,
     pub(super) files: Map<String, String>,
     pub(super) commit: Option<String>,
+    /// These files are not in any commit yet.
+    pub(super) worktree: bool,
 }
 
 impl Scan {
     /// `excludes` imposes the perimeter of the other side.
     fn revision(
-        repo: &Path,
-        sha: String,
+        materialized: &Materialized,
+        sha: Option<String>,
+        folder: &str,
         args: &Args,
         time: u64,
         excludes: Option<&[String]>,
     ) -> R<Self> {
-        let materialized = git_input::materialize(repo, &sha)?;
         let root = materialized
             .dir
             .path()
@@ -38,8 +44,9 @@ impl Scan {
             root.to_str().ok_or("non-UTF8 temporary path")?.to_owned(),
         );
         quickstart::settings(&root, false, &mut flags)?;
+        quickstart::settings(&root.join(folder), false, &mut flags)?;
         let (mut raw, mut summary) = quickstart::capture(&flags, 100, time, excludes)
-            .map_err(|e| format!("{}: {e}", &sha[..12]))?;
+            .map_err(|e| format!("{}: {e}", sha.as_ref().map_or("working tree", |s| &s[..12])))?;
         if excludes.is_none() {
             note_unused(&flags.options()?.config()?, &raw);
         }
@@ -65,7 +72,8 @@ impl Scan {
             summary,
             coverage: raw["coverage"].take(),
             files: serde_json::from_value(raw["files"].take()).map_err(|e| e.to_string())?,
-            commit: Some(sha),
+            worktree: sha.is_none(),
+            commit: sha,
         })
     }
 
@@ -96,6 +104,7 @@ impl Scan {
             coverage,
             files: serde_json::from_value(files).map_err(|e| e.to_string())?,
             commit: None,
+            worktree: false,
         })
     }
 
@@ -106,7 +115,7 @@ impl Scan {
 
     pub(super) fn metadata(&self) -> J {
         let s = &self.summary;
-        json!({"commit":self.commit,"scan_id":s["scan_id"],"engine":s["engine"],
+        json!({"commit":self.commit,"worktree":self.worktree,"scan_id":s["scan_id"],"engine":s["engine"],
             "profile":s["profile"],"source_id":s["source_id"],"settings":s["settings"],
             "modules":s["modules"],"edges":s["edges"],"cycle_modules":s["cycle_modules"],
             "unresolved_imports":s["unresolved_imports"],"imports_complete":s["imports_complete"],
@@ -157,6 +166,51 @@ pub(super) struct Pair {
     pub(super) head: Scan,
     pub(super) files: Vec<Change>,
     pub(super) pull: J,
+    /// Settings of the folder that are not used.
+    pub(super) unused: Option<String>,
+    /// Where Git would show no change of the settings.
+    pub(super) unrecorded: Vec<PathBuf>,
+}
+
+/// Add the settings on the disk that neither version records, because Git ignores
+/// them. They apply to both. When a version records some, each one reads its own.
+/// Those at the top of the repository come before those of the folder.
+///
+/// Also give the places where Git would show no change of the settings.
+fn unrecorded(
+    folders: [(&Path, &str); 2],
+    versions: [&Materialized; 2],
+    args: &Args,
+) -> R<(Args, Vec<PathBuf>)> {
+    let keys = ["--policy", "--forecast", "--catalog"].into_iter();
+    let mut open: Vec<_> = keys.zip(git_input::SETTINGS).collect();
+    open.retain(|(key, _)| !args.0.contains_key(*key));
+    let mut all = Args(args.0.clone());
+    let mut places = Vec::new();
+    for (place, folder) in folders {
+        let mut here = Args(args.0.clone());
+        quickstart::settings(place, false, &mut here)?;
+        open.retain(|(key, path)| {
+            let recorded = |v: &&Materialized| v.dir.path().join(folder).join(path).is_file();
+            if versions.iter().any(recorded) {
+                return false;
+            }
+            places.push(place.join(path));
+            let found = here.0.remove(*key);
+            found.map(|v| all.0.insert((*key).into(), v)).is_none()
+        });
+    }
+    Ok((all, places))
+}
+
+/// The folder of `--root` when its settings give way to others at the top.
+fn set_aside(top: &Path, folder: &str) -> Option<String> {
+    let differs = |path: &str| {
+        let [own, first] = [folder, ""].map(|f| fs::read(top.join(f).join(path)).ok());
+        own.is_some() && first.is_some() && own != first
+    };
+    let any = !folder.is_empty() && git_input::SETTINGS.into_iter().any(differs);
+    any.then(|| format!("{folder}.archtuner"))
 }
 
 pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
@@ -168,41 +222,88 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
             base,
             head,
             pull: J::Null,
+            unused: None,
+            unrecorded: Vec::new(),
         });
     }
     let root = Path::new(args.get("--root", "."))
         .canonicalize()
         .map_err(|e| e.to_string())?;
     let remote;
+    let mut copy = None;
+    let settings;
+    let mut args = args;
+    let worktree = args.0.contains_key("--worktree");
     let (repo, base, head, pull) = if let Some(n) = number {
         remote = pull::load(&root, n, args.0.get("--repo").map(String::as_str))?;
         (
             remote.objects.as_ref().map_or(root.as_path(), |t| t.path()),
             remote.base,
-            remote.head,
+            Some(remote.head),
             remote.info,
         )
     } else {
-        let target = git_input::resolve(&root, args.req("--base")?)?;
-        let head = git_input::resolve(&root, args.get("--head", "HEAD"))?;
-        if cmd == "pr" {
-            let base = git_input::merge_base(&root, &target, &head)?;
-            (root.as_path(), base, head, json!({"target":target}))
+        // Without a base, the working tree is compared with the last commit.
+        let base = if worktree && cmd == "diff" {
+            args.get("--base", "HEAD")
         } else {
-            (root.as_path(), target, head, J::Null)
+            args.req("--base")?
+        };
+        let target = git_input::resolve(&root, base)?;
+        let (repo, commit, head) = if worktree {
+            copy = Some(git_input::worktree(&root)?);
+            let copy = copy.as_ref().unwrap();
+            (copy.repo.path(), copy.head.clone(), None)
+        } else {
+            let head = git_input::resolve(&root, args.get("--head", "HEAD"))?;
+            (root.as_path(), head.clone(), Some(head))
+        };
+        if cmd == "pr" {
+            let base = git_input::merge_base(&root, &target, &commit)?;
+            (repo, base, head, json!({"target":target}))
+        } else {
+            (repo, target, head, J::Null)
         }
     };
-    let mut files = git_input::changes(repo, &base, &head)?;
+    // A PR of another repository has nothing to do with this folder.
+    let folder = match number {
+        Some(_) => String::new(),
+        None => git_input::folder(&root)?,
+    };
+    let mut files = git_input::changes(repo, &base, head.as_deref())?;
+    let before = git_input::materialize(repo, Some(&base), &folder)?;
+    let after = git_input::materialize(repo, head.as_deref(), &folder)?;
+    let mut unused = None;
+    let mut outside = Vec::new();
+    if let Some(copy) = &copy {
+        let folders = [(copy.top.as_path(), ""), (root.as_path(), folder.as_str())];
+        (settings, outside) = unrecorded(folders, [&before, &after], args)?;
+        for (_, path) in settings.0.iter().filter(|(k, _)| !args.0.contains_key(*k)) {
+            eprintln!("note: Git does not record {path}, which applies to both versions");
+        }
+        args = &settings;
+        unused = set_aside(&copy.top, &folder);
+        if let Some(path) = &unused {
+            eprintln!("note: {path} is not used, the settings at the top of the repository are");
+        }
+    }
     let time = now();
     // The head decides what is excluded. Reading the base with other limits
     // would turn an excluded area into added or removed modules.
-    let head = Scan::revision(repo, head, args, time, None)?;
+    let head = Scan::revision(&after, head, &folder, args, time, None)?;
     let excludes = head.excludes();
-    let base = match Scan::revision(repo, base.clone(), args, time, Some(&excludes)) {
+    let base = match Scan::revision(
+        &before,
+        Some(base.clone()),
+        &folder,
+        args,
+        time,
+        Some(&excludes),
+    ) {
         // Everything the base had is excluded now. Its own limits make a report
         // possible, and the comparison says that the two sides differ.
         Err(e) if !excludes.is_empty() && e.contains("PORTABLE_NO_SUPPORTED_SOURCE") => {
-            Scan::revision(repo, base, args, time, None)?
+            Scan::revision(&before, Some(base), &folder, args, time, None)?
         }
         other => other?,
     };
@@ -216,5 +317,7 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         head,
         files,
         pull,
+        unused,
+        unrecorded: outside,
     })
 }

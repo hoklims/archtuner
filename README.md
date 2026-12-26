@@ -130,13 +130,13 @@ Use `--portable` for a mixed repository that has a root `Cargo.toml`.
 
 ## Work with a coding agent
 
-ArchTuner includes a local MCP server with nine tools. Print the configuration for your client, review it, then merge it into your settings:
+An agent can check its own change before you read it: does it close a cycle, and where? ArchTuner includes a local MCP server with ten tools. Print the configuration for your client, review it, then merge it into your settings:
 
 ```sh
 archtuner mcp-config . --client claude   # or codex, cursor, vscode
 ```
 
-The agent can then read the graph, request a plan and check its work. The server never edits your code, and running project tests stays off until you enable it. [Connecting a coding agent](docs/agents.md)
+The agent can then call `arch_diff` on its work in progress, read the graph and request a plan. `archtuner diff --worktree` gives you the same answer. The server never edits your code, and running project tests stays off until you enable it. [Connecting a coding agent](docs/agents.md)
 
 ## Know the limits
 

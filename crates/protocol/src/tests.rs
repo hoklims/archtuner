@@ -90,7 +90,7 @@ fn modern_discovery_resources_and_structured_results() {
         result[0]["result"]["capabilities"]["resources"]["subscribe"],
         true
     );
-    assert_eq!(result[1]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(result[1]["result"]["tools"].as_array().unwrap().len(), 10);
     assert_eq!(result[2]["result"]["resources"][0]["uri"], SIGNALS);
     let pos: Value =
         serde_json::from_str(result[3]["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
@@ -118,6 +118,7 @@ fn every_input_schema_rejects_missing_extra_and_mistyped_fields() {
             "arch_optimize",
             json!({"request_id":"r","snapshot_id":"s","intent_id":"i","mode":"ticket","max_nodes":100000000}),
         ),
+        ("arch_diff", json!({"base":"main"})),
         ("arch_job", json!({"job_id":"j"})),
         ("arch_read", json!({"uri":"arch://local/search/p.1-2_3"})),
         (
@@ -253,7 +254,7 @@ fn legacy_lifecycle_and_profile_isolation() {
     assert_eq!(r.len(), 6);
     assert_eq!(r[0]["result"]["protocolVersion"], LEGACY);
     assert_eq!(r[1]["error"]["code"], -32600);
-    assert_eq!(r[2]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(r[2]["result"]["tools"].as_array().unwrap().len(), 10);
     assert!(r[2]["result"].get("resultType").is_none());
     assert_eq!(r[3]["error"]["code"], -32602);
     assert_eq!(r[4]["error"]["code"], -32602);
