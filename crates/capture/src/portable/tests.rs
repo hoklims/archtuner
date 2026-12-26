@@ -1322,6 +1322,9 @@ fn portable_declarations_accept_any_text() {
     // The statement ends inside its decorator.
     let found = declarations("@a(class {})\nconst { x } = 1", false).unwrap();
     assert!(found.items.contains_key("x"));
+    // Nothing comes before the first bracket.
+    let found = declarations("[a] = b;\nvar a;", false).unwrap();
+    assert!(!found.items["a"].opaque);
 }
 
 #[test]
