@@ -537,6 +537,8 @@ fn neighbours_and_types_are_not_a_risk() {
         "export const f = x\n  % a(e);",
         "export const f = x\n  ^ a(e);",
         "export const f = x\n  > a(e);",
+        "export const f = 'x'\n  in a(e);",
+        "export const f = x\n  instanceof a(e);",
     ] {
         let b = format!("import {{ a }} from './a';\nexport const e = 1;\n{other}\n");
         let found = moved(&b, &[]);
@@ -660,6 +662,8 @@ fn a_variable_moves_with_the_code_that_sets_it() {
         "h ^= x",
         "h++",
         "--h",
+        "void ++h",
+        "await --h",
         "h! = x",
         "h ! = x",
         "(h as any) = x",

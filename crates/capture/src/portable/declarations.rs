@@ -72,7 +72,7 @@ fn doubtful(v: &[Token], from: usize, i: usize) -> bool {
     let (previous, this) = (v[i - 1], v[i]);
     let goes_on = match this.word() {
         "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | "." | "*" | "%" | "^" => true,
-        "extends" | "implements" => true,
+        "extends" | "implements" | "in" | "instanceof" => true,
         // The body of a function or a class.
         "{" => block(v, from) && previous.word() != "}",
         _ => false,
@@ -214,7 +214,9 @@ fn assigned(v: &[Token], from: usize, mut to: usize) -> bool {
     let next = word(v, to);
     let repeated = || (to..to + 3).take_while(|i| word(v, *i) == next).count();
     // `++a`, not `++a.b`.
-    let prefix = from > 0 && matches!(word(v, from - 1), "++" | "--") && !v[from - 1].ends;
+    let prefix = from > 0
+        && matches!(word(v, from - 1), "++" | "--")
+        && (!v[from - 1].ends || v[from - 1].line == v[from].line);
     if prefix && !matches!(next, "." | "[") {
         return true;
     }
