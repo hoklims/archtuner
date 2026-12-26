@@ -23,7 +23,7 @@ Le plafond de 500 états n’augmente pas. `NODE_LIMIT` indique une recherche in
 Pour TypeScript, JavaScript et Rust, une option qui coupe un lien nomme ce qui passe par ce lien. Pour chaque nom, le rapport indique si le déplacer pourrait refermer une boucle :
 
 - **Risque de recréer une boucle.** Le nom dépend d’un module qui ramène à son nouvel emplacement. Cherche une autre solution, comme le placer à côté du code qui l’utilise.
-- **Aucune boucle repérée.** Rien de ce que l’analyse a vu ne ramène en arrière. Si le nom a besoin d’autres déclarations du même fichier, elles sont listées et doivent se déplacer avec lui. Un `let` ou un `var` se déplace avec les déclarations qui le modifient, car aucun autre fichier ne peut le faire.
+- **Aucune boucle repérée.** Rien de ce que l’analyse a vu ne ramène en arrière. Si le nom a besoin d’autres déclarations du même fichier, elles sont listées et doivent se déplacer avec lui. Un `let` ou un `var` se déplace avec tout le code qui lui donne une valeur, car aucun autre fichier ne peut le faire : les déclarations concernées sont listées, les autres lignes non.
 - **Vient de l’extérieur.** Pour Rust, le fichier ne fait que transmettre un élément d’une autre crate, comme `::std::collections::BTreeMap`. Importe-le depuis le chemin indiqué : il n’y a rien à déplacer.
 - **Impossible de savoir.** Un import n’est pas résolu en chemin, le nom utilise un `var` déclaré dans un bloc, il n’est pas déclaré dans ce fichier, ou le fichier n’a pas pu être lu avec certitude. Vérifie dans le code.
 

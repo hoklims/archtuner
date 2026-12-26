@@ -443,59 +443,6 @@ fn a_dependency_that_leads_back_is_a_risk() {
             vec![],
             "a.ts",
         ),
-        // Code read as one statement with a type.
-        (
-            "export const e = (x: T) => x\ninterface T {}\n{ e.run = a }",
-            vec![],
-            "a.ts",
-        ),
-        (
-            "export const e = (x: T) => x\ntype T = async\nassert(e.run = a)",
-            vec![],
-            "a.ts",
-        ),
-        // A type or a variable without a value ends with its line.
-        (
-            "export const e = () => 1\ntype T = string\n-(e.run = a)",
-            vec![],
-            "a.ts",
-        ),
-        (
-            "export const e = () => 1\nlet x: Array<string>\ne.run = a",
-            vec![],
-            "a.ts",
-        ),
-        (
-            "export const e = () => 1\nexport declare let x: string\n(e as any).run = a",
-            vec![],
-            "a.ts",
-        ),
-        (
-            "let x: string\n  | T\n  | typeof a\nexport const e = () => x",
-            vec![],
-            "a.ts",
-        ),
-        (
-            "declare const enum K\n{ x = a }\nexport const e = () => K.x",
-            vec![],
-            "a.ts",
-        ),
-        // These words go on with the same line only.
-        (
-            "export const e = () => 1\nconst x = 1\nis(e.run = a)",
-            vec![],
-            "a.ts",
-        ),
-        (
-            "export const e = () => 1\nconst x = 1\nwhile (x) { e.run = a }",
-            vec![],
-            "a.ts",
-        ),
-        (
-            "export const e = () => 1;\n@x class d {}\n(e as any).run = a;",
-            vec![],
-            "a.ts",
-        ),
         // The name is a type and a value.
         (
             "export interface e {}\nexport const e = () => a();",
@@ -509,6 +456,11 @@ fn a_dependency_that_leads_back_is_a_risk() {
             "a.ts",
         ),
         ("export const e = () => 1\n0 || (e.run = a)", vec![], "a.ts"),
+        (
+            "var h\nexport const set = () => { h = a }\nexport const e = () => h",
+            vec![],
+            "a.ts",
+        ),
         // Set outside any declaration, or by its own.
         ("let h\nh = a\nexport const e = () => h", vec![], "a.ts"),
         (
@@ -553,8 +505,10 @@ fn neighbours_and_types_are_not_a_risk() {
         "export const e = () => 1;\ne.displayName = 'e';",
         "/* a() */ export const e = 'a'; // a()",
         "export type e = typeof a;",
+        "export interface e { run: typeof a };",
         "export type e<T> =\n  | T\n  | typeof a",
         "export interface e<T = {}> extends F<typeof a> {\n  run: typeof a;\n}",
+        "export interface e {}\n(x as e).run = a;",
         "export var e;\n(function (e) { e.x = 1; })(e || (e = {}));",
     ] {
         let text = format!("import {{ a }} from './a';\nexport const other = () => a();\n{b}\n");
@@ -562,6 +516,83 @@ fn neighbours_and_types_are_not_a_risk() {
         let others = [("package.json", manifest), ("tsconfig.json", settings)];
         let found = moved(&text, &others);
         assert_eq!(found, json!({"name":"e","status":"no_loop_found"}), "{b}");
+    }
+    // A type of the file is listed, without the values that it mentions.
+    let b = "import { a } from './a';\nexport default interface T { x: typeof a }\nexport { default as e };\n";
+    let with = json!({"name":"e","status":"no_loop_found","with":["T","default"],"with_count":2});
+    assert_eq!(moved(b, &[]), with);
+}
+
+#[test]
+fn a_line_that_may_start_a_statement_is_read_both_ways() {
+    // The end of a line does not always tell whether the statement goes on.
+    for before in [
+        "const x = 1",
+        "const x = 1.",
+        "const x = async",
+        "const x = () => {}",
+        "const x = y as T",
+        "const x = y as () => void",
+        "const x = {} as Record<string, unknown>",
+        "let n = 1, m: Set<string>",
+        "let x: Array<string>",
+        "declare const x: Array<string>",
+        "type T = string",
+        "type T = async",
+        "interface T {}",
+        "function f() {}",
+        "class d {}",
+        "@x class d {}",
+        "import './c.css'",
+        "export {}",
+    ] {
+        for line in [
+            "e.run = a",
+            "(e as any).run = a",
+            "[e][0].run = a",
+            "{ e.run = a }",
+            "!function () { e.run = a }()",
+            "-(e.run = a)",
+            "~(e.run = a)",
+            "0 || (e.run = a)",
+            "`${e.run = a}`",
+            "<any>(e.run = a)",
+            "is(e.run = a)",
+            "from(e.run = a)",
+            "while (x) { e.run = a }",
+        ] {
+            let b = format!(
+                "import {{ a }} from './a';\nexport const e = (x: T) => 1\n{before}\n{line}\n"
+            );
+            assert_eq!(moved(&b, &[])["status"], "may_loop", "{b}");
+        }
+    }
+    // Here it does go on, and nothing is lost.
+    for b in [
+        "export const e: <A, B>\n  (x: A, y: B) => void = a",
+        "export const e: T\n  | T\n  & T\n  extends string\n  ? 1\n  : 2\n  = a",
+        "export const e: Map<\n  T\n  .U\n  , T\n> = a",
+        "export const e: (x: T)\n  => 1\n  = a",
+        "export const e = 1\n  + a()",
+        "export const e = x\n  * 2\n  / 3\n  % 4\n  ^ a()",
+        "export const e = 'x'\n  in a",
+        "export const e = x\n  instanceof a",
+        "export class e\n  extends a\n{}",
+        "export class e\n  implements T\n{\n  run = a\n}",
+        "export function e(x: unknown): asserts x\n  is string { a(); }",
+        "export function e()\n{\n  a();\n}",
+        "declare const enum K\n{ x = a }\nexport const e = () => K.x",
+        "let type\ntype = 1\n  - a()\nexport const e = () => type",
+        "const type = () => a();\nexport default type as T;\nexport { default as e };",
+        "export const e = {}\ndo { e.run = 1 }\nwhile (a())",
+        "export const e = {}\nif (x) do { e.run = 1 }\nwhile (a())",
+        "export const e = {}\ntry { e.run = 1 }\ncatch { a() }\nfinally { a() }",
+        "export const e = {}\nif (x) { e.run = 1 }\nelse a()",
+        "let h = 0\nfor await (const x of a())\n  h = x\nexport const e = () => h",
+        "const _1 = { run: a }\nexport const e = () => _1.run",
+    ] {
+        let found = moved(&format!("import {{ a }} from './a';\n{b}\n"), &[]);
+        assert_eq!(found["status"], "may_loop", "{b}: {found}");
     }
 }
 
@@ -574,6 +605,12 @@ fn a_variable_moves_with_the_code_that_sets_it() {
         "h ??= x",
         "h **= x",
         "h >>>= x",
+        "h <<= x",
+        "h /= x",
+        "h %= x",
+        "h &= x",
+        "h |= x",
+        "h ^= x",
         "h++",
         "--h",
         "h! = x",
@@ -584,16 +621,27 @@ fn a_variable_moves_with_the_code_that_sets_it() {
         "[x[0], ...h] = x",
         "({ h } = x)",
         "({ y: { z: h } } = x)",
+        "[[x.y] = [], h] = x",
         "if (x) {}\n[h] = x",
+        "if (x) {} [h] = x",
+        "yield [h] = x",
         "let y: string\n[h] = x",
         "for (h of x) {}",
         "for (h in x) {}",
         "for ([h] of x) {}",
         "for await (h of x) {}",
         "for ((h as any) in x) {}",
+        "for (h as any of x) {}",
+        "for (h as any in x) {}",
+        "for (<any>h in x) {}",
+        "for (<any>h of x) {}",
+        "for await (h as any of x) {}",
+        "for await (const y of x) [h] = y",
+        "for (const y of [h] = x) {}",
+        "x = 1.\nh = x",
     ] {
         let b = format!(
-            "import {{ a }} from './a';\nlet h\nexport const e = () => h\nexport async function set(x) {{ a()\n{set}\n}}\n"
+            "import {{ a }} from './a';\nlet h\nexport const e = () => h\nexport async function* set(x) {{ a()\n{set}\n}}\n"
         );
         let found = moved(&b, &[]);
         assert_eq!(found["status"], "may_loop", "{set}: {found}");
@@ -619,6 +667,7 @@ fn a_variable_moves_with_the_code_that_sets_it() {
         "h >= x",
         "h <= x",
         "x++\nh(x)",
+        "x = h\n++x",
         "for (x of h) {}",
         "if (h in x) {}",
     ] {
@@ -658,9 +707,10 @@ fn missing_facts_are_reported_and_never_assumed() {
         // The next module has such an import.
         "import { d } from './d';\nexport const e = () => d();",
         // Read as one statement with the line before.
-        "const y = async\nconst h = () => a()\nexport const e = () => h()",
-        "const y = async\nclass H { run = a }\nexport const e = () => new H()",
-        // Code read as one statement with an import may set the variable.
+        "const y = async\nconst h = () => 1\nexport const e = () => h()",
+        "const y = async\nclass H { run = 1 }\nexport const e = () => new H()",
+        // Code read as one statement with a type or an import sets the variable.
+        "let h\ninterface T {} { h = 1 }\nexport const e = () => h",
         "let h\nimport './c.css'\n-(h = 1)\nexport const e = () => h",
         // Declared somewhere else, or not found at all.
         "export * from './c';",

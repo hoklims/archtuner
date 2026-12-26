@@ -271,7 +271,11 @@ impl<'a> Scan<'a> {
             '/' if self.hides() => return None,
             '<' if self.element() => self.tag(),
             '(' | '[' | '{' => {
-                let after = last.filter(|t| !t.ends).map_or("", |t| t.word());
+                let mut after = last.filter(|t| !t.ends).map_or("", |t| t.word());
+                // `for await (`
+                if word == "await" && self.out.len() > 1 {
+                    after = self.out[self.out.len() - 2].word();
+                }
                 self.stack.push(match c {
                     '(' if matches!(after, "if" | "while" | "for") => Mode::Condition,
                     '(' => Mode::Code(b')'),
@@ -310,7 +314,11 @@ impl<'a> Scan<'a> {
                 let last = word;
                 let word = self.word();
                 let done = last == "." || word == "const" && last == "as";
-                self.push(word.len(), done || !opens(word));
+                // `1.` is a number.
+                let digits =
+                    c.is_ascii_digit() && word.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+                let dot = digits && last != "." && self.rest()[word.len()..].starts_with('.');
+                self.push(word.len() + usize::from(dot), done || !opens(word));
             }
             // An escaped name, or no code at all.
             c if c == '\\' || !c.is_ascii() => return None,

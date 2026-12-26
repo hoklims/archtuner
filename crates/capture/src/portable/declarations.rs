@@ -66,30 +66,34 @@ fn block(v: &[Token], from: usize) -> bool {
     ) && word(v, head + 1) != "."
 }
 
-/// Whether a type goes on with this, even on a new line. No statement can start
-/// with it.
-fn joins(t: Token) -> bool {
-    matches!(
-        t.word(),
-        "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | ";" | "." | "extends"
-    )
+/// Whether another statement may start on this line, although `starts` reads it
+/// as the rest of the line above.
+fn doubtful(v: &[Token], from: usize, i: usize) -> bool {
+    let (previous, this) = (v[i - 1], v[i]);
+    let goes_on = match this.word() {
+        "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | ";" | "." | "*" | "/" | "%" | "^" => true,
+        "extends" | "implements" | "in" | "instanceof" | "else" | "catch" | "finally" => true,
+        // The body of a function or a class.
+        "{" => block(v, from) && previous.word() != "}",
+        _ => false,
+    };
+    this.line > previous.line && (previous.ends || previous.word() == ">") && !goes_on
 }
 
 /// Whether a statement starts here, at the top level. Glue rather than cut on
-/// doubt: a declaration then needs too much, never too little. `valued` tells
-/// whether the current statement has given a value.
-fn starts(v: &[Token], from: usize, i: usize, valued: bool) -> bool {
+/// doubt: a declaration then needs too much, never too little. What the rest may
+/// complete is up to `doubtful`.
+fn starts(v: &[Token], from: usize, i: usize) -> bool {
     let (previous, this) = (v[i - 1], v[i]);
     if previous.word() == ";" {
         return true;
     }
-    // Code cannot go on with these after a value.
-    let value =
-        this.quoted || name(this.word()) || this.word().starts_with(|c: char| c.is_ascii_digit());
     // A brace can also belong to the type that a function returns.
     let infix = matches!(this.word(), "extends" | "in" | "instanceof");
     if previous.word() == "}" && block(v, from) && !infix {
-        return value || matches!(this.word(), "(" | "@" | "!" | "++" | "--");
+        return this.quoted
+            || name(this.word())
+            || matches!(this.word(), "(" | "@" | "!" | "++" | "--");
     }
     // These words wait for more, unless they name a member or a value.
     let before = if i > from + 1 { word(v, i - 2) } else { "" };
@@ -118,61 +122,64 @@ fn starts(v: &[Token], from: usize, i: usize, valued: bool) -> bool {
         _ => false,
     };
     let line = this.line > previous.line;
-    // `>` can close a type. It compares nothing in `type A = B<C>` or `let a: B<C>`.
-    let modifier = |i: &usize| matches!(word(v, *i), "export" | "declare");
-    let head = (from..from + 2).find(|i| !modifier(i)).unwrap_or(from + 2);
-    let types = match word(v, head) {
-        "type" => name(word(v, head + 1)),
-        "let" | "var" => !valued,
-        "const" => !valued && word(v, head + 1) != "enum",
-        _ => false,
-    };
+    // `>` can close a type. It compares nothing in `type A = B<C>`.
+    let types = word(v, from) == "type"
+        || matches!(word(v, from), "export" | "declare") && word(v, from + 1) == "type";
     let ends = previous.ends || previous.word() == ">" && (declares || types);
-    if declares {
-        return ends && (line || previous.word() == "}");
-    }
-    if types {
-        return ends && line && !joins(this);
-    }
     // An expression would go on with `(` or `[`. These hold none at their end.
     let clause = word(v, from) == "declare"
         || word(v, from) == "import" && !matches!(word(v, from + 1), "(" | ".")
         || word(v, from) == "export" && matches!(word(v, from + 1), "{" | "*");
-    if clause && matches!(this.word(), "(" | "[") {
+    if (types || clause) && matches!(this.word(), "(" | "[") {
         return ends && line;
     }
     // `void` ends a type, or waits for a value.
-    if previous.word() == "void" && !matches!(before, "." | ":") {
+    if previous.word() == "void" && !declares && !types && !matches!(before, "." | ":") {
         return false;
     }
-    // Other words such as `as` or `is` go on with the same line only.
-    let continues = match this.word() {
-        "in" | "instanceof" | "extends" | "implements" | "else" | "catch" | "finally" => true,
-        "from" => v.get(i + 1).is_some_and(|t| t.quoted),
-        "with" => next == "{",
-        "while" => word(v, from) == "do",
-        _ => false,
-    };
-    let other = value || matches!(this.word(), "@" | "++" | "--");
+    if declares {
+        return ends && (line || previous.word() == "}");
+    }
+    let continues = matches!(
+        this.word(),
+        "in" | "instanceof" | "as" | "satisfies" | "extends" | "implements" | "of" | "is"
+    ) || matches!(
+        this.word(),
+        "from" | "with" | "assert" | "else" | "catch" | "finally" | "while"
+    );
+    let other = this.quoted || name(this.word()) || matches!(this.word(), "@" | "++" | "--");
     ends && line && other && !continues
 }
 
-fn statements(v: &[Token]) -> Vec<(usize, usize)> {
+/// A top-level statement, between two tokens.
+#[derive(Default)]
+struct Statement<'a> {
+    from: usize,
+    to: usize,
+    /// First line break after which another statement may start.
+    doubt: Option<usize>,
+    /// Name that holds what it needs.
+    owner: Option<&'a str>,
+}
+
+fn statements<'a>(v: &[Token<'a>]) -> Vec<Statement<'a>> {
     let mut list = Vec::new();
-    let mut from = 0;
+    let mut current = Statement::default();
     let mut depth = 0usize;
     // A decorator belongs to the class that follows.
     let mut decorated = false;
-    let mut valued = false;
     for (i, t) in v.iter().enumerate() {
         if depth == 0 {
-            if i > from && !decorated && starts(v, from, i, valued) {
-                list.push((from, i));
-                from = i;
-                valued = false;
+            if i > current.from && !decorated {
+                if starts(v, current.from, i) {
+                    current.to = i;
+                    list.push(std::mem::take(&mut current));
+                    current.from = i;
+                } else if current.doubt.is_none() && doubtful(v, current.from, i) {
+                    current.doubt = Some(i);
+                }
             }
             decorated = (decorated || t.word() == "@") && t.word() != "class";
-            valued |= t.word() == "=";
         }
         match t.word() {
             "(" | "[" | "{" => depth += 1,
@@ -180,35 +187,11 @@ fn statements(v: &[Token]) -> Vec<(usize, usize)> {
             _ => (),
         }
     }
-    if from < v.len() {
-        list.push((from, v.len()));
+    if current.from < v.len() {
+        current.to = v.len();
+        list.push(current);
     }
     list
-}
-
-/// Whether this `type` or `interface` ends where the statement does. Other code
-/// can be glued to it.
-fn only_type(v: &[Token], from: usize, to: usize) -> bool {
-    let mut depth = 0usize;
-    for i in from + 1..to {
-        let (previous, this) = (v[i - 1], v[i]);
-        let done = if word(v, from) == "interface" {
-            previous.word() == "}"
-        } else {
-            this.line > previous.line && (previous.ends || previous.word() == ">")
-        };
-        if depth == 0 && done && !joins(this) {
-            return false;
-        }
-        match this.word() {
-            "(" | "[" | "{" => depth += 1,
-            // It started inside a decorator.
-            ")" | "]" | "}" if depth == 0 => return false,
-            ")" | "]" | "}" => depth -= 1,
-            _ => (),
-        }
-    }
-    true
 }
 
 /// Whether code around `from..to` can assign what it holds, as in `a = 1`,
@@ -221,8 +204,10 @@ fn assigned(v: &[Token], from: usize, mut to: usize) -> bool {
     }
     let next = word(v, to);
     let repeated = || (to..to + 3).take_while(|i| word(v, *i) == next).count();
-    // Not `++a.b`.
-    if matches!(before(1), "++" | "--") && !v[from - 1].ends && !matches!(next, "." | "[") {
+    // `++a` and `for (a as any of b)`, not `++a.b`.
+    let prefix = matches!(before(1), "++" | "--") && !v[from - 1].ends;
+    let head = before(1) == "(" && (before(2) == "for" || before(3) == "for");
+    if (prefix || head) && !matches!(next, "." | "[") {
         return true;
     }
     match next {
@@ -232,7 +217,8 @@ fn assigned(v: &[Token], from: usize, mut to: usize) -> bool {
         "<" | ">" => repeated() > 1 && word(v, to + repeated()) == "=",
         "++" | "--" => v[to].ends,
         "of" => true,
-        "in" => before(1) == "(" && matches!(before(2), "for" | "await"),
+        // `for (<any>a in b)`, not `if (a in b)`.
+        "in" => before(1) == ">",
         _ => false,
     }
 }
@@ -331,7 +317,8 @@ fn variables<'a>(v: &[Token<'a>], from: usize, to: usize) -> (Vec<&'a str>, usiz
                 i = end + 1;
                 continue;
             }
-            let named = matches!(next, "=" | ":" | "," | ";" | "!") || i + 1 == to;
+            let last = i + 1 == to || v[i + 1].line > v[i].line;
+            let named = matches!(next, "=" | ":" | "," | ";" | "!") || last;
             if name(w) && (first || named) {
                 names.push(w);
             }
@@ -392,9 +379,8 @@ impl<'a> Declarations<'a> {
     }
 
     /// Only the file that declares a variable can assign it, so the variable
-    /// moves with each statement that may do so. Each one comes with a name that
-    /// it declares or completes.
-    fn assign(&mut self, v: &[Token<'a>], statements: &[(usize, usize, Option<&'a str>)]) {
+    /// moves with each statement that may do so.
+    fn assign(&mut self, v: &[Token<'a>], statements: &[Statement<'a>]) {
         if self.variables.is_empty() {
             return;
         }
@@ -410,16 +396,16 @@ impl<'a> Declarations<'a> {
         // End of the last brackets that hold what some code assigns, as in
         // `[a, b] = c` or `(a as any) = b`.
         let mut until = 0;
-        for &(from, to, owner) in statements {
-            for i in from..to {
+        for s in statements {
+            for i in s.from..s.to {
                 let w = word(v, i);
                 if matches!(w, "(" | "[" | "{") {
                     // `a[b] = c` only reads `b`.
                     let member = w == "["
-                        && i > from
+                        && i > s.from
                         && v[i - 1].ends
                         && v[i - 1].line == v[i].line
-                        && !matches!(word(v, i - 1), "}" | "await" | "yield" | "void");
+                        && !matches!(word(v, i - 1), "}" | "yield" | "of");
                     if !member && assigned(v, i, ends[i] + 1) {
                         until = until.max(ends[i]);
                     }
@@ -427,7 +413,7 @@ impl<'a> Declarations<'a> {
                 let member = i > 0 && matches!(word(v, i - 1), "." | "#");
                 if self.variables.contains(w) && !member && (i < until || assigned(v, i, i + 1)) {
                     let item = self.items.entry(w).or_default();
-                    match owner {
+                    match s.owner {
                         Some(name) => _ = item.uses.insert(name),
                         None => item.opaque = true,
                     }
@@ -573,8 +559,9 @@ impl<'a> Declarations<'a> {
         item.paths.push((kind, path));
     }
 
-    /// Returns the name that holds what the statement needs, if it declares one.
-    fn statement(&mut self, v: &[Token<'a>], from: usize, to: usize) -> Option<&'a str> {
+    /// Returns the name that holds what the statement needs, if any.
+    fn statement(&mut self, v: &[Token<'a>], s: &Statement<'a>) -> Option<&'a str> {
+        let (from, to) = (s.from, s.to);
         if self.import(v, from, to) || self.export(v, from, to) {
             return None;
         }
@@ -601,13 +588,14 @@ impl<'a> Declarations<'a> {
             i += 1;
         }
         let next = word(v, i + 1);
-        let alone = i < to && matches!(word(v, i), "type" | "interface") && only_type(v, i, to);
-        if alone && name(next) && !opens(next) {
+        // `export default type as X` gives a value.
+        let types = word(v, i) == "interface" || word(v, i) == "type" && !default;
+        if types && i < to && name(next) && s.doubt.is_none() {
             self.types.push(next);
             if default {
                 self.items.entry("default").or_default().uses.insert(next);
             }
-            return Some(next);
+            return None;
         }
         let mut names = match word(v, i) {
             // The statement holds nothing else.
@@ -641,14 +629,17 @@ impl<'a> Declarations<'a> {
 pub(super) fn declarations(text: &str, jsx: bool) -> Option<Declarations<'_>> {
     let v = scan(text, jsx)?;
     let mut out = Declarations::default();
-    let mut statements: Vec<_> = statements(&v)
-        .into_iter()
-        .map(|(from, to)| (from, to, out.statement(&v, from, to)))
-        .collect();
+    let mut statements = statements(&v);
+    for s in &mut statements {
+        s.owner = out.statement(&v, s);
+    }
     out.recover(&v);
-    for (from, to, owner) in &mut statements {
-        if out.loose.contains(from) {
-            *owner = out.complete(&v, *from, *to);
+    for s in &mut statements {
+        if out.loose.contains(&s.from) {
+            s.owner = out.complete(&v, s.from, s.to);
+        } else if let Some(from) = s.doubt {
+            // Both readings count.
+            out.complete(&v, from, s.to);
         }
     }
     out.assign(&v, &statements);

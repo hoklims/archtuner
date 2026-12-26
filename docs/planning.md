@@ -25,7 +25,7 @@ Rust scans also recognize local enum wildcards backed by active, unshadowed vari
 For TypeScript, JavaScript and Rust, an option that cuts a link names what passes through it. For each name, the report tells whether moving it could close a loop again:
 
 - **Risk of a new loop.** The name depends on a module that leads back to its new place. Find another way, such as moving it next to the code that uses it.
-- **No loop found.** Nothing the scan saw leads back. If the name needs other declarations of the same file, they are listed and must move with it. A `let` or a `var` moves with the declarations that set it, because no other file can.
+- **No loop found.** Nothing the scan saw leads back. If the name needs other declarations of the same file, they are listed and must move with it. A `let` or a `var` moves with all the code that sets it, because no other file can: the declarations that do so are listed, the other lines are not.
 - **Comes from outside.** For Rust, the file only passes on an element of another crate, such as `::std::collections::BTreeMap`. Import it from the path given: it has nothing to move.
 - **Impossible to tell.** An import on the way is unresolved, the name uses a `var` declared in a block, it is not declared in the file, or the file could not be read with certainty. Check the code.
 
