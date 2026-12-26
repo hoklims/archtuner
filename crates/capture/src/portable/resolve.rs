@@ -61,6 +61,24 @@ impl<'a> Index<'a> {
         go_roots: &Map<String, String>,
         js: &JsResolver,
     ) -> Outcome<'a> {
+        let found = self.candidates(file, lang, import, sources, go_roots, js)?;
+        match found.len() {
+            0 => Err("external_or_missing"),
+            1 => Ok(found.into_iter().next().unwrap()),
+            _ => Err("ambiguous_path"),
+        }
+    }
+
+    /// Every file that fits. More than one makes an import ambiguous.
+    pub fn candidates(
+        &self,
+        file: &str,
+        lang: Lang,
+        import: &Import,
+        sources: &'a Map<String, (Lang, String)>,
+        go_roots: &Map<String, String>,
+        js: &JsResolver,
+    ) -> Result<Set<&'a str>, &'static str> {
         let spec = &import.path;
         if spec.is_empty() || spec.len() > 1024 {
             return Err("unsupported_or_dynamic");
@@ -132,9 +150,9 @@ impl<'a> Index<'a> {
                         .ok_or("external_or_missing")?
                 };
                 let directory = join(base, tail).ok_or("invalid_relative_path")?;
-                return self.named(lang, &directory);
+                return Ok(Set::from([self.named(lang, &directory)?]));
             }
-            "java" | "csharp" => return self.named(lang, spec),
+            "java" | "csharp" => return Ok(Set::from([self.named(lang, spec)?])),
             "ruby" | "php" | "cpp" | "c" => {
                 let path = join(parent, spec).ok_or("invalid_relative_path")?;
                 match lang {
@@ -195,10 +213,6 @@ impl<'a> Index<'a> {
             }
             _ => return Err("unsupported_language"),
         }
-        match candidates.len() {
-            0 => Err("external_or_missing"),
-            1 => Ok(candidates.into_iter().next().unwrap()),
-            _ => Err("ambiguous_path"),
-        }
+        Ok(candidates)
     }
 }

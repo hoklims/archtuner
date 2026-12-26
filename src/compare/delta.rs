@@ -1,4 +1,5 @@
 use super::input::{Pair, Scan};
+use arch_capture::portable;
 use arch_engine::{
     J, R,
     model::{site, type_only},
@@ -17,6 +18,9 @@ struct View {
     /// Links that can close a cycle, unlike type-only ones.
     runtime: Set<Edge>,
     issues: Map<Key, Vec<J>>,
+    /// Imports that can lead anywhere, by file and identity, without following
+    /// renames. Absent when the scan does not list them all.
+    open: Option<Map<(String, String), Vec<J>>>,
 }
 
 impl View {
@@ -78,7 +82,23 @@ impl View {
             );
             issues.entry(key).or_default().push(i.clone());
         }
+        let list = &scan.coverage["open_imports"];
+        let open = match list["items"].as_array() {
+            Some(items) if list["truncated"] == false => {
+                let mut open = Map::<_, Vec<J>>::new();
+                for i in items {
+                    let id = i["id"].as_str().ok_or("missing import identity")?;
+                    let file = i["file"].as_str().ok_or("missing import file")?;
+                    open.entry((file.to_owned(), id.to_owned()))
+                        .or_default()
+                        .push(i.clone());
+                }
+                Some(open)
+            }
+            _ => None,
+        };
         Ok(Self {
+            open,
             groups,
             component,
             edges,
@@ -104,6 +124,114 @@ impl View {
             })
             .collect()
     }
+}
+
+/// Why this change could close a cycle that the graph does not show. A hidden
+/// link can only start at an import that leads anywhere, so a new cycle needs
+/// such an import to change or a new link to reach one.
+fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
+    let (Some(old), Some(open)) = (&before.open, &after.open) else {
+        return vec![json!({"reason":"open_imports_not_listed","file":null,"line":null})];
+    };
+    let place = |i: &J| json!({"file":i["file"],"line":i["line"]});
+    let order = |i: &&J| (i["file"].as_str().map(str::to_owned), i["line"].as_u64());
+    let mut out = Vec::new();
+    let mut changed: Vec<_> = open
+        .iter()
+        .flat_map(|(k, list)| list.iter().skip(old.get(k).map_or(0, Vec::len)))
+        .collect();
+    changed.sort_by_key(order);
+    for i in changed {
+        out.push(json!({"reason":"open_import_changed","file":i["file"],"line":i["line"],"detail":i["reason"]}));
+    }
+    let mut items: Vec<_> = open.values().flatten().collect();
+    items.sort_by_key(order);
+    let mut previous = Map::<&str, Vec<&str>>::new();
+    for (from, to) in &after.runtime {
+        previous.entry(to).or_default().push(from);
+    }
+    // The nearest open import that each file leads to.
+    let mut reached = Map::<&str, &J>::new();
+    let mut queue: VecDeque<_> = items
+        .iter()
+        .map(|&i| (i["file"].as_str().unwrap(), i))
+        .collect();
+    while let Some((file, item)) = queue.pop_front() {
+        if reached.contains_key(file) {
+            continue;
+        }
+        reached.insert(file, item);
+        queue.extend(previous.get(file).into_iter().flatten().map(|f| (*f, item)));
+    }
+    // Under its new path, a moved file can become the target of an open import.
+    let renames = pair.files.iter().filter(|(_, old, _)| old.is_some());
+    let moved: Set<_> = renames.map(|(_, _, path)| path).collect();
+    for edge in &after.runtime {
+        if before.runtime.contains(edge) && !moved.contains(&edge.0) {
+            continue;
+        }
+        if let Some(i) = reached.get(edge.1.as_str()) {
+            out.push(
+                json!({"reason":"new_link_reaches_open_import","file":i["file"],"line":i["line"],
+                "detail":i["reason"],"link":edge_json(edge, after.edges[edge])}),
+            );
+        }
+    }
+    let coverage = &pair.head.coverage;
+    let tests = [coverage, &pair.base.coverage].map(|c| c["test_files"].as_array());
+    let tests: [Set<_>; 2] =
+        tests.map(|list| list.into_iter().flatten().filter_map(J::as_str).collect());
+    let [tests, old_tests] = tests;
+    let read = |scan: &Scan, path: &str| scan.graph["fileModules"].get(path).is_some();
+    // Only these tests can lead from the program back to it.
+    let entered = coverage["open_imports"]["tests"].as_array();
+    let mut names = Map::new();
+    for i in &items {
+        if let Some(asked) = i["asked"].as_str() {
+            names.entry(asked).or_insert(*i);
+        }
+    }
+    for (status, _, path) in &pair.files {
+        let asked = portable::asked_id(path);
+        let named = asked.and_then(|id| names.get(id.as_str()));
+        let (reason, open) = match portable::script(path) {
+            Some(false) => ("language_without_open_imports", J::Null),
+            // Another file can now answer in the place of a deleted one.
+            Some(true) if status == "D" => match named {
+                Some(i) if !read(&pair.base, path) && !old_tests.contains(path.as_str()) => {
+                    ("unread_file_changed", place(i))
+                }
+                _ => continue,
+            },
+            Some(true) if !read(&pair.head, path) => {
+                let open = if tests.contains(path.as_str()) {
+                    let entry = entered.into_iter().flatten().find(|t| t["file"] == *path);
+                    entry.map(|t| place(&t["open"]))
+                } else {
+                    named.or(items.first()).map(|i| place(i))
+                };
+                let Some(open) = open else { continue };
+                ("unread_file_changed", open)
+            }
+            // A loader could make code of a file of any other kind.
+            None if status != "D" => match named {
+                Some(i) => ("unread_file_changed", place(i)),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let mut doubt = json!({"reason":reason,"file":path,"line":null});
+        if !open.is_null() {
+            doubt["open"] = open;
+        }
+        out.push(doubt);
+    }
+    for rule in pair.head.summary["rules"].as_array().into_iter().flatten() {
+        if rule["pass"].is_null() {
+            out.push(json!({"reason":"hard_rule_not_decided","file":null,"line":null,"detail":rule["id"]}));
+        }
+    }
+    out
 }
 
 fn edge_json((from, to): &Edge, line: u64) -> J {
@@ -237,6 +365,11 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         }
     }
     let same_settings = warnings.is_empty();
+    // This profile never lists every import. What the change can hide decides.
+    let local = same_settings
+        && [left, right]
+            .iter()
+            .all(|s| s["profile"] == "portable-static-v1");
     let complete = left["imports_complete"] == true && right["imports_complete"] == true;
     if !complete {
         warnings.push("incomplete import coverage")
@@ -274,10 +407,26 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     // Portable diagnostics identify each import. One that is still unresolved
     // cannot be the link that became visible.
     let identified = a.graph["unresolved"]["advisory"] == true;
+    let place = |i: &J| [&i["file"], &i["line"], &i["reason"]].map(J::to_string);
+    let listed = before.open.as_ref().filter(|_| local);
+    let listed: Option<Set<_>> = listed.map(|open| {
+        let open = open.values().flatten().filter(|i| i["borrowed"] != true);
+        open.map(place).collect()
+    });
+    // Nor can a style or a package, which the list of open imports leaves out,
+    // or marks when only another package of the repository declares it.
+    let outside = |i: &J| {
+        let script = portable::script(i["file"].as_str().unwrap_or(""));
+        script == Some(true)
+            && listed
+                .as_ref()
+                .is_some_and(|open| !open.contains(&place(i)))
+    };
     let formerly_opaque: Set<_> = before
         .issues
         .iter()
         .filter(|(k, list)| !identified || after.issues.get(k).map_or(0, Vec::len) < list.len())
+        .filter(|(_, list)| !list.iter().all(outside))
         .map(|(k, _)| &k.0)
         .collect();
     // A module outside a base cycle may still have existed. Only file
@@ -384,10 +533,31 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         && (!added.is_empty() || !grown.is_empty() || !changed.is_empty() || !new_rules.is_empty());
     let unchanged_inputs =
         same_settings && left["source_id"] == right["source_id"] && left["score"] == right["score"];
+    let mut doubts = if local {
+        doubts(pair, &before, &after)
+    } else {
+        Vec::new()
+    };
+    let open = if local {
+        if unchanged_inputs {
+            let unknown = right["score"]["hard"] == "unknown";
+            doubts.retain(|d| {
+                d["reason"] == "unread_file_changed"
+                    || unknown && d["reason"] == "hard_rule_not_decided"
+            });
+        }
+        let imports = [
+            "incomplete import coverage",
+            "new unresolved imports",
+            "truncated import diagnostics",
+        ];
+        !doubts.is_empty() || !unchanged_inputs && warnings.iter().any(|w| !imports.contains(w))
+    } else {
+        !comparable && !unchanged_inputs || truncated
+    };
     let status = if regression {
         "regression"
-    } else if (!comparable && !unchanged_inputs)
-        || truncated
+    } else if open
         || !newly_observed.is_empty()
         || right["score"]["hard"] == "unknown"
         || right["score"].is_null()
@@ -414,6 +584,6 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
             "uncertain":if can_confirm {&[]} else {&losses[..]}},
         "imports":{"added":issues,"no_longer_reported":restored},
         "qualified_paths":{"added":paths,"no_longer_reported":resolved_paths},
-        "new_rule_failures":new_rules
+        "new_rule_failures":new_rules,"doubts":doubts
     }))
 }

@@ -84,7 +84,12 @@ impl<'a> Scan<'a> {
     }
 
     fn skip(&mut self, n: usize) {
-        self.line += self.rest()[..n].matches(newline).count();
+        // `\r\n` is one line.
+        let lines = self.rest().char_indices().take_while(|(i, _)| *i < n);
+        let lines = lines.filter(|(i, c)| {
+            newline(*c) && !(*c == '\r' && self.rest()[i + 1..].starts_with('\n'))
+        });
+        self.line += lines.count();
         self.at += n;
     }
 
