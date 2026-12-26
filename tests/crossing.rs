@@ -523,6 +523,8 @@ fn neighbours_and_types_are_not_a_risk() {
     // A statement on several lines is still one statement.
     for other in [
         "export function f()\n{\n  a(e);\n}",
+        "export function f(): {}\n{\n  a(e);\n}",
+        "export function f(): T | { x: { y: 1 } }\n{\n  a(e);\n}",
         "export class f\n  extends T\n  implements U\n{\n  run = a(e);\n}",
         "export class f implements\n  T\n{\n  run = a(e);\n}",
         "export const f\n  = a(e);",

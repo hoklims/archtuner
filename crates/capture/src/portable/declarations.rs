@@ -73,8 +73,20 @@ fn doubtful(v: &[Token], from: usize, i: usize) -> bool {
     let goes_on = match this.word() {
         "|" | "&" | "?" | ":" | "=" | "=>" | ">" | "," | "." | "*" | "%" | "^" => true,
         "extends" | "implements" | "in" | "instanceof" => true,
-        // The body of a function or a class.
-        "{" => block(v, from) && previous.word() != "}",
+        // The body of a function or a class, maybe after a type in braces.
+        "{" => {
+            let mut depth = 0usize;
+            let open = (from..i).rev().find(|j| {
+                match word(v, *j) {
+                    ")" | "]" | "}" => depth += 1,
+                    "(" | "[" | "{" => depth -= 1,
+                    _ => (),
+                }
+                depth == 0
+            });
+            let types = open.is_some_and(|j| j > from && matches!(word(v, j - 1), ":" | "|" | "&"));
+            block(v, from) && (previous.word() != "}" || types)
+        }
         _ => false,
     };
     let ends = previous.ends && previous.word() != "implements" || previous.word() == ">";
