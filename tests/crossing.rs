@@ -510,7 +510,8 @@ fn neighbours_and_types_are_not_a_risk() {
         "export interface e<T = {}> extends F<typeof a> {\n  run: typeof a;\n}",
         "export interface e {}\n(x as e).run = a;",
         "export var e;\n(function (e) { e.x = 1; })(e || (e = {}));",
-        "export const e = 1.5.a + 2..a;",
+        "export const e = 1.5.a + 2..a + .5.a;",
+        "import { a as e3 } from './a';\nexport const e = 1.e3 + 1_0.e3;",
         "export const e = 'x'\n  + 'y';\n(function () { a(); })();",
     ] {
         let text = format!("import {{ a }} from './a';\nexport const other = () => a();\n{b}\n");
@@ -660,6 +661,7 @@ fn a_variable_moves_with_the_code_that_sets_it() {
         "h++",
         "--h",
         "h! = x",
+        "h ! = x",
         "(h as any) = x",
         "((h)) -= x",
         "x = h = x",
@@ -755,6 +757,8 @@ fn missing_facts_are_reported_and_never_assumed() {
         // Read as one statement with the line before.
         "const y = async\nconst h = () => 1\nexport const e = () => h()",
         "const y = async\nclass H { run = 1 }\nexport const e = () => new H()",
+        // Code in a text can set any variable.
+        "let h = 0;\nexport const set = (x) => eval(x);\nexport const e = () => h;",
         // Code read as one statement with a type or an import sets the variable.
         "let h\ninterface T {} { h = 1 }\nexport const e = () => h",
         "let h\nimport './c.css'\n-(h = 1)\nexport const e = () => h",

@@ -307,18 +307,24 @@ impl<'a> Scan<'a> {
             }
             // `value!` in TypeScript, not `!value`.
             '!' => {
-                let glued = !self.text[..self.at].ends_with(char::is_whitespace);
+                let glued = !self.text[..self.at].ends_with(char::is_whitespace)
+                    || word != "}" && last.is_some_and(|t| t.line == self.line);
                 self.push(1, ends && glued && next != Some('='))
             }
             c if part(c) => {
                 let last = word;
                 let word = self.word();
                 let done = last == "." || word == "const" && last == "as";
-                // `1.` is a number.
+                let mut end = word.len();
+                // `1.` and `1.e3` are numbers.
                 let digits = word.bytes().all(|b| b.is_ascii_digit() || b == b'_');
-                let digits = digits && c.is_ascii_digit() && !last.ends_with('.');
-                let dot = digits && self.rest()[word.len()..].starts_with('.');
-                self.push(word.len() + usize::from(dot), done || !opens(word));
+                if digits && c.is_ascii_digit() && last != "." {
+                    let rest = &self.rest()[end..];
+                    if let Some(decimals) = rest.strip_prefix('.') {
+                        end += 1 + decimals.find(|c| !part(c)).unwrap_or(decimals.len());
+                    }
+                }
+                self.push(end, done || !opens(word));
             }
             // An escaped name, or no code at all.
             c if c == '\\' || !c.is_ascii() => return None,

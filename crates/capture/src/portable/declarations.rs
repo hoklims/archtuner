@@ -394,6 +394,16 @@ impl<'a> Declarations<'a> {
         if self.variables.is_empty() {
             return;
         }
+        // `eval("a = 1")` can assign any of them.
+        let eval = |i: &usize| {
+            word(v, *i) == "eval" && word(v, i + 1) == "(" && (*i == 0 || word(v, i - 1) != ".")
+        };
+        if (0..v.len()).any(|i| eval(&i)) {
+            for name in &self.variables {
+                self.items.entry(name).or_default().opaque = true;
+            }
+            return;
+        }
         let mut ends = vec![0; v.len()];
         let mut open = Vec::new();
         for (i, t) in v.iter().enumerate() {
