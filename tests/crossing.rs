@@ -511,6 +511,7 @@ fn neighbours_and_types_are_not_a_risk() {
         "export interface e {}\n(x as e).run = a;",
         "export var e;\n(function (e) { e.x = 1; })(e || (e = {}));",
         "export const e = 1.5.a + 2..a;",
+        "export const e = 'x'\n  + 'y';\n(function () { a(); })();",
     ] {
         let text = format!("import {{ a }} from './a';\nexport const other = () => a();\n{b}\n");
         let settings = r#"{"compilerOptions":{"paths":{"*":["./types/*"]}}}"#;
@@ -624,6 +625,7 @@ fn a_line_that_may_start_a_statement_is_read_both_ways() {
         "const e = {};\nconst x = y.do();\nwhile (y) { e.run = a }\nexport { e };",
         "const e = {};\ndo y(); while (z);\nconst x = 1;\nwhile (y) { e.run = a }\nexport { e };",
         "let h = 0\ndeclare function f(): Set<T>\nnew a\n  (h = 1)\nexport const e = () => h",
+        "let h = 0\ndeclare function f(): Set<T>\na()\n  [h = 1]\nexport const e = () => h",
         "let h = 0;\nif (a()) x();\nelse h = 1;\nexport const e = () => h;",
         "let h = 0;\nif (x) h = 1;\nelse a();\nexport const e = () => h;",
         "let h = 0;\ndo h++; while (a());\nexport const e = () => h;",

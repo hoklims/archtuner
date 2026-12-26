@@ -177,7 +177,8 @@ fn statements<'a>(v: &[Token<'a>]) -> Vec<Statement<'a>> {
                 matches!(t.word(), "else" | "catch" | "finally") || t.word() == "while" && doing;
             if i > current.from && !decorated && !rest {
                 // Behind a doubt, a bracket may go on with that other statement.
-                let bracket = current.doubt.is_some() && matches!(t.word(), "(" | "[");
+                let bracket = matches!(t.word(), "(" | "[") && word(v, i - 1) != ";";
+                let bracket = bracket && current.doubt.is_some();
                 if !bracket && starts(v, current.from, i) {
                     current.to = i;
                     list.push(std::mem::take(&mut current));
