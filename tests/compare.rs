@@ -1771,6 +1771,8 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
         "export const c = { conditions: [`require`, 'import'], r: pkg[`import`] };\n",
         "export const t = module[`exports`];\n",
         "export const s = `require`;\n",
+        "export const c = { module: { rules: [] }, resolve: { conditionNames: ['import', 'require'] } };\n",
+        "export const c = { mainFields: ['module', 'main'], conditions: ['require'] };\n",
     ] {
         verdict(&base, &[("b.ts", text)], "clear", &[]);
     }
@@ -2298,10 +2300,12 @@ fn an_alias_can_lead_to_a_file_that_is_not_read_before_a_source() {
         ("./fixtures/*", "@/x", "fixtures/x.ts"),
         ("./over/*", "@/x", "over/x.ts"),
         ("./over/*", "@/x.js", "over/x.ts"),
+        ("./generated/*", "#/x", "generated/x.ts"),
     ] {
         let text = if first == "./over/*" { &big } else { EMPTY };
+        let alias = &import[..1];
         let settings =
-            |list: &str| format!(r#"{{"compilerOptions":{{"paths":{{"@/*":[{list}]}}}}}}"#);
+            |list: &str| format!(r#"{{"compilerOptions":{{"paths":{{"{alias}/*":[{list}]}}}}}}"#);
         let (before, after) = (
             settings(&format!(r#""{first}","./src/*""#)),
             settings(&format!(r#""./src/*","{first}""#)),
@@ -2322,6 +2326,53 @@ fn an_alias_can_lead_to_a_file_that_is_not_read_before_a_source() {
         // A source that comes first is the one that runs.
         commits(&base(&after), &head, "clear", &[]);
     }
+    // `baseUrl` comes before a package of the same name.
+    let base = [
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"./src"}}"#,
+        ),
+        ("packages/core/package.json", r#"{"name":"core"}"#),
+        ("packages/core/index.ts", EMPTY),
+        ("src/core.ts", big.as_str()),
+        ("main.ts", "import 'core';\n"),
+    ];
+    let back = format!("import '../main';\n{big}");
+    let doubt = ["unread_file_changed src/core.ts:null"];
+    commits(&base, &[("src/core.ts", &back)], "indeterminate", &doubt);
+    // The first target is a folder whose manifest names its entry.
+    let settings = r#"{"compilerOptions":{"paths":{"@/*":["./a/*","./src/*"]}}}"#;
+    let base = [
+        ("tsconfig.json", settings),
+        ("a/x/package.json", r#"{"main":"m.ts"}"#),
+        ("a/x/m.ts", EMPTY),
+        ("src/x.ts", EMPTY),
+        ("main.ts", "import '@/x';\n"),
+    ];
+    let head = [("a/x/m.ts", "import '../../main';\n")];
+    let doubt = ["new_link_reaches_open_import main.ts:1"];
+    verdict(&base, &head, "indeterminate", &doubt);
+    let base = [
+        base[0],
+        ("a/x/package.json", r#"{"main":"m.vue"}"#),
+        ("a/x/m.vue", "x\n"),
+        base[3],
+        base[4],
+    ];
+    let head = [("a/x/m.vue", "import '../../main';\n")];
+    let doubt = ["unread_file_changed a/x/m.vue:null"];
+    commits(&base, &head, "indeterminate", &doubt);
+    // Installed packages are never read, and their changes are not reported.
+    let settings =
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"*":["node_modules/*","src/*"]}}}"#;
+    let base = [
+        ("tsconfig.json", settings),
+        ("src/x.ts", EMPTY),
+        ("main.ts", "import 'x';\n"),
+        ("other.ts", EMPTY),
+    ];
+    let head = [("other.ts", "import './main';\n")];
+    verdict(&base, &head, "clear", &[]);
 }
 
 #[test]
@@ -2351,6 +2402,30 @@ fn rare_forms_of_a_manifest_lead_to_each_of_their_files() {
     ];
     let head = [("app/shim.ts", "import './main';\n")];
     verdict(&base, &head, "indeterminate", &reaches);
+    // It also replaces a file of a folder that has its own manifest.
+    let base = [
+        (
+            "package.json",
+            r#"{"browser":{"./lib/index.js":"./web.js"}}"#,
+        ),
+        ("main.js", "import './lib/index.js';\n"),
+        ("web.js", EMPTY),
+        ("lib/package.json", r#"{"name":"lib"}"#),
+        ("lib/index.js", EMPTY),
+    ];
+    let head = [("web.js", "import './main.js';\n")];
+    let doubt = ["new_link_reaches_open_import main.js:1"];
+    verdict(&base, &head, "indeterminate", &doubt);
+    // A minified bundle comes from the source, like the rest of its folder.
+    let bundle = r#"{"name":"core","main":"dist/index.js","browser":"dist/index.min.js"}"#;
+    let base = [
+        ("core/package.json", bundle),
+        ("core/src/index.ts", EMPTY),
+        ("app/main.ts", "import 'core';\n"),
+        ("app/other.ts", EMPTY),
+    ];
+    let head = [("app/other.ts", "import './main';\n")];
+    verdict(&base, &head, "clear", &[]);
     // A file comes before the folder of the same name.
     let big = "x;".repeat(110_000);
     let back = format!("import './main';\n{big}");
@@ -2419,6 +2494,46 @@ fn a_manifest_can_replace_a_file_that_is_not_read() {
         "clear",
         &[],
     );
+}
+
+#[test]
+fn a_deleted_file_that_was_not_read_can_leave_its_place_to_another() {
+    let big = "x;".repeat(110_000);
+    for (file, next, text) in [
+        ("vendor/a.js", "vendor/a/index.js", EMPTY),
+        ("lib/a.js", "lib/a/index.unheard.js", big.as_str()),
+    ] {
+        let import = format!("import './{}';\n", file.trim_end_matches(".js"));
+        let base = [
+            ("main.js", import.as_str()),
+            (file, text),
+            (next, "import '../../main.js';\n"),
+            ("other.js", EMPTY),
+        ];
+        let doubt = format!("unread_file_changed {file}:null");
+        commits(&base, &[(file, "")], "indeterminate", &[&doubt]);
+        // Its import went away too.
+        let head = [(file, ""), ("main.js", EMPTY)];
+        commits(&base, &head, "clear", &[]);
+    }
+}
+
+#[test]
+fn an_import_of_types_that_starts_to_run_is_a_new_open_import() {
+    let settings = |keep| format!(r#"{{"compilerOptions":{{"verbatimModuleSyntax":{keep}}}}}"#);
+    let (dropped, kept) = (settings(false), settings(true));
+    let base = [
+        ("tsconfig.json", dropped.as_str()),
+        ("main.ts", "import { type A } from './vendor/b';\n"),
+        ("vendor/b.ts", "import '../main';\n"),
+        ("other.ts", EMPTY),
+    ];
+    let doubt = ["open_import_changed main.ts:1"];
+    let head = [("tsconfig.json", kept.as_str())];
+    verdict(&base, &head, "indeterminate", &doubt);
+    // It loads nothing before that.
+    let head = [("other.ts", "import './main';\n")];
+    verdict(&base, &head, "clear", &[]);
 }
 
 #[test]

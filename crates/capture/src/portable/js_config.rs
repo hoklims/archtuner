@@ -1027,7 +1027,11 @@ impl JsResolver {
                 found.extend(self.pkg_targets(request, pkg, to, sources));
             }
         }
-        if let Some(pkg) = self.nearest_package(target) {
+        // The one of the importer or of the target can replace a file.
+        let packages = [file, target].map(|f| self.nearest_package(f));
+        let mut packages: Vec<_> = packages.into_iter().flatten().collect();
+        packages.dedup_by_key(|pkg| &pkg.dir);
+        for pkg in packages {
             let maps = [&pkg.browser, &pkg.native].into_iter().flatten();
             for (from, to) in maps.filter_map(Value::as_object).flatten() {
                 let key = Request {
@@ -1039,6 +1043,11 @@ impl JsResolver {
                     found.extend(self.pkg_targets(request, pkg, to, sources));
                 }
             }
+        }
+        // An alias can name a folder with a manifest.
+        let folders: Vec<_> = missed.borrow().iter().cloned().collect();
+        for pkg in folders.iter().filter_map(|f| self.packages_by_dir.get(f)) {
+            self.resolve_entry(request, pkg, sources, &mut found);
         }
         found.remove(target);
         let missed = missed.into_inner();

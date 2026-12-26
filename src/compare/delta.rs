@@ -178,8 +178,11 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
         }
     }
     let coverage = &pair.head.coverage;
-    let tests = coverage["test_files"].as_array().into_iter().flatten();
-    let tests: Set<_> = tests.filter_map(J::as_str).collect();
+    let tests = [coverage, &pair.base.coverage].map(|c| c["test_files"].as_array());
+    let tests: [Set<_>; 2] =
+        tests.map(|list| list.into_iter().flatten().filter_map(J::as_str).collect());
+    let [tests, old_tests] = tests;
+    let read = |scan: &Scan, path: &str| scan.graph["fileModules"].get(path).is_some();
     // Only these tests can lead from the program back to it.
     let entered = coverage["open_imports"]["tests"].as_array();
     let mut names = Map::new();
@@ -193,7 +196,14 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
         let named = asked.and_then(|id| names.get(id.as_str()));
         let (reason, open) = match portable::script(path) {
             Some(false) => ("language_without_open_imports", J::Null),
-            Some(true) if status != "D" && pair.head.graph["fileModules"].get(path).is_none() => {
+            // Another file can now answer in the place of a deleted one.
+            Some(true) if status == "D" => match named {
+                Some(i) if !read(&pair.base, path) && !old_tests.contains(path.as_str()) => {
+                    ("unread_file_changed", place(i))
+                }
+                _ => continue,
+            },
+            Some(true) if !read(&pair.head, path) => {
                 let open = if tests.contains(path.as_str()) {
                     let entry = entered.into_iter().flatten().find(|t| t["file"] == *path);
                     entry.map(|t| place(&t["open"]))

@@ -289,12 +289,18 @@ fn unnamed(v: &[Token], out: &mut Vec<Import>) {
             // `System.import("./a")`, `(System as any).import("./a")`
             "import" => !member(v, i) || !(2..7).any(|n| before(n) == "System"),
             // `module["require"]`, `{ "require": load } = module`, but not the
-            // list `["require"]` in another file
+            // list `["require"]`
             "" if loader_name(t) => {
                 let object = before(2);
                 let index = before(1) == "["
                     && matches!(next(1), "]" | "as")
                     && (ident(object) || object.starts_with(['$', ')', ']', '.', '!']));
+                // `{ ["require"]: load }` is no list.
+                let list = matches!(before(1), "[" | ",")
+                    && (next(1) == "," || next(1) == "]" && next(2) != ":");
+                if list && !index {
+                    continue;
+                }
                 let owned = if t.text == "import" { system } else { owned };
                 !owned && (!index || !(object == ")" || holder(object) || next(2) == "("))
             }

@@ -401,11 +401,10 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
             (Some(from), _) => ("R", Some(from.to_owned()), path),
             // An import can still lead to this code, which is never read.
             (None, true)
-                if status != "D"
-                    && portable::script(path) == Some(true)
+                if portable::script(path) == Some(true)
                     && !path.split('/').any(|p| p == "node_modules") =>
             {
-                ("M", None, path)
+                (if status == "D" { status } else { "M" }, None, path)
             }
             (None, true) => continue,
             (None, false) if old.is_some() => ("A", None, path),

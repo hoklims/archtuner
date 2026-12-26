@@ -138,9 +138,13 @@ impl<'a> Project<'a> {
     pub fn unread(&self, path: &str) -> Option<String> {
         let code = |f: &str| matches!(language(f), Some("javascript" | "typescript"));
         let built = |name: &str| matches!(name, "dist" | "build" | "out");
-        let hidden = |name: &str| skip(&name.to_ascii_lowercase()) && !built(name);
+        let hidden = |name: &str| skip(&name.to_ascii_lowercase());
+        // No change is reported there.
+        if path.split('/').any(|name| name == "node_modules") {
+            return None;
+        }
         if component(path)
-            || path.split('/').any(hidden)
+            || path.split('/').take_while(|name| !built(name)).any(hidden)
             || code(path) && self.digests.contains_key(path)
         {
             return Some(path.to_owned());

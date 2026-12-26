@@ -772,7 +772,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                     let reason = other.err().unwrap_or("self_reference");
                     if other.is_err()
                         && js
-                        && import.kind != "type"
+                        && !type_only
                         && !project.outside(file, &import.path, reason)
                     {
                         unsettled.insert(&mapping[file]);
