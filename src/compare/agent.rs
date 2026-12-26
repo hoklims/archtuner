@@ -2,7 +2,7 @@
 //! `pr --base BASE --worktree`, cut down to what it needs to correct its change.
 use super::{delta, input, report};
 use crate::cli::Args;
-use arch_engine::{J, R, service::Service};
+use arch_engine::{J, R, model::site, service::Service};
 use arch_protocol::{Backend, Fault};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, sync::Arc};
@@ -65,14 +65,34 @@ fn diff(service: &Service, base: &str) -> R<J> {
         }
     }
     let pair = input::inputs("pr", &Args(flags), None)?;
-    Ok(answer(&delta::compare(&pair)?))
+    let result = delta::compare(&pair)?;
+    Ok(answer(&result, broken_rules(&pair.head, &result)))
+}
+
+/// The new failures, with the link that breaks the rule when there is one.
+fn broken_rules(head: &input::Scan, v: &J) -> Vec<J> {
+    let rules = list(&head.summary["rules"]);
+    let edges = list(&head.graph["edges"]);
+    let describe = |id: &J| {
+        let rule = rules.iter().find(|r| r["id"] == *id);
+        let ends = rule.map(|r| list(&r["witness"])).unwrap_or_default();
+        let link = edges
+            .iter()
+            .find(|e| ends == [e["from"].clone(), e["to"].clone()]);
+        let place = link.map(site);
+        let modules = &mut list(&head.graph["modules"]).iter();
+        let to = link.and_then(|e| Some(&modules.find(|m| m["id"] == e["to"])?["path"]));
+        json!({"id":id,"reason":rule.map(|r| &r["reason"]),
+            "file":place.map(|p| &p["file"]),"line":place.map(|p| &p["line"]),"to":to})
+    };
+    list(&v["new_rule_failures"]).iter().map(describe).collect()
 }
 
 fn list(j: &J) -> &[J] {
     j.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn answer(v: &J) -> J {
+fn answer(v: &J, rules: Vec<J>) -> J {
     let mut cycles = Vec::new();
     for (key, kind) in [
         ("added", "new"),
@@ -92,7 +112,6 @@ fn answer(v: &J) -> J {
                 "path":path.unwrap_or_default()}));
         }
     }
-    let rules = list(&v["new_rule_failures"]);
     let doubts = if v["status"] == "clear" {
         Vec::new()
     } else {
@@ -103,25 +122,34 @@ fn answer(v: &J) -> J {
     let base = v["base"]["commit"].as_str().unwrap_or_default();
     let summary = match v["status"].as_str() {
         Some("regression") => {
-            let link = cycles.iter().find(|c| c["starts_with_new_link"] == true);
-            let link = link.map(|c| &c["path"][0]).map(|s| {
-                let [file, to] = [&s["file"], &s["to"]].map(|p| p.as_str().unwrap_or_default());
-                format!(
-                    "This change closes a dependency cycle with the link {file}:{} → {to}. ",
-                    s["line"]
-                )
-            });
-            let rule = rules.first().and_then(J::as_str);
-            let rule = rule.map(|id| format!("This change breaks the hard rule {id}. "));
-            format!(
-                "{}{}Correct it, then ask again.",
-                link.unwrap_or_default(),
-                rule.unwrap_or_default()
-            )
+            let link = |s: &J| {
+                let text = |key: &str| s[key].as_str().unwrap_or("?").to_owned();
+                format!("{}:{} → {}", text("file"), s["line"], text("to"))
+            };
+            let mut out = String::new();
+            let cycle = cycles.iter().find(|c| c["starts_with_new_link"] == true);
+            if let Some(cycle) = cycle {
+                out += "This change closes a dependency cycle with the link ";
+                out += &link(&cycle["path"][0]);
+                out += ". ";
+            }
+            if let Some(rule) = rules.first() {
+                let text = |key: &str| rule[key].as_str().unwrap_or("?");
+                out += &format!(
+                    "It breaks the hard rule {} ({})",
+                    text("id"),
+                    text("reason")
+                );
+                if !rule["file"].is_null() {
+                    out += &format!(" with the link {}", link(rule));
+                }
+                out += ". ";
+            }
+            out + "Correct it, then ask again."
         }
         Some("clear") if files.is_empty() => format!(
-            "Nothing was compared: no file differs from {}. If the work is already committed, \
-             give the commit or the branch where it started.",
+            "Nothing was compared: no file that ArchTuner follows differs from {}. If the work is \
+             already committed, give the commit or the branch where it started.",
             &base[..base.len().min(12)]
         ),
         Some("clear") => "No new dependency cycle was seen. This does not prove that none exists, \
@@ -142,28 +170,50 @@ fn answer(v: &J) -> J {
 
 /// Each reason not to conclude, with its place when there is one.
 fn doubts(v: &J) -> Vec<J> {
-    let item = |reason: &J, d: &J, message: String| json!({"reason":reason,"file":d["file"],"line":d["line"],"message":message});
-    let known = list(&v["doubts"]).iter();
-    let mut out: Vec<_> = known
-        .map(|d| item(&d["reason"], d, report::doubt(d, str::to_owned)))
-        .collect();
-    if v["status"] != "indeterminate" || !out.is_empty() {
+    let item = |reason: &str, d: &J, message: String| json!({"reason":reason,"file":d["file"],"line":d["line"],"message":message});
+    let place = |d: &J| format!("{}:{}", d["file"].as_str().unwrap_or("?"), d["line"]);
+    let mut out = Vec::new();
+    if !list(&v["cycles"]["newly_observed"]).is_empty() {
+        for link in list(&v["edges"]["newly_observed"]) {
+            let to = link["to"].as_str().unwrap_or("?");
+            let message = format!(
+                "{} · This link to {to} is new, or was there and could not be seen. \
+                 It takes part in a cycle.",
+                place(link)
+            );
+            out.push(item("newly_visible_link", link, message));
+        }
+    }
+    for d in list(&v["doubts"]) {
+        let reason = d["reason"].as_str().unwrap_or("?");
+        out.push(item(reason, d, report::doubt(d, str::to_owned)));
+    }
+    if v["status"] != "indeterminate" || !list(&v["doubts"]).is_empty() {
         return out;
     }
-    let unresolved = [&v["imports"]["added"], &v["qualified_paths"]["added"]];
-    for i in unresolved.into_iter().flat_map(list) {
-        let place = format!("{}:{}", i["file"].as_str().unwrap_or("?"), i["line"]);
-        let message = format!("{place} · This reference cannot be resolved. It could hide a link.");
-        out.push(item(&json!("unresolved_reference"), i, message));
+    let new = [&v["imports"]["added"], &v["qualified_paths"]["added"]];
+    let new: Vec<_> = new.into_iter().flat_map(list).collect();
+    for i in &new {
+        let message = "This reference cannot be resolved. It could hide a link.";
+        let message = format!("{} · {message}", place(i));
+        out.push(item("unresolved_reference", i, message));
     }
-    for reason in list(&v["score"]["reasons"]) {
-        let message =
-            format!("The two versions cannot be fully compared: {reason}.").replace('"', "");
-        out.push(item(&json!("limited_comparison"), &J::Null, message));
+    for reason in list(&v["score"]["reasons"]).iter().filter_map(J::as_str) {
+        let message = match reason {
+            "new unresolved imports" | "new unresolved qualified paths" => continue,
+            "incomplete import coverage" if !new.is_empty() => continue,
+            "incomplete import coverage" => format!(
+                "Some imports of this project cannot be resolved ({} in all), so a hidden cycle \
+                 can never be ruled out here. This change adds none.",
+                v["head"]["unresolved_imports"]
+            ),
+            _ => format!("The two versions cannot be fully compared: {reason}."),
+        };
+        out.push(item("limited_comparison", &J::Null, message));
     }
     if out.is_empty() {
-        let message = "A hard rule could not be decided, or a cycle only became visible.";
-        out.push(item(&json!("limited_comparison"), &J::Null, message.into()));
+        let message = "A hard rule could not be decided.";
+        out.push(item("limited_comparison", &J::Null, message.into()));
     }
     out
 }

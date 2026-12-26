@@ -1,7 +1,7 @@
 //! Read two immutable trees or saved captures in a common coordinate system.
 use crate::{
     cli::{Args, note_unused},
-    git_input::{self, Change},
+    git_input::{self, Change, Worktree},
     pull, quickstart,
 };
 use arch_capture::portable;
@@ -163,6 +163,22 @@ pub(super) struct Pair {
     pub(super) pull: J,
 }
 
+/// Add the settings of the project that no version holds, because Git ignores them
+/// or because they are those of a folder in the repository.
+fn beside(root: &Path, copy: &Worktree, args: &Args) -> R<Args> {
+    let mut all = Args(args.0.clone());
+    quickstart::settings(root, false, &mut all)?;
+    if root == copy.top {
+        for name in ["policy", "forecast", "catalog"] {
+            let key = format!("--{name}");
+            if !args.0.contains_key(&key) && copy.holds(&format!(".archtuner/{name}.json"))? {
+                all.0.remove(&key);
+            }
+        }
+    }
+    Ok(all)
+}
+
 pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
     if args.0.contains_key("--before") || args.0.contains_key("--after") {
         let base = Scan::saved(Path::new(args.req("--before")?))?;
@@ -179,6 +195,8 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         .map_err(|e| e.to_string())?;
     let remote;
     let copy;
+    let settings;
+    let mut args = args;
     let worktree = args.0.contains_key("--worktree");
     let (repo, base, head, pull) = if let Some(n) = number {
         remote = pull::load(&root, n, args.0.get("--repo").map(String::as_str))?;
@@ -198,6 +216,8 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         let target = git_input::resolve(&root, base)?;
         let (repo, commit, head) = if worktree {
             copy = git_input::worktree(&root)?;
+            settings = beside(&root, &copy, args)?;
+            args = &settings;
             (copy.repo.path(), copy.head.clone(), None)
         } else {
             let head = git_input::resolve(&root, args.get("--head", "HEAD"))?;

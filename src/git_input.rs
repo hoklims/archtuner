@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 use tempfile::TempDir;
@@ -297,7 +297,9 @@ fn stream_blobs(child: &mut Child, root: &Path, files: &[(&str, &str)], total: &
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or("missing or malformed Git blob")?;
         if size > MAX_FILE || *total + size > MAX_INPUT {
-            return Err("Git input exceeds 4 MiB per file or 256 MiB total".into());
+            return Err(format!(
+                "Git input exceeds 4 MiB per file or 256 MiB total: {path}"
+            ));
         }
         *total += size;
         let dest = root.join(path);
@@ -321,35 +323,82 @@ pub(crate) struct Worktree {
     /// A temporary repository. Its index lists the files.
     pub(crate) repo: TempDir,
     pub(crate) head: String,
+    /// The folder that holds the whole checkout.
+    pub(crate) top: PathBuf,
 }
 
-/// Settings that change what Git reads from the files. No filter, hook or monitor.
-const FILE_SETTINGS: [&str; 11] = [
-    "core.attributesfile",
-    "core.autocrlf",
-    "core.checkstat",
-    "core.eol",
-    "core.excludesfile",
-    "core.filemode",
-    "core.ignorecase",
-    "core.longpaths",
-    "core.precomposeunicode",
-    "core.symlinks",
-    "core.trustctime",
+impl Worktree {
+    /// Whether a commit of the files would record this one.
+    pub(crate) fn holds(&self, path: &str) -> R<bool> {
+        let mut cmd = apart(self.repo.path());
+        let found = cmd.args(["ls-files", "-z", "--", path]);
+        Ok(!read(found, "cannot read the working tree")?.is_empty())
+    }
+}
+
+/// Settings that change what Git reads from the files, and what Git does without
+/// them. No filter, hook or monitor.
+const FILE_SETTINGS: [(&str, &str); 14] = [
+    ("core.attributesfile", ""),
+    ("core.autocrlf", "false"),
+    ("core.checkstat", "default"),
+    ("core.eol", "native"),
+    ("core.excludesfile", ""),
+    ("core.filemode", "true"),
+    ("core.ignorecase", "false"),
+    ("core.longpaths", "false"),
+    ("core.precomposeunicode", "false"),
+    ("core.sparsecheckout", "false"),
+    ("core.sparsecheckoutcone", "true"),
+    ("core.symlinks", "true"),
+    ("core.trustctime", "true"),
+    ("index.sparse", "false"),
 ];
 
 /// Git in a temporary repository. It follows no configuration, so that it runs no
 /// command of the project or of the user.
 fn apart(repo: &Path) -> Command {
     let mut cmd = git(repo);
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", repo.join("no-config"))
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT");
+    // Nor what a caller such as a Git hook asked for its own command.
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("GIT_") && name != "GIT_EXEC_PATH" {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", repo.join("no-config"));
     cmd
 }
 
-/// Nothing is written in the project, not even its index or the date of an object.
+/// Run a command that reads these paths, and give what Git says when it fails.
+fn feed(command: &mut Command, paths: &[&str], failure: &str) -> R<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start git: {e}"))?;
+    let mut writer = child.stdin.take().unwrap();
+    // When Git stops early, its own message says more than a broken pipe.
+    let _ = paths.iter().try_for_each(|path| write!(writer, "{path}\0"));
+    drop(writer);
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    let line = error.lines().find(|l| !l.starts_with("warning:"));
+    Err(format!("{failure}: {}", line.unwrap_or("Git stopped")))
+}
+
+/// Nothing is written in the project, not even its index or the date of an object,
+/// which Git itself updates when it reads a sparse index.
 pub(crate) fn worktree(root: &Path) -> R<Worktree> {
     const FAILED: &str = "cannot read the working tree";
     let io = |e: io::Error| format!("{FAILED}: {e}");
@@ -358,17 +407,20 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
         Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
     };
     let head = resolve(root, "HEAD")?;
-    let top = ask(&["rev-parse", "--show-toplevel"])?;
+    let top = PathBuf::from(ask(&["rev-parse", "--show-toplevel"])?);
     let place = |name| ask(&["rev-parse", "--path-format=absolute", "--git-path", name]);
     // Without any of these keys, Git fails and there is nothing to copy.
-    let settings = ["config", "-z", "--get-regexp", "^core[.]"];
-    let settings = output(root, &settings, FAILED).unwrap_or_default();
-    let settings = settings
+    let own = ["config", "-z", "--get-regexp", "^(core|index)[.]"];
+    let own = output(root, &own, FAILED).unwrap_or_default();
+    let own: BTreeMap<_, _> = own
         .split_terminator('\0')
         .map(|entry| entry.split_once('\n').unwrap_or((entry, "true")))
-        .filter(|(key, _)| FILE_SETTINGS.contains(key))
-        .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]);
-    let settings: Vec<_> = settings.collect();
+        .collect();
+    let settings = FILE_SETTINGS.iter().filter_map(|(key, default)| {
+        let value = own.get(key).unwrap_or(default);
+        (!value.is_empty()).then(|| ["-c".to_owned(), format!("{key}={value}")])
+    });
+    let settings: Vec<_> = settings.flatten().collect();
 
     let repo = tempfile::tempdir().map_err(io)?;
     let dir = repo.path().join(".git");
@@ -377,7 +429,21 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
     let init = ["init", "--quiet", "--template=", &format];
     read(apart(repo.path()).args(init), FAILED)?;
     fs::create_dir_all(dir.join("info")).map_err(io)?;
-    for name in ["index", "info/exclude", "info/attributes"] {
+    let index = PathBuf::from(place("index")?);
+    // A split index has most of its entries in another file.
+    for entry in fs::read_dir(index.parent().unwrap()).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("sharedindex.") {
+            fs::copy(entry.path(), dir.join(name)).map_err(io)?;
+        }
+    }
+    for name in [
+        "index",
+        "info/exclude",
+        "info/attributes",
+        "info/sparse-checkout",
+    ] {
         let from = place(name)?;
         let Ok(meta) = fs::metadata(&from) else {
             continue;
@@ -402,26 +468,23 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
     let objects = dir.join("objects/info/alternates");
     let link = place("objects")? + "\n";
     fs::write(&objects, &link).map_err(io)?;
-    let mut changed = files(&["ls-files", "-z", "--modified", "--others"]);
-    let changed = read(changed.arg("--exclude-standard"), FAILED)?;
+    let list = |kind: &[&str]| read(files(&["ls-files", "-z"]).args(kind), FAILED);
+    let known = list(&["--modified"])?;
+    let new = list(&["--others", "--exclude-standard"])?;
     // Git updates the date of an object that it would write again.
     fs::remove_file(&objects).map_err(io)?;
-    let mut child = files(&["update-index", "-z", "--add", "--remove", "--replace"])
-        .arg("--stdin")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("start git: {e}"))?;
-    let mut writer = child.stdin.take().unwrap();
-    // Another repository inside this one ends with `/`.
-    let result = changed
-        .split_terminator('\0')
-        .filter(|path| !path.ends_with('/'))
-        .try_for_each(|path| write!(writer, "{path}\0"))
-        .map_err(io);
-    drop(writer);
-    finish(child, result, FAILED)?;
+    let known: Vec<_> = known.split_terminator('\0').collect();
+    let mut update = files(&["update-index", "-z", "--add", "--remove", "--replace"]);
+    feed(update.arg("--stdin"), &known, FAILED)?;
+    // Unlike `update-index`, `add` gives a folder the case that Git knows. Another
+    // repository inside this one ends with `/`.
+    let new = new.split_terminator('\0').filter(|p| !p.ends_with('/'));
+    let new: Vec<_> = new.collect();
+    let mut add = files(&["--literal-pathspecs", "add", "--pathspec-file-nul"]);
+    feed(add.arg("--pathspec-from-file=-"), &new, FAILED)?;
     fs::write(&objects, &link).map_err(io)?;
-    Ok(Worktree { repo, head })
+    let top = top.canonicalize().map_err(io)?;
+    Ok(Worktree { repo, head, top })
 }
 
 pub(crate) struct Materialized {
@@ -529,6 +592,9 @@ pub(crate) fn changes(repo: &Path, base: &str, head: Option<&str>) -> R<Vec<Chan
             (None, false) if old.is_some() => ("A", None, path),
             (None, false) if matches!(status, "A" | "D" | "M") => (status, None, path),
             (None, false) if status == "T" && !reject_symlink(path) => continue,
+            _ if status == "U" => {
+                return Err(format!("merge conflict in {path}: resolve it first"));
+            }
             _ => return Err(format!("unsupported Git change {status}: {path}")),
         };
         if entries == MAX_FILES {

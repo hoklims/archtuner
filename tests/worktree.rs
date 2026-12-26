@@ -87,10 +87,18 @@ fn state(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
 /// The answer before a commit, checked against the same files once committed.
 #[track_caller]
 fn compare(root: &Path, base: &str) -> Value {
+    compare_with(root, base, true)
+}
+
+#[track_caller]
+fn compare_with(root: &Path, base: &str, dates: bool) -> Value {
     let before = state(root);
     let v = json_of(root, &["diff", base, "--worktree", "--json"]);
     let after = state(root);
-    let same = |path: &&PathBuf| before.get(*path) == after.get(*path);
+    let same = |path: &&PathBuf| match (before.get(*path), after.get(*path)) {
+        (Some(old), Some(new)) if !dates => old.0 == new.0,
+        (old, new) => old == new,
+    };
     let written: Vec<_> = before
         .keys()
         .chain(after.keys())
@@ -243,10 +251,35 @@ fn no_command_of_the_project_runs() {
     let monitor = monitor.display().to_string().replace('\\', "/");
     git(root, &["config", "core.fsmonitor", &monitor]);
     write(root, &[("b.ts", LOOP), ("new.ts", "import './a';\n")]);
+    // The user can have the same commands for every project.
+    let user = tempdir().unwrap();
+    let config = user.path().join("config");
+    let hooks = root.join(".git/hooks").display().to_string();
+    for (key, value) in [
+        ("filter.spy.clean", mark.as_str()),
+        ("filter.spy.required", "true"),
+        ("core.fsmonitor", &monitor),
+        ("core.hooksPath", &hooks.replace('\\', "/")),
+    ] {
+        let config = config.to_str().unwrap();
+        git(root, &["config", "--file", config, key, value]);
+    }
     let before = state(root);
-    let v = json_of(root, &["diff", &base, "--worktree", "--json"]);
-    assert_eq!(v["status"], "regression");
-    assert!(before == state(root), "a command ran or a file was written");
+    for global in [None, Some(&config)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_archtuner"));
+        command.args(["diff", &base, "--worktree", "--json", "--root"]);
+        command.arg(root);
+        if let Some(config) = global {
+            command.env("GIT_CONFIG_GLOBAL", config);
+            // What a hook hands over to its commands.
+            command.env("GIT_INDEX_FILE", user.path().join("other-index"));
+            command.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        let output = command.output().unwrap();
+        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(v["status"], "regression");
+        assert!(before == state(root), "a command ran or a file was written");
+    }
     // The spy works: adding the same files with Git calls it.
     git(root, &["add", "-A"]);
     assert!(root.join(".git/spy").is_file());
@@ -514,4 +547,186 @@ fn an_agent_gets_errors_that_it_can_act_on() {
     let tool = tools.iter().find(|t| t["name"] == "arch_diff").unwrap();
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
     assert_eq!(replies[1]["result"]["isError"], false);
+}
+
+#[test]
+fn unusual_checkouts_give_the_answer_of_the_commit() {
+    let files = [
+        ("app/a.ts", A),
+        ("app/b.ts", B),
+        ("lib/c.ts", "import '../app/a';\n"),
+        ("lib/deep/d.ts", B),
+    ];
+    let change = [("app/b.ts", LOOP), ("app/new.ts", "import './b';\n")];
+    for setup in [
+        &["config", "core.splitIndex", "true"][..],
+        &["sparse-checkout", "set", "--cone", "app"],
+        &["sparse-checkout", "set", "--cone", "--sparse-index", "app"],
+        &["config", "core.untrackedCache", "true"],
+    ] {
+        let (dir, base) = repo(&files);
+        let root = dir.path();
+        git(root, setup);
+        git(root, &["update-index", "--force-write-index"]);
+        write(root, &change);
+        // Git itself updates the date of objects when it reads a sparse index.
+        let v = compare_with(root, &base, !setup.contains(&"--sparse-index"));
+        assert_eq!(v["status"], "regression", "{setup:?}");
+        assert_eq!(v["files"].as_array().unwrap().len(), 2, "{setup:?}");
+    }
+    // Files that only this checkout ignores, then another kind of object.
+    let (dir, base) = repo(&files);
+    write(dir.path(), &[(".git/info/exclude", "mine.ts\n")]);
+    write(dir.path(), &[("mine.ts", "import './app/a';\n"), change[0]]);
+    let v = compare(dir.path(), &base);
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let init = ["init", "--template=", "-q", "--object-format=sha256"];
+    git(root, &init);
+    git(root, &["config", "core.autocrlf", "false"]);
+    write(root, &files);
+    let base = commit(root);
+    assert_eq!(base.len(), 64);
+    write(root, &change);
+    assert_eq!(compare(root, &base)["status"], "regression");
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_folder_keeps_the_case_that_git_knows() {
+    let (dir, base) = repo(&[("Src/a.ts", A), ("Src/b.ts", B)]);
+    let root = dir.path();
+    fs::rename(root.join("Src"), root.join("other")).unwrap();
+    fs::rename(root.join("other"), root.join("src")).unwrap();
+    write(root, &[("src/b.ts", LOOP), ("src/c.ts", "import './a';\n")]);
+    let v = compare(root, &base);
+    assert_eq!(v["status"], "regression");
+    assert_eq!(v["files"][1]["path"], "Src/c.ts");
+}
+
+#[test]
+fn a_file_that_prevents_the_answer_is_named() {
+    let (dir, _) = repo(&[("a.ts", A), ("b.ts", B)]);
+    let root = dir.path();
+    write(root, &[("big.js", &"x;".repeat(2_200_000))]);
+    let output = run(root, &["diff", "--worktree"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("4 MiB") && error.contains("big.js"),
+        "{error}"
+    );
+    fs::remove_file(root.join("big.js")).unwrap();
+    // Each branch gives another name to the same file.
+    for (branch, name) in [("one", "one.ts"), ("two", "two.ts")] {
+        git(root, &["checkout", "-q", "-b", branch, "main"]);
+        git(root, &["mv", "b.ts", name]);
+        commit(root);
+    }
+    let merge = ["-c", "user.name=x", "-c", "user.email=x@example.invalid"];
+    let merge = Command::new("git")
+        .current_dir(root)
+        .args(merge)
+        .args(["merge", "-q", "one"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    let output = run(root, &["diff", "--worktree"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("merge conflict in "), "{error}");
+}
+
+/// The default policy, with a link that is forbidden.
+fn policy() -> String {
+    let text = include_str!("../examples/default-policy.json");
+    let mut policy: Value = serde_json::from_str(text).unwrap();
+    policy["rules"] = json!([{"id":"layer","scope":"app","phase":"invariant",
+        "kind":"forbid_edge","reason":"screens do not read data",
+        "parameters":{"from":"FROM","to":"TO","edge_kind":"import"}}]);
+    policy.to_string()
+}
+
+/// The identifiers of two files in the map.
+fn with_ids(root: &Path, policy: &str, from: &str, to: &str) -> String {
+    let out = tempdir().unwrap();
+    let out = out.path().join("scan");
+    let output = run(root, &["scan", "--out", out.to_str().unwrap()]);
+    assert!(output.status.success());
+    let graph = fs::read_to_string(out.join("module-graph.json")).unwrap();
+    let graph: Value = serde_json::from_str(&graph).unwrap();
+    let id = |path: &str| graph["fileModules"][path].as_str().unwrap().to_owned();
+    policy.replace("FROM", &id(from)).replace("TO", &id(to))
+}
+
+#[test]
+fn an_agent_is_told_which_link_breaks_a_rule() {
+    let files = [("b.ts", B), ("c.ts", B), (".gitignore", "")];
+    let (dir, _) = repo(&files);
+    let root = dir.path();
+    let text = with_ids(root, &policy(), "b.ts", "c.ts");
+    write(root, &[(".archtuner/policy.json", &text)]);
+    let breaks = [("b.ts", "export const b = 1;\nimport './c';\n")];
+    let broken = json!([{"id":"layer","reason":"screens do not read data",
+        "file":"b.ts","line":2,"to":"c.ts"}]);
+    // The rule is committed, or Git ignores it.
+    for ignored in [true, false] {
+        let list = if ignored { ".archtuner/\n" } else { "" };
+        write(root, &[(".gitignore", list), files[0]]);
+        commit(root);
+        write(root, &breaks);
+        let v = ask(root, "HEAD");
+        assert_eq!(v["status"], "regression", "ignored: {ignored}");
+        assert_eq!(v["broken_rules"], broken);
+        assert_eq!(v["cycles"], json!([]));
+        let summary = v["summary"].as_str().unwrap();
+        assert!(summary.contains("b.ts:2 → c.ts"), "{summary}");
+        assert!(summary.contains("screens do not read data"), "{summary}");
+        // As `mcp-config` describes the server.
+        let path = root.join(".archtuner/policy.json");
+        let flags = ["--policy", path.to_str().unwrap()];
+        let v = ask_with(root, &flags, "HEAD");
+        assert_eq!(v["data"]["broken_rules"], broken);
+    }
+    // A folder of the repository has its own rules, which name files differently.
+    let (dir, _) = repo(&[("pkg/b.ts", B), ("pkg/c.ts", B)]);
+    let folder = dir.path().join("pkg");
+    let text = with_ids(&folder, &policy(), "b.ts", "c.ts");
+    write(&folder, &[(".archtuner/policy.json", &text)]);
+    commit(dir.path());
+    write(&folder, &breaks);
+    let v = ask_with(&folder, &[], "HEAD");
+    assert_eq!(v["data"]["status"], "indeterminate");
+    assert_eq!(v["data"]["doubts"][0]["reason"], "hard_rule_not_decided");
+}
+
+#[test]
+fn an_agent_sees_every_kind_of_cycle() {
+    // One more file joins a loop that was there.
+    let (dir, _) = repo(&[("a.ts", A), ("b.ts", LOOP), ("c.ts", "import './a';\n")]);
+    let root = dir.path();
+    write(root, &[("a.ts", "import './b';\nimport './c';\n")]);
+    let v = ask(root, "HEAD");
+    assert_eq!(v["status"], "regression");
+    let cycle = &v["cycles"][0];
+    assert_eq!(
+        (&cycle["kind"], &cycle["modules"]),
+        (&json!("expanded"), &json!(3))
+    );
+    assert_eq!(
+        cycle["path"][0],
+        json!({"file":"a.ts","line":2,"to":"c.ts"})
+    );
+    // An import that could not be read now closes a loop.
+    let (dir, _) = repo(&[("a.ts", "import '@/q';\n"), ("b.ts", "import './a';\n")]);
+    let root = dir.path();
+    write(root, &[("a.ts", A)]);
+    let v = ask(root, "HEAD");
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(v["cycles"][0]["kind"], "newly_visible");
+    let doubt = &v["doubts"][0];
+    assert_eq!(doubt["reason"], "newly_visible_link");
+    assert_eq!(
+        (&doubt["file"], &doubt["line"]),
+        (&json!("a.ts"), &json!(1))
+    );
 }
