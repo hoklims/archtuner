@@ -390,9 +390,14 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
         };
         let path = fields.next().ok_or("missing Git path")?;
         validate_path(path)?;
-        let entry = match (old.filter(|p| !ignored(p)), ignored(path)) {
-            (Some(from), true) => ("D", None, from),
-            (Some(from), false) => ("R", Some(from.to_owned()), path),
+        let mut from = old.filter(|p| !ignored(p));
+        let hidden = ignored(path);
+        // Two changes, as an import can lead to the new path.
+        if let Some(from) = from.take_if(|_| hidden) {
+            result.push(("D".to_owned(), None, from.to_owned()));
+        }
+        let entry = match (from, hidden) {
+            (Some(from), _) => ("R", Some(from.to_owned()), path),
             // An import can still lead to this code, which is never read.
             (None, true)
                 if status != "D"
@@ -407,7 +412,7 @@ pub(crate) fn changes(repo: &Path, base: &str, head: &str) -> R<Vec<Change>> {
             (None, false) if status == "T" && !reject_symlink(path) => continue,
             _ => return Err(format!("unsupported Git change {status}: {path}")),
         };
-        if result.len() == MAX_FILES {
+        if result.len() >= MAX_FILES {
             return Err("too many changed files".into());
         }
         result.push((entry.0.to_owned(), entry.1, entry.2.to_owned()));

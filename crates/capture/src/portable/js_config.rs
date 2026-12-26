@@ -5,7 +5,7 @@
 use super::lex::Lang;
 use super::paths::{dir, join, skip};
 use serde_json::{json, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 pub(super) const MAX_EXTENDS_DEPTH: usize = 4;
@@ -134,6 +134,8 @@ struct Request<'r> {
     every: bool,
     /// Set when an alias led to a package only through a published form.
     guessed: &'r Cell<bool>,
+    /// With `every`, the code that a manifest names and that is no source.
+    missed: &'r RefCell<Set<String>>,
 }
 
 impl Request<'_> {
@@ -928,22 +930,25 @@ impl JsResolver {
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> Result<(), &'static str> {
-        self.find(file, spec, import_kind, false, sources, candidates)
+        self.find(file, spec, import_kind, None, sources, candidates)
     }
 
     /// Other files that this import loads on another platform or by another
-    /// entry of a manifest. `target` is the one that `resolve` found.
-    pub fn others<'a>(
+    /// entry of a manifest. `target` is the one that `resolve` found. `unread`
+    /// tells which files exist or can exist without being a source.
+    pub fn others(
         &self,
         file: &str,
         spec: &str,
         import_kind: &str,
         target: &str,
-        sources: &'a Map<String, (Lang, String)>,
-    ) -> Set<&'a str> {
+        sources: &Map<String, (Lang, String)>,
+        unread: impl Fn(&str) -> bool,
+    ) -> Set<String> {
         let mut found = Set::new();
+        let missed = RefCell::default();
         if !spec.starts_with('.') {
-            let _ = self.find(file, spec, import_kind, true, sources, &mut found);
+            let _ = self.find(file, spec, import_kind, Some(&missed), sources, &mut found);
         }
         let stem = target.rsplit_once('.').map_or(target, |(stem, _)| stem);
         let index = |path: &str| path.rsplit('/').next() == Some("index");
@@ -974,6 +979,7 @@ impl JsResolver {
             types_only: true,
             every: true,
             guessed: &guessed,
+            missed: &missed,
         };
         // A folder can name its entry, unless the import names the file.
         let folder = self.packages_by_dir.get(dir(target)).filter(|pkg| {
@@ -988,7 +994,11 @@ impl JsResolver {
         if let Some(pkg) = self.nearest_package(target) {
             let maps = [&pkg.browser, &pkg.native].into_iter().flatten();
             for (from, to) in maps.filter_map(Value::as_object).flatten() {
-                let from = self.pkg_targets(request, pkg, from, sources);
+                let key = Request {
+                    missed: &RefCell::default(),
+                    ..request
+                };
+                let from = self.pkg_targets(key, pkg, from, sources);
                 if let Some(to) = to.as_str().filter(|_| from.contains(target)) {
                     found.extend(self.pkg_targets(request, pkg, to, sources));
                 }
@@ -996,7 +1006,8 @@ impl JsResolver {
         }
         found.remove(target);
         found.remove(file);
-        found
+        let missed = missed.into_inner().into_iter().filter(|path| unread(path));
+        missed.chain(found.into_iter().map(str::to_owned)).collect()
     }
 
     fn find<'a>(
@@ -1004,10 +1015,14 @@ impl JsResolver {
         file: &str,
         spec: &str,
         import_kind: &str,
-        every: bool,
+        // To follow every condition. See `Request`.
+        missed: Option<&RefCell<Set<String>>>,
         sources: &'a Map<String, (Lang, String)>,
         candidates: &mut Set<&'a str>,
     ) -> Result<(), &'static str> {
+        let every = missed.is_some();
+        let unused = RefCell::default();
+        let missed = missed.unwrap_or(&unused);
         if spec.starts_with('#') {
             // Some repos also alias `#*` in tsconfig paths. A published form is
             // only a guess and comes last.
@@ -1023,6 +1038,7 @@ impl JsResolver {
                         types_only: true,
                         every,
                         guessed: &guessed,
+                        missed,
                     };
                     if self.resolve_subpath_map(request, pkg, imports, true, sources, candidates)
                         && !guessed.get()
@@ -1077,6 +1093,7 @@ impl JsResolver {
             types_only: true,
             every,
             guessed: &guessed,
+            missed,
         };
         if self.resolve_package_spec(request, spec, sources, candidates) {
             return Ok(());
@@ -1684,10 +1701,29 @@ impl JsResolver {
             return;
         };
         if request.published {
-            self.resolve_published(request, pkg, &joined, sources, candidates);
+            let mut found = Set::new();
+            self.resolve_published(request, pkg, &joined, sources, &mut found);
+            if !found.is_empty() {
+                request.missed.borrow_mut().remove(&joined);
+            }
+            candidates.extend(found);
             return;
         }
-        resolve_ts_target(&joined, sources, candidates);
+        self.resolve_exact(request, pkg, &joined, sources, candidates);
+        if request.every && candidates.is_empty() && names_code(&joined) {
+            request.missed.borrow_mut().insert(joined);
+        }
+    }
+
+    fn resolve_exact<'a>(
+        &self,
+        request: Request,
+        pkg: &PackageInfo,
+        joined: &str,
+        sources: &'a Map<String, (Lang, String)>,
+        candidates: &mut Set<&'a str>,
+    ) {
+        resolve_ts_target(joined, sources, candidates);
         if !candidates.is_empty() {
             return;
         }
@@ -1696,7 +1732,7 @@ impl JsResolver {
         // from. A bundler can ignore them, so code named beside it decides.
         if let Some(ts) = self.tsconfigs.get(&pkg.dir).filter(|_| request.types_only) {
             let out = ts.declaration_dir.as_ref().or(ts.out_dir.as_ref());
-            let tail = out.and_then(|out| strip_dir_prefix(&joined, out));
+            let tail = out.and_then(|out| strip_dir_prefix(joined, out));
             let root = ts.root_dir.as_ref().zip(tail.filter(|t| t.contains(".d.")));
             // A `rootDir` shared by the repository can lead out of the package.
             let origin = root
@@ -1714,7 +1750,7 @@ impl JsResolver {
         // map it back to rootDir or src when the compiled file is absent from sources.
         let mut rewritten = None;
         if let Some((Some(out_dir), root_dir)) = self.tsconfig_dirs.get(&pkg.dir) {
-            if let Some(tail) = strip_dir_prefix(&joined, out_dir) {
+            if let Some(tail) = strip_dir_prefix(joined, out_dir) {
                 let src_base = root_dir
                     .clone()
                     .or_else(|| join(&pkg.dir, "src"))
@@ -1725,7 +1761,7 @@ impl JsResolver {
         if rewritten.is_none() {
             for build_dir in ["dist", "build", "out"] {
                 if let Some(out_dir) = join(&pkg.dir, build_dir) {
-                    if let Some(tail) = strip_dir_prefix(&joined, &out_dir) {
+                    if let Some(tail) = strip_dir_prefix(joined, &out_dir) {
                         if let Some(src_dir) = join(&pkg.dir, "src") {
                             rewritten = join(&src_dir, tail);
                             break;

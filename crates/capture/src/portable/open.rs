@@ -132,6 +132,16 @@ impl<'a> Project<'a> {
         asset(path) && !self.stems.contains(&name)
     }
 
+    /// Whether a manifest that names this file leads to code that is not read. A
+    /// file of a build folder counts as the source that it comes from.
+    pub fn unread(&self, path: &str) -> bool {
+        let built = |name: &str| matches!(name, "dist" | "build" | "out");
+        let mut names = dir(path).split('/');
+        component(path)
+            || script(path) == Some(true) && self.digests.contains_key(path)
+            || names.any(|name| skip(&name.to_ascii_lowercase()) && !built(name))
+    }
+
     /// Whether `baseUrl` can give a package name to a file that is not read.
     fn based(&self, file: &str, path: &str) -> bool {
         let Some(base) = self.js.base_url(file) else {
@@ -218,7 +228,7 @@ impl<'a> Open<'a> {
         lang: Lang,
         import: &Import,
         reason: &'a str,
-        others: Set<&'a str>,
+        others: &Set<String>,
     ) {
         self.count += 1;
         if self.items.len() == MAX_UNKNOWN {
@@ -232,7 +242,7 @@ impl<'a> Open<'a> {
         let sources = project.candidates(file, lang, import, project.sources);
         let tests = project.candidates(file, lang, import, project.tests);
         let (mut sources, tests) = (sources.unwrap_or_default(), tests.unwrap_or_default());
-        sources.extend(others);
+        sources.extend(others.iter().map(String::as_str));
         // `.` and `..` name a folder.
         let target = match path.starts_with('.') {
             true => join(dir(file), path).unwrap_or_default(),
@@ -272,7 +282,7 @@ impl<'a> Open<'a> {
                 Err(reason) => reason,
             };
             if !project.outside(file, &import.path, reason) {
-                self.add(project, file, lang, &import, reason, Set::new());
+                self.add(project, file, lang, &import, reason, &Set::new());
             }
         }
     }

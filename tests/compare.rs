@@ -2093,3 +2093,101 @@ fn a_test_too_large_to_read_can_lead_back_to_the_program() {
     let all = verdict(&base, &[("tests/h.ts", &head)], "indeterminate", &doubt);
     assert_eq!(all[0]["doubts"][0]["open"], json!({"file":"a.ts","line":1}));
 }
+
+#[test]
+fn a_manifest_can_also_lead_to_a_file_that_is_not_read() {
+    let big = "x;".repeat(110_000);
+    let core = |exports: &str| format!(r#"{{"name":"core","exports":{exports}}}"#);
+    let entry = ("core/node.ts", EMPTY);
+    for (manifest, import, unread) in [
+        (
+            core(r#"{"node":"./node.ts","browser":"./App.vue"}"#),
+            "core",
+            "core/App.vue",
+        ),
+        (
+            core(r#"{"browser":"./generated/web.ts","default":"./node.ts"}"#),
+            "core",
+            "core/generated/web.ts",
+        ),
+        (
+            core(r#"{"browser":"./big.ts","default":"./node.ts"}"#),
+            "core",
+            "core/big.ts",
+        ),
+        (
+            r#"{"browser":{"./node.ts":"./App.vue"}}"#.to_owned(),
+            "./core/node",
+            "core/App.vue",
+        ),
+        (
+            r#"{"main":"node.ts","browser":"App.vue"}"#.to_owned(),
+            "./core",
+            "core/App.vue",
+        ),
+    ] {
+        let text = match unread {
+            "core/big.ts" => big.as_str(),
+            _ => EMPTY,
+        };
+        let import = format!("import '{import}';\n");
+        let base = [
+            ("package.json", r#"{"workspaces":["core"]}"#),
+            ("core/package.json", &manifest),
+            ("main.ts", &import),
+            ("core/other.ts", EMPTY),
+            entry,
+            (unread, text),
+        ];
+        let back = format!("import '../main';\n{text}");
+        let doubt = format!("unread_file_changed {unread}:null");
+        commits(&base, &[(unread, &back)], "indeterminate", &[&doubt]);
+        commits(&base, &[("core/other.ts", "f();\n")], "clear", &[]);
+    }
+    // A compiled file stands for its source, and declarations hold no code.
+    let manifest = core(
+        r#"{"types":"./vendor/a.d.ts","import":"./dist/x.js","style":"./vendor/a.css","default":"./node.ts"}"#,
+    );
+    let base = [
+        ("package.json", r#"{"workspaces":["core"]}"#),
+        ("core/package.json", manifest.as_str()),
+        ("main.ts", "import 'core';\n"),
+        ("other.ts", EMPTY),
+        entry,
+    ];
+    let head = [("other.ts", "import './main';\n")];
+    verdict(&base, &head, "clear", &[]);
+}
+
+#[test]
+fn a_package_that_imports_itself_can_lead_to_its_other_entries() {
+    let manifest =
+        r#"{"name":"core","exports":{"react-server":"./rsc.ts","default":"./index.ts"}}"#;
+    let base = [
+        ("package.json", manifest),
+        ("index.ts", "import 'core';\n"),
+        ("rsc.ts", EMPTY),
+    ];
+    let head = [("rsc.ts", "import './index';\n")];
+    let doubt = ["new_link_reaches_open_import index.ts:1"];
+    verdict(&base, &head, "indeterminate", &doubt);
+    let alone = [
+        ("package.json", r#"{"name":"core","exports":"./index.ts"}"#),
+        base[1],
+        base[2],
+    ];
+    verdict(&alone, &head, "clear", &[]);
+}
+
+#[test]
+fn a_file_moved_to_a_folder_that_is_not_read_raises_a_doubt() {
+    let body = "export const value = 'the same text';\n".repeat(20);
+    let moved = format!("import '../main';\n{body}");
+    let base = [("main.ts", "import './vendor/a';\n"), ("a.ts", &body)];
+    let doubt = ["unread_file_changed vendor/a.ts:null"];
+    let head = [("a.ts", ""), ("vendor/a.ts", moved.as_str())];
+    commits(&base, &head, "indeterminate", &doubt);
+    // Nothing can lead to it.
+    let base = [("main.ts", EMPTY), base[1]];
+    commits(&base, &head, "clear", &[]);
+}

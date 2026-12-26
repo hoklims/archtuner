@@ -733,13 +733,23 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 &inv.go_roots,
                 &js_resolver,
             );
+            let type_only = import.kind == "type"
+                || import.inline_types && js_resolver.drops_inline_types(file);
+            let js = matches!(*lang, "javascript" | "typescript");
+            // Even when it leads back to its own file.
+            if let Some(target) = result.ok().filter(|_| js && !type_only) {
+                let (path, kind, sources) = (&import.path, import.kind, &analyzed_sources);
+                let unread = |path: &str| project.unread(path);
+                let others = js_resolver.others(file, path, kind, target, sources, unread);
+                if !others.is_empty() {
+                    open.add(&project, file, lang, import, "several_targets", &others);
+                }
+            }
             match result {
                 Ok(target) if target != file => {
                     resolved += 1;
                     let edge = links.entry((file.as_str(), target)).or_default();
                     edge.count += 1;
-                    let type_only = import.kind == "type"
-                        || import.inline_types && js_resolver.drops_inline_types(file);
                     // Always keep the line of one import that exists at runtime.
                     if !type_only
                         && edge.type_only >= MAX_EVIDENCE
@@ -748,14 +758,6 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                         edge.examples.pop();
                     }
                     edge.type_only += usize::from(type_only);
-                    if !type_only && matches!(*lang, "javascript" | "typescript") {
-                        let (path, kind) = (&import.path, import.kind);
-                        let sources = &analyzed_sources;
-                        let others = js_resolver.others(file, path, kind, target, sources);
-                        if !others.is_empty() {
-                            open.add(&project, file, lang, import, "several_targets", others);
-                        }
-                    }
                     if edge.examples.len() < MAX_EVIDENCE {
                         let mut e = json!({"file":file,"line":import.line,"to":target,
                             "contexts":["portable",import.kind]});
@@ -771,12 +773,12 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 other => {
                     let reason = other.err().unwrap_or("self_reference");
                     if other.is_err()
-                        && matches!(*lang, "javascript" | "typescript")
+                        && js
                         && import.kind != "type"
                         && !project.outside(file, &import.path, reason)
                     {
                         unsettled.insert(&mapping[file]);
-                        open.add(&project, file, lang, import, reason, Set::new());
+                        open.add(&project, file, lang, import, reason, &Set::new());
                     }
                     *unknown_reasons.entry(reason).or_insert(0usize) += 1;
                     if unknown.len() < MAX_UNKNOWN {
