@@ -34,7 +34,7 @@ ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou 
 | `hard_rule_not_decided` | Une règle obligatoire de la politique ne peut pas être vérifiée. |
 | `open_imports_not_listed` | Une capture ne liste pas ces imports, ou en compte plus de 1 000. |
 
-Les paquets déclarés, les modules de Node.js, les styles, les images et les données comme les fichiers `.yml` ou `.sql` ne créent aucun doute. Certains changements restent invisibles :
+Les paquets déclarés, les modules de Node.js, les styles et les images ne créent aucun doute, et la modification d’un fichier de données comme `.yml` ou `.sql` non plus. Certains changements restent invisibles :
 
 - Les captures enregistrées ne gardent pas trace des fichiers écartés, comme les fichiers `.vue` et les dossiers générés. Compare des commits pour les voir.
 - Des fichiers non lus, comme deux fichiers `.vue`, peuvent former un cycle entre eux. Sans import non résolu dans les fichiers lus, les modifier ne crée aucun doute.

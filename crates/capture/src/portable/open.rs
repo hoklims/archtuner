@@ -17,7 +17,7 @@ pub(super) const MAX_UNKNOWN: usize = 1_000;
 
 type Sources = Map<String, (Lang, String)>;
 
-/// Files that hold no code, such as styles, images or data.
+/// Files that hold no code, such as styles or images.
 pub(super) fn asset(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
     let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
@@ -29,10 +29,18 @@ pub(super) fn asset(path: &str) -> bool {
         "gif" | "webp" | "avif" | "ico" | "woff" | "woff2" | "ttf" | "otf"
     ) || matches!(
         ext,
-        "mp3" | "mp4" | "webm" | "wav" | "txt" | "md" | "html" | "wasm" | "pdf"
-    ) || matches!(
+        "mp3" | "mp4" | "webm" | "wav" | "txt" | "md" | "html" | "wasm"
+    )
+}
+
+/// Files that no loader makes code of. An import of `q.graphql` can still lead to
+/// `q.graphql.ts`.
+pub(super) fn data(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    matches!(
         ext,
-        "yml" | "yaml" | "toml" | "xml" | "csv" | "sql" | "graphql" | "gql" | "sh" | "lock"
+        "yml" | "yaml" | "toml" | "xml" | "csv" | "sql" | "graphql" | "gql" | "sh" | "lock" | "pdf"
     )
 }
 

@@ -1331,8 +1331,13 @@ fn files_that_are_not_read_raise_a_doubt_when_they_change() {
 #[test]
 fn files_left_out_of_the_capture_raise_a_doubt_when_they_change() {
     // The analyzed inputs look unchanged.
-    for file in ["generated/c.ts", "vendor/c.js", "c.vue"] {
-        let import = format!("import './{file}';\n");
+    for (file, import) in [
+        ("generated/c.ts", "generated/c.ts"),
+        ("generated/q.graphql.ts", "generated/q.graphql"),
+        ("vendor/c.js", "vendor/c.js"),
+        ("c.vue", "c.vue"),
+    ] {
+        let import = format!("import './{import}';\n");
         let base = [("a.ts", import.as_str()), (file, EMPTY)];
         let [v, pr, _] = web(&base, &[(file, "import '../a';\n")]);
         for v in [v, pr] {
@@ -1647,6 +1652,7 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
         ("const { id, require: load } = module;\nload('./a');\n", 1),
         ("module['require']('./a');\n", 1),
         ("module.constructor._load('./a', module);\n", 1),
+        ("Module._load('./a', module);\n", 1),
         (
             "require.extensions['.js'](module, `${__dirname}/a.js`);\n",
             1,
@@ -1655,6 +1661,13 @@ fn unusual_ways_to_load_a_file_raise_a_doubt() {
     ] {
         let doubt = format!("open_import_changed b.ts:{line}");
         verdict(&base, &[("b.ts", text)], "indeterminate", &[&doubt]);
+    }
+    for text in [
+        "export const o: { require: boolean } = { require: true };\n",
+        "const { require: files } = options;\n",
+        "export class S { go() { return this.constructor._load('b'); } }\n",
+    ] {
+        verdict(&base, &[("b.ts", text)], "clear", &[]);
     }
 }
 
@@ -1834,6 +1847,8 @@ fn unread_code_of_any_extension_raises_a_doubt_when_it_changes() {
         ("data/b.sql", "x\n"),
         ("d.ts", "import './q.graphql';\n"),
         ("q.graphql", "x\n"),
+        ("b.toml", "x\n"),
+        ("b.sh", "x\n"),
     ];
     let files = [
         "c.unheard",
@@ -1842,6 +1857,8 @@ fn unread_code_of_any_extension_raises_a_doubt_when_it_changes() {
         "b.yml",
         "data/b.sql",
         "q.graphql",
+        "b.toml",
+        "b.sh",
     ];
     commits(&base, &files.map(|f| (f, "y\n")), "clear", &[]);
 }
@@ -1926,6 +1943,21 @@ fn an_import_with_several_targets_can_lead_to_each_of_them() {
         let all = verdict(base, &[(file, back)], "indeterminate", &doubt);
         assert_eq!(all[0]["cycles"]["added"], json!([]));
     }
+    // `./b/index` names the folder, so `b.ios.ts` cannot take its place.
+    let base = [
+        ("a.ts", "import './b/index';\n"),
+        ("b/index.ts", EMPTY),
+        ("b.ios.ts", EMPTY),
+    ];
+    verdict(&base, &[("b.ios.ts", back)], "clear", &[]);
+    // Only the manifest tells where a replaced package leads.
+    let native = |to: &str| {
+        format!(r#"{{"dependencies":{{"net":"1"}},"react-native":{{"net":"./{to}.vue"}}}}"#)
+    };
+    let (old, new) = (native("b"), native("c"));
+    let base = [("package.json", old.as_str()), ("a.ts", "import 'net';\n")];
+    let doubt = ["open_import_changed a.ts:1"];
+    verdict(&base, &[("package.json", &new)], "indeterminate", &doubt);
     // Entries of one package that end at different sources.
     let package = |entry: &str| format!(r#"{{"name":"@acme/core",{entry}}}"#);
     for entry in [

@@ -64,7 +64,7 @@ fn manifest(name: &str) -> bool {
 /// Identifies the imports that could name this file, unless it holds no code.
 pub fn asked_id(path: &str) -> Option<String> {
     let (stem, _) = path.rsplit('/').next()?.rsplit_once('.')?;
-    let code = !stem.is_empty() && !open::asset(path);
+    let code = !stem.is_empty() && !open::asset(path) && !open::data(path);
     code.then(|| open::asked_id(path))
 }
 

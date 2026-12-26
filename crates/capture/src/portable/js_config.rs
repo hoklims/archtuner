@@ -946,8 +946,11 @@ impl JsResolver {
             let _ = self.find(file, spec, import_kind, true, sources, &mut found);
         }
         let stem = target.rsplit_once('.').map_or(target, |(stem, _)| stem);
-        // `b.ios.ts` also comes before `b/index.ts`.
-        for stem in [stem].into_iter().chain(stem.strip_suffix("/index")) {
+        let asked = spec.rsplit('/').next().unwrap_or("");
+        let named = asked.split('.').next() == Some("index");
+        // For `./b`, `b.ios.ts` also comes before `b/index.ts`.
+        let folder = stem.strip_suffix("/index").filter(|_| !named);
+        for stem in [stem].into_iter().chain(folder) {
             let beside = format!("{stem}.");
             for (name, _) in sources.range(beside.clone()..) {
                 let Some(rest) = name.strip_prefix(&beside) else {
@@ -970,10 +973,9 @@ impl JsResolver {
             guessed: &guessed,
         };
         // A folder can name its entry, unless the import names the file.
-        let asked = spec.rsplit('/').next().unwrap_or("");
         let folder = self.packages_by_dir.get(dir(target)).filter(|pkg| {
             stem.rsplit('/').next() == Some("index")
-                && asked.split('.').next() != Some("index")
+                && !named
                 && !spec.starts_with('#')
                 && pkg.name.as_deref() != Some(split_package_spec(spec).0)
         });

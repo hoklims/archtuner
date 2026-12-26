@@ -145,13 +145,19 @@ fn javascript(v: &[Token], lang: Lang, out: &mut Vec<Import>) {
     }
 }
 
-/// Whether this key gives its value to a name, as in `{ require: load } = module`.
+/// Whether this key takes the loader of a module, as in `{ require: load } = module`.
 fn renamed(v: &[Token], i: usize) -> bool {
     let mut depth = 0usize;
     for j in i + 1..v.len().min(i + 64) {
         match word(v, j) {
             "{" | "(" | "[" => depth += 1,
-            "}" if depth == 0 => return word(v, j + 1) == "=",
+            "}" if depth == 0 => {
+                return word(v, j + 1) == "="
+                    && matches!(
+                        word(v, j + 2),
+                        "module" | "globalThis" | "global" | "window" | "self"
+                    )
+            }
             "}" | ")" | "]" => depth = depth.saturating_sub(1),
             _ => (),
         }
@@ -252,7 +258,10 @@ fn unnamed(v: &[Token], out: &mut Vec<Import>) {
             // `System.import("./a")`
             "import" => !member(v, i) || before(2) != "System",
             "module" => next(1) != "[" || literal(v, i + 2) != Some("require"),
-            "_load" => !member(v, i) || !matches!(before(2), "Module" | "module" | "constructor"),
+            "_load" if member(v, i) => {
+                let module = |n| matches!(before(n), "Module" | "module");
+                !(module(2) || before(2) == "constructor" && module(4))
+            }
             // `define(["./a"], f)`, `define("name", ["./a"], f)`
             "define" if next(1) == "(" && !member(v, i) => {
                 let list = i + if next(3) == "," { 4 } else { 2 };

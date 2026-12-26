@@ -38,7 +38,7 @@ ArchTuner cannot resolve every import, for example `import(name)` or an alias se
 | `hard_rule_not_decided` | A hard rule of the policy cannot be decided. |
 | `open_imports_not_listed` | A scan does not list these imports, or has more than 1,000. |
 
-Declared packages, Node.js modules, styles, images and data such as `.yml` or `.sql` files give no doubt. Some changes stay invisible:
+Declared packages, Node.js modules, styles and images give no doubt, nor does a change to a data file such as `.yml` or `.sql`. Some changes stay invisible:
 
 - Saved scans do not record files that the capture leaves out, such as `.vue` files and generated folders. Compare commits to see them.
 - Files that are not read, such as two `.vue` files, can form a cycle among themselves. Without an unresolved import in the files that are read, changing them gives no doubt.
