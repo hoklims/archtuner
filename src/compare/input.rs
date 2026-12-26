@@ -7,7 +7,11 @@ use crate::{
 use arch_capture::portable;
 use arch_engine::{J, R, hash, now, read};
 use serde_json::json;
-use std::{collections::BTreeMap as Map, fs, path::Path};
+use std::{
+    collections::BTreeMap as Map,
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub(super) struct Scan {
     pub(super) graph: J,
@@ -162,31 +166,41 @@ pub(super) struct Pair {
     pub(super) head: Scan,
     pub(super) files: Vec<Change>,
     pub(super) pull: J,
-    /// Settings that the host gave and that are not used.
+    /// Settings of the folder that are not used.
     pub(super) unused: Option<String>,
+    /// Where Git would show no change of the settings.
+    pub(super) unrecorded: Vec<PathBuf>,
 }
 
 /// Add the settings on the disk that neither version records, because Git ignores
 /// them. They apply to both. When a version records some, each one reads its own.
 /// Those at the top of the repository come before those of the folder.
-fn unrecorded(top: &Path, folder: &str, versions: [&Materialized; 2], args: &Args) -> R<Args> {
+///
+/// Also give the places where Git would show no change of the settings.
+fn unrecorded(
+    folders: [(&Path, &str); 2],
+    versions: [&Materialized; 2],
+    args: &Args,
+) -> R<(Args, Vec<PathBuf>)> {
     let keys = ["--policy", "--forecast", "--catalog"].into_iter();
     let mut open: Vec<_> = keys.zip(git_input::SETTINGS).collect();
     open.retain(|(key, _)| !args.0.contains_key(*key));
     let mut all = Args(args.0.clone());
-    for folder in ["", folder] {
+    let mut places = Vec::new();
+    for (place, folder) in folders {
         let mut here = Args(args.0.clone());
-        quickstart::settings(&top.join(folder), false, &mut here)?;
+        quickstart::settings(place, false, &mut here)?;
         open.retain(|(key, path)| {
             let recorded = |v: &&Materialized| v.dir.path().join(folder).join(path).is_file();
             if versions.iter().any(recorded) {
                 return false;
             }
+            places.push(place.join(path));
             let found = here.0.remove(*key);
             found.map(|v| all.0.insert((*key).into(), v)).is_none()
         });
     }
-    Ok(all)
+    Ok((all, places))
 }
 
 /// The folder of `--root` when its settings give way to others at the top.
@@ -209,6 +223,7 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
             head,
             pull: J::Null,
             unused: None,
+            unrecorded: Vec::new(),
         });
     }
     let root = Path::new(args.get("--root", "."))
@@ -259,8 +274,13 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
     let before = git_input::materialize(repo, Some(&base), &folder)?;
     let after = git_input::materialize(repo, head.as_deref(), &folder)?;
     let mut unused = None;
+    let mut outside = Vec::new();
     if let Some(copy) = &copy {
-        settings = unrecorded(&copy.top, &folder, [&before, &after], args)?;
+        let folders = [(copy.top.as_path(), ""), (root.as_path(), folder.as_str())];
+        (settings, outside) = unrecorded(folders, [&before, &after], args)?;
+        for (_, path) in settings.0.iter().filter(|(k, _)| !args.0.contains_key(*k)) {
+            eprintln!("note: Git does not record {path}, which applies to both versions");
+        }
         args = &settings;
         unused = set_aside(&copy.top, &folder);
         if let Some(path) = &unused {
@@ -298,5 +318,6 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         files,
         pull,
         unused,
+        unrecorded: outside,
     })
 }

@@ -1,27 +1,32 @@
 //! The comparison for a coding agent that is still editing: the same result as
 //! `pr --base BASE --worktree`, cut down to what it needs to correct its change.
 use super::{delta, input, report};
-use crate::cli::Args;
+use crate::{cli::Args, git_input};
 use arch_engine::{J, R, service::Service};
 use arch_protocol::{Backend, Fault};
 use serde_json::json;
-use std::{collections::BTreeMap as Map, sync::Arc};
+use std::{collections::BTreeMap as Map, fs, path::PathBuf, sync::Arc};
 
 const LISTED: usize = 10;
 
 /// The MCP service with the one tool that reads Git.
-pub(crate) struct Agent(pub(crate) Arc<Service>);
+pub(crate) struct Agent {
+    service: Arc<Service>,
+    /// The settings on the disk when the server started. Git may not record them, and
+    /// nothing else would show that an agent changed them to hide something.
+    settings: Map<PathBuf, Vec<u8>>,
+}
 
 impl Backend for Agent {
     fn call(&self, name: &str, args: J) -> Result<J, Fault> {
         if name != "arch_diff" {
-            return self.0.call(name, args);
+            return self.service.call(name, args);
         }
         let base = args["base"].as_str().unwrap_or_default();
         // Reading deeply nested code needs more room than the caller has.
         let result = std::thread::scope(|scope| {
             let reader = std::thread::Builder::new().stack_size(12 * 1024 * 1024);
-            let reader = reader.spawn_scoped(scope, || diff(&self.0, base));
+            let reader = reader.spawn_scoped(scope, || self.diff(base));
             let reader = reader.map_err(|e| e.to_string())?;
             reader
                 .join()
@@ -35,44 +40,67 @@ impl Backend for Agent {
     }
 
     fn latest(&self) -> u64 {
-        self.0.latest()
+        self.service.latest()
     }
 }
 
-fn diff(service: &Service, base: &str) -> R<J> {
-    let opts = &service.opts;
-    let mut flags = Map::from([
-        ("--base".to_owned(), base.to_owned()),
-        ("--worktree".into(), "yes".into()),
-        (
-            "--root".into(),
-            opts.root.to_str().ok_or("non-UTF8 root")?.into(),
-        ),
-    ]);
-    // Settings of the project are read in each version, like the command does.
-    let origins = opts.settings_info(&service.config);
-    for (name, path) in [
-        ("policy", &opts.policy),
-        ("forecast", &opts.forecast),
-        ("catalog", &opts.catalog),
-    ] {
-        if let Some(path) = path
-            .as_ref()
-            .filter(|_| origins[name]["origin"] == "explicit")
-        {
-            let path = path.to_str().ok_or("non-UTF8 path")?;
-            flags.insert(format!("--{name}"), path.into());
+impl Agent {
+    pub(crate) fn new(service: Arc<Service>) -> Self {
+        let root = service.opts.root.clone();
+        let folders = [git_input::top(&root).ok(), Some(root)];
+        let paths = folders.iter().flatten();
+        let paths = paths.flat_map(|folder| git_input::SETTINGS.map(|path| folder.join(path)));
+        let settings = paths.filter_map(|path| Some((path.clone(), fs::read(path).ok()?)));
+        Self {
+            settings: settings.collect(),
+            service,
         }
     }
-    let pair = input::inputs("pr", &Args(flags), None)?;
-    let result = delta::compare(&pair)?;
-    let mut answer = answer(&result, broken_rules(&pair.head, &result));
-    if let Some(path) = &pair.unused {
-        let summary = answer["summary"].as_str().unwrap_or_default();
-        let more = "is not used: the settings at the top of the repository come first.";
-        answer["summary"] = json!(format!("{summary} {path} {more}"));
+
+    fn diff(&self, base: &str) -> R<J> {
+        let service = &self.service;
+        let opts = &service.opts;
+        let mut flags = Map::from([
+            ("--base".to_owned(), base.to_owned()),
+            ("--worktree".into(), "yes".into()),
+            (
+                "--root".into(),
+                opts.root.to_str().ok_or("non-UTF8 root")?.into(),
+            ),
+        ]);
+        // Settings of the project are read in each version, like the command does.
+        let origins = opts.settings_info(&service.config);
+        for (name, path) in [
+            ("policy", &opts.policy),
+            ("forecast", &opts.forecast),
+            ("catalog", &opts.catalog),
+        ] {
+            if let Some(path) = path
+                .as_ref()
+                .filter(|_| origins[name]["origin"] == "explicit")
+            {
+                let path = path.to_str().ok_or("non-UTF8 path")?;
+                flags.insert(format!("--{name}"), path.into());
+            }
+        }
+        let pair = input::inputs("pr", &Args(flags), None)?;
+        let mut hidden = pair.unrecorded.iter();
+        if let Some(path) = hidden.find(|p| self.settings.get(*p) != fs::read(p).ok().as_ref()) {
+            let name = path.strip_prefix(&opts.root).unwrap_or(path).display();
+            return Err(format!(
+                "SETTINGS_CHANGED: {name} is not as it was when the server started, and Git does \
+                 not record it. A person must check it, then restart the server."
+            ));
+        }
+        let result = delta::compare(&pair)?;
+        let mut answer = answer(&result, broken_rules(&pair.head, &result));
+        if let Some(path) = &pair.unused {
+            let summary = answer["summary"].as_str().unwrap_or_default();
+            let more = "is not used: the settings at the top of the repository come first.";
+            answer["summary"] = json!(format!("{summary} {path} {more}"));
+        }
+        Ok(answer)
     }
-    Ok(answer)
 }
 
 /// The new failures, with the new link that breaks the rule when there is one.

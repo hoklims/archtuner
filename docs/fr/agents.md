@@ -24,7 +24,7 @@ La réponse contient un `status`, un `summary`, le chemin de chaque nouveau cycl
 archtuner pr --base main --worktree
 ```
 
-Avec `HEAD` comme base, seuls les changements non commités comptent. [Ce que veut dire chaque état](comparing.md)
+Avec `HEAD` comme base, seuls les changements non commités comptent. Quand Git n’enregistre pas les réglages de `.archtuner`, les modifier ne laisse aucune trace : `arch_diff` refuse alors de répondre jusqu’à ce qu’une personne redémarre le serveur. [Ce que veut dire chaque état](comparing.md)
 
 Rien n’oblige un agent à l’appeler. Garde [le contrôle en CI](../../README.fr.md#relire-les-pr-en-ci) pour cela.
 

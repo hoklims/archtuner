@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -338,6 +338,7 @@ fn another_repository_inside_the_project_is_left_out() {
     fs::create_dir(&inner).unwrap();
     git(&inner, &["init", "--template=", "-q"]);
     write(&inner, &[("x.ts", "import '../a';\n")]);
+    commit(&inner);
     write(root, &[("b.ts", LOOP)]);
     let v = json_of(root, &["diff", &base, "--worktree", "--json"]);
     assert_eq!(v["status"], "regression");
@@ -376,6 +377,16 @@ fn impossible_requests_are_explained() {
 
 /// Ask as a coding agent does, through the server that `mcp-config` describes.
 fn mcp(root: &Path, flags: &[&str], requests: &[(&str, Value)]) -> Vec<Value> {
+    session(root, flags, requests, |_| ())
+}
+
+/// `between` runs before each request, with the number of answers so far.
+fn session(
+    root: &Path,
+    flags: &[&str],
+    requests: &[(&str, Value)],
+    between: impl Fn(usize),
+) -> Vec<Value> {
     let dir = tempdir().unwrap();
     let mut server = Command::new(env!("CARGO_BIN_EXE_archtuner"))
         .args(["mcp", "--stdio", "--root"])
@@ -389,19 +400,23 @@ fn mcp(root: &Path, flags: &[&str], requests: &[(&str, Value)]) -> Vec<Value> {
         .spawn()
         .unwrap();
     let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut replies = Vec::new();
     for (id, (method, params)) in requests.iter().enumerate() {
+        between(id);
         let mut params = params.clone();
         params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
             "io.modelcontextprotocol/clientCapabilities":{}});
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        replies.push(reply);
     }
     drop(input);
-    let output = server.wait_with_output().unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
-    let replies = text.lines().map(|l| serde_json::from_str(l).unwrap());
-    let replies: Vec<Value> = replies.collect();
-    assert_eq!(replies.len(), requests.len(), "{replies:?}");
+    assert!(server.wait().unwrap().success());
     replies
 }
 
@@ -812,6 +827,49 @@ fn excluded_in(recorded: &str, on_disk: &str) {
     write(root, &[(&paths[1], LOOP), (&paths[2], &policy.to_string())]);
     let v = &ask_with(&root.join(on_disk), &[], "HEAD")["data"];
     assert_eq!(v["status"], "indeterminate", "{v}");
+}
+
+#[test]
+fn an_agent_cannot_change_settings_that_git_ignores() {
+    let default = include_str!("../examples/default-policy.json");
+    let mut excluding: Value = serde_json::from_str(default).unwrap();
+    excluding["exclude_paths"] = json!(["b.ts"]);
+    let excluding = excluding.to_string();
+    // Created, changed or removed while the server runs.
+    for (before, after) in [
+        (None, Some(excluding.as_str())),
+        (Some(default), Some(excluding.as_str())),
+        (Some(default), None),
+        (Some(default), Some(default)),
+    ] {
+        let files = [("a.ts", A), ("b.ts", B), (".gitignore", ".archtuner/\n")];
+        let (dir, _) = repo(&files);
+        let root = dir.path();
+        let path = root.join(".archtuner/policy.json");
+        if let Some(text) = before {
+            write(root, &[(".archtuner/policy.json", text)]);
+        }
+        let ready = json!({"name":"arch_events","arguments":{"after":0,"limit":1}});
+        let ask = json!({"name":"arch_diff","arguments":{"base":"HEAD"}});
+        let requests = [("tools/call", ready), ("tools/call", ask)];
+        let replies = session(root, &[], &requests, |answered| {
+            if answered == 1 {
+                match after {
+                    Some(text) => write(root, &[(".archtuner/policy.json", text)]),
+                    None => fs::remove_file(&path).unwrap(),
+                }
+                write(root, &[("b.ts", LOOP)]);
+            }
+        });
+        let answer = &replies[1]["result"]["structuredContent"];
+        if before == after {
+            assert_eq!(answer["data"]["status"], "regression");
+        } else {
+            let message = answer["error"]["message"].as_str().expect("an error");
+            assert!(message.starts_with("SETTINGS_CHANGED"), "{message}");
+            assert!(message.contains("restart the server"), "{message}");
+        }
+    }
 }
 
 #[test]

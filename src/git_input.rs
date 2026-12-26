@@ -201,6 +201,14 @@ pub(crate) const SETTINGS: [&str; 3] = [
     ".archtuner/catalog.json",
 ];
 
+/// The folder that holds the whole checkout.
+pub(crate) fn top(root: &Path) -> R<PathBuf> {
+    let args = ["rev-parse", "--show-toplevel"];
+    let top = output(root, &args, "expected a Git checkout with files")?;
+    let top = Path::new(top.trim_end_matches(['\r', '\n']));
+    top.canonicalize().map_err(|e| e.to_string())
+}
+
 /// The folder of `root` in its repository, such as `packages/app/`, or nothing.
 pub(crate) fn folder(root: &Path) -> R<String> {
     let failure = "expected a Git repository";
@@ -446,7 +454,7 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
         Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
     };
     let head = resolve(root, "HEAD")?;
-    let top = PathBuf::from(ask(&["rev-parse", "--show-toplevel"])?);
+    let top = top(root)?;
     let place = |name| ask(&["rev-parse", "--path-format=absolute", "--git-path", name]);
     // Without any of these keys, Git fails and there is nothing to copy.
     let own = ["config", "-z", "--get-regexp", "^(core|index)[.]"];
@@ -521,9 +529,9 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
     }
     let changed = list(&["--modified"])?;
     let new = list(&["--others", "--exclude-standard"])?;
-    // Another repository inside this one ends with `/`.
-    let new = new.split_terminator('\0').filter(|p| !p.ends_with('/'));
-    let mut new: Vec<_> = new.map(str::to_owned).collect();
+    // Another repository inside this one ends with `/`, and Git leaves it out.
+    let new = new.split_terminator('\0').map(str::to_owned);
+    let mut new: Vec<_> = new.collect();
     let changed: Vec<_> = changed.split_terminator('\0').collect();
     if own.get("core.ignorecase") == Some(&"true") && !new.is_empty() {
         let gone = changed.iter().filter(|p| !top.join(p).exists());
@@ -539,7 +547,6 @@ pub(crate) fn worktree(root: &Path) -> R<Worktree> {
     let mut update = files(&["update-index", "-z", "--add", "--remove", "--replace"]);
     feed(update.arg("--stdin"), &changed, FAILED)?;
     fs::write(&objects, &link).map_err(io)?;
-    let top = top.canonicalize().map_err(io)?;
     Ok(Worktree { repo, head, top })
 }
 

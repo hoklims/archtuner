@@ -222,7 +222,7 @@ fn run() -> R<()> {
     match cmd.as_str() {
         "mcp" => {
             args.req("--stdio")?;
-            let agent = std::sync::Arc::new(compare::Agent(service));
+            let agent = std::sync::Arc::new(compare::Agent::new(service));
             arch_protocol::serve(agent).map_err(|e| e.to_string())
         }
         "explain" => {

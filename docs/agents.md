@@ -23,7 +23,7 @@ The answer has a `status`, a `summary`, the path of each new cycle with files an
 archtuner pr --base main --worktree
 ```
 
-With `HEAD` as the base, only the changes that are not committed count. [What each status means](comparing.md)
+With `HEAD` as the base, only the changes that are not committed count. When Git does not record the settings in `.archtuner`, a change to them leaves no trace, so `arch_diff` refuses to answer until a person restarts the server. [What each status means](comparing.md)
 
 Nothing forces an agent to call it. Keep [the check in CI](../README.md#review-pull-requests-in-ci) for that.
 
