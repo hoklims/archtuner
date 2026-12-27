@@ -1,7 +1,7 @@
 //! First run and project-local defaults. Never invoke a compiler or write into the source tree on scan.
 use crate::cli::{Args, note_unused, output, print};
 use arch_engine::{
-    J, R,
+    J, R, boundaries,
     evaluate::EvaluationContext,
     hash,
     model::{B, Config, Graph, site, type_only},
@@ -168,7 +168,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
     if max > 100 {
         return Err("--max-drift expects an integer from 0 to 100".into());
     }
-    let (raw, report) = capture(&args, max, now(), None)?;
+    let (raw, report) = capture(&args, max, now(), None, "")?;
     note_unused(&args.options()?.config()?, &raw);
     if let Some(out) = args.path("--out") {
         fs::create_dir_all(
@@ -234,6 +234,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
         } else {
             println!("Map only. Scan a smaller directory to compute drift.")
         }
+        forbidden_links(&report["forbidden_links"]);
         println!(
             "Advisory · {} unresolved imports · imports complete: {} · observed graph only",
             report["unresolved_imports"], report["imports_complete"]
@@ -355,10 +356,42 @@ pub(super) fn scan_id(graph: &J, coverage: &J, summary: &J) -> String {
     hash("scan", &(graph, coverage, summary))
 }
 
+/// The rules that this project breaks and those that protect nothing.
+fn forbidden_links(v: &J) {
+    let text = |v: &J| v.as_str().unwrap_or_default().escape_debug().to_string();
+    if let Some(total) = v["total"].as_u64() {
+        println!("Forbidden links: {total}");
+    }
+    for link in v["links"].as_array().into_iter().flatten().take(5) {
+        println!(
+            "  {}:{} → {}   {}: {}",
+            text(&link["file"]),
+            link["line"],
+            text(&link["to"]),
+            text(&link["rule"]),
+            text(&link["reason"])
+        );
+    }
+    for rule in v["without_effect"].as_array().into_iter().flatten() {
+        println!(
+            "Warning: {}",
+            boundaries::warning(rule, |s| s.escape_debug().to_string())
+        );
+    }
+}
+
 /// `excludes` replaces the exclusions of the policy, to read two revisions alike.
-pub(super) fn capture(args: &Args, max: usize, at: u64, excludes: Option<&[String]>) -> R<(J, J)> {
+/// The paths of the policy start at `folder`, empty or with a final slash.
+pub(super) fn capture(
+    args: &Args,
+    max: usize,
+    at: u64,
+    excludes: Option<&[String]>,
+    folder: &str,
+) -> R<(J, J)> {
     let opts = args.options()?;
-    let cfg = opts.config()?;
+    let mut cfg = opts.config()?;
+    cfg.p.start_at(folder);
     let excludes = excludes.unwrap_or(&cfg.p.exclude_paths);
     let raw = if args.0.contains_key("--portable") {
         arch_capture::portable::capture_with_excludes(&opts.root, excludes)
@@ -439,9 +472,22 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
                 .collect(),
         );
     }
+    let rules = &cfg.p.forbid_links;
+    if !rules.is_empty() {
+        summary["forbidden_links"] = boundaries::summary(rules, &raw["graph"]);
+    }
+    let forbidden = &summary["forbidden_links"];
+    let broken = forbidden["total"].as_u64().is_some_and(|n| n > 0);
+    let useless = forbidden["without_effect"].as_array();
+    let useless = useless.is_some_and(|list| !list.is_empty());
+    const FORBIDDEN: &str = "a link that forbid_links does not allow";
     // Transitive impact traverses the reverse graph once for every node.
     if g.nodes.len().saturating_mul(g.nodes.len() + g.edges.len()) > 30_000_000 {
         summary["reason"] = json!("graph too large for full scoring");
+        if broken {
+            summary["check_status"] = json!("fail");
+            summary["reason"] = json!(FORBIDDEN);
+        }
         return Ok(summary);
     }
     let eval = EvaluationContext {
@@ -482,10 +528,17 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
     // Keep a certain violation visible even if other evidence is missing.
     let (status, reason) = if summary["score"]["hard"] == "fail" {
         ("fail", Some("failed or unknown hard rule"))
+    } else if broken {
+        ("fail", Some(FORBIDDEN))
     } else if strict && eval.low > (max * 100) as i128 * B {
         ("fail", Some("drift exceeds threshold"))
     } else if summary["score"]["hard"] != "pass" {
         ("indeterminate", Some("failed or unknown hard rule"))
+    } else if useless {
+        (
+            "indeterminate",
+            Some("a rule of forbid_links has no effect"),
+        )
     } else if summary["score"]["coverage_bp"].as_u64().unwrap_or(0)
         < u64::from(cfg.p.min_coverage_bp)
     {
@@ -509,4 +562,33 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
     summary["reason"] = json!(reason);
     summary["check_passed"] = json!(reason.is_none());
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arch_engine::model::Boundary;
+
+    #[test]
+    fn a_graph_too_large_for_a_score_still_shows_its_forbidden_links() {
+        let module = |i: usize| json!({"id":format!("m{i}"),"path":format!("src/{i}.ts")});
+        let modules: Vec<_> = (0..6000).map(module).collect();
+        let edge = json!({"from":"m1","to":"m2","weight":1,"evidence":[{"line":4}]});
+        let raw = json!({"graph":{"modules":modules,"edges":[edge]},"coverage":{},"files":{}});
+        let mut cfg = Config::load(None, None, None).unwrap();
+        let status = |cfg: &Config| {
+            let v = summarize(&raw, cfg, 100, false, 1).unwrap();
+            assert_eq!(v["score"], J::Null);
+            (v["check_status"].clone(), v["reason"].clone())
+        };
+        assert_eq!(status(&cfg).0, "indeterminate");
+        cfg.p.forbid_links = vec![Boundary {
+            from: "src/1.ts".into(),
+            to: "src/2.ts".into(),
+            reason: "apart".into(),
+        }];
+        let (status, reason) = status(&cfg);
+        assert_eq!(status, "fail");
+        assert_eq!(reason, "a link that forbid_links does not allow");
+    }
 }

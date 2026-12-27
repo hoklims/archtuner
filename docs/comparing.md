@@ -24,7 +24,7 @@ archtuner pr --base "$BASE_SHA" --head "$HEAD_SHA" --policy "$POLICY_PATH" --mar
 
 By default both commands exit 0 for a successfully generated report. With `--fail-on-regression`, both `regression` and `indeterminate` exit 1 after the report is written. With the portable profile, a change to a source other than TypeScript or JavaScript is `indeterminate` unless a regression is found, so this option blocks most pull requests in those languages. To fail only on regressions, test `status` in `comparison.json`, as in the [README example](../README.md#review-pull-requests-in-ci). Invalid input also exits nonzero. Read `status` in the JSON to distinguish a completed review from a command error.
 
-- **regression** · A new or expanded cyclic component, a new internal dependency closing another cycle, or a newly failing hard rule under equivalent settings. The score alone never triggers this status.
+- **regression** · A new or expanded cyclic component, a new internal dependency closing another cycle, a new link that the project [forbids](checks.md#keeping-two-parts-apart), or a newly failing hard rule under equivalent settings. The score alone never triggers this status.
 - **indeterminate** · An incompatible profile, changed settings, incomplete evidence or an unknown hard rule prevents a conclusion. A newly visible cycle whose added link was previously obscured is flagged for review. With the portable profile, this applies only when an unresolved import of the same file disappeared, so an external package that is still imported does not hide a new cycle. In TypeScript and JavaScript, neither does a declared package that is no longer imported. Missing dependencies are kept uncertain when coverage deteriorates.
 - **clear** · No new structural regression was observed. It means no new cycle, not a confirmed fix: existing cycles can remain, and one that vanished from a portable capture stays in `cycles.uncertain`. Identical analyzed inputs can be clear even when the score is withheld. Check how many changed paths are in the module graph, especially on mixed projects.
 
@@ -40,8 +40,12 @@ ArchTuner cannot resolve every import, for example `import(name)` or an alias se
 | `language_without_open_imports` | The change touches another language or `go.mod`. |
 | `hard_rule_not_decided` | A hard rule of the policy cannot be decided. |
 | `open_imports_not_listed` | A scan does not list these imports, or has more than 1,000. |
+| `forbidden_link_newly_visible` | A link that the project forbids is new, or was already there and could not be seen. `to` and `rule` give it. |
+| `rule_removed` | The change removes `rule` or edits its paths. `detail` is the reason that it gave. |
+| `rule_without_effect` | With this change, no file matches a part of `rule`, so it protects nothing. |
+| `unread_file_in_rule` | A changed file that is not read, such as a `.vue` file, could break `rule`. |
 
-Declared packages, Node.js modules, styles and images give no doubt, nor does a change to a data file such as `.yml` or `.sql`. Some changes stay invisible:
+The last four come from [your own rules](checks.md#keeping-two-parts-apart), in any language. Declared packages, Node.js modules, styles and images give no doubt, nor does a change to a data file such as `.yml` or `.sql`. Some changes stay invisible:
 
 - Saved scans do not record files that the capture leaves out, such as `.vue` files and generated folders. Compare commits to see them.
 - Files that are not read, such as two `.vue` files, can form a cycle among themselves. Without an unresolved import in the files that are read, changing them gives no doubt.
@@ -59,4 +63,4 @@ When files classified as additions after rename matching expand a cycle, the rep
 
 Choose `--json` or `--markdown` for standard output. `--out NEW_DIR` writes `comparison.json`, `summary.md` and an interactive `architecture.html`. The JSON compares strongly connected components on the full graph and supplies a cycle path beginning at an added dependency with head file and line numbers. Removed evidence uses the base paths. Git similarity detection handles renames. The map uses each revision's own IDs. Two saved 0.4 scan directories can be compared without Git. Their file digests permit unique exact-content rename matching. Regenerate incompatible or incomplete exports. The fingerprints detect mixed files, not malicious replacements.
 
-Each revision reads its own committed `.archtuner` settings: those at the top of the repository, or else those of the folder given with `--root`. Supply `--policy`, `--forecast` or `--catalog` to apply the same external input to both revisions. `--portable` selects the advisory portable profile on both sides. A score delta is expressed in basis points using the upper bounds. The report explains why a delta is unavailable if the profiles, builds, settings or coverage do not allow it.
+Each revision reads its own committed `.archtuner` settings: those at the top of the repository, or else those of the folder given with `--root`, whose paths then start at that folder. Supply `--policy`, `--forecast` or `--catalog` to apply the same external input to both revisions. `--portable` selects the advisory portable profile on both sides. A score delta is expressed in basis points using the upper bounds. The report explains why a delta is unavailable if the profiles, builds, settings or coverage do not allow it.

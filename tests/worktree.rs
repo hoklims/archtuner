@@ -499,7 +499,10 @@ fn an_agent_is_told_why_there_is_a_doubt() {
     write(root, &[("c.ts", &many)]);
     let v = ask(root, "HEAD");
     assert_eq!(v["doubts"].as_array().unwrap().len(), 10);
-    assert_eq!(v["omitted"], json!({"cycles":0,"doubts":4}));
+    assert_eq!(
+        v["omitted"],
+        json!({"cycles":0,"broken_rules":0,"doubts":4})
+    );
     // Another language has no list of doubts, and still says why.
     let manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
     let (dir, _) = repo(&[
@@ -731,6 +734,101 @@ fn an_agent_is_told_which_link_breaks_a_rule() {
     assert_ne!(v["broken_rules"][0]["file"], "a.ts");
 }
 
+#[test]
+fn an_agent_is_told_which_link_the_project_forbids() {
+    let policy = |to: &str| {
+        let text = include_str!("../examples/default-policy.json");
+        let mut policy: Value = serde_json::from_str(text).unwrap();
+        policy["forbid_links"] =
+            json!([{"from":"ui","to":to,"reason":"Screens go through the services."}]);
+        policy.to_string()
+    };
+    let own = ".archtuner/policy.json";
+    let files = [("ui/a.ts", B), ("data/b.ts", B), ("services/c.ts", B)];
+    let (dir, _) = repo(&files);
+    let root = dir.path();
+    write(root, &[(own, &policy("data"))]);
+    commit(root);
+    write(
+        root,
+        &[("ui/a.ts", "export const b = 1;\nimport '../data/b';\n")],
+    );
+    let v = ask(root, "HEAD");
+    assert_eq!(v["status"], "regression");
+    let broken = json!({"id":"ui → data","reason":"Screens go through the services.",
+        "file":"ui/a.ts","line":2,"to":"data/b.ts"});
+    assert_eq!(v["broken_rules"], json!([broken]));
+    assert_eq!(
+        v["summary"],
+        "It breaks the rule ui → data (Screens go through the services.) with the link \
+         ui/a.ts:2 → data/b.ts. Correct it, then ask again."
+    );
+    // The agent goes through the service.
+    write(root, &[("ui/a.ts", "import '../services/c';\n")]);
+    let v = ask(root, "HEAD");
+    assert_eq!(v["status"], "clear");
+    let summary = v["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("No new dependency cycle or forbidden link"),
+        "{summary}"
+    );
+    // Many links: the first ones, and how many are left out.
+    for i in 0..12 {
+        write(root, &[(&format!("ui/n{i}.ts"), "import '../data/b';\n")]);
+    }
+    let v = ask(root, "HEAD");
+    assert_eq!(v["broken_rules"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        v["omitted"],
+        json!({"cycles":0,"broken_rules":2,"doubts":0})
+    );
+    let summary = v["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("See broken_rules for 11 more."),
+        "{summary}"
+    );
+    commit(root);
+    // The agent changes the rule: it is told why this is not an approval.
+    write(root, &[(own, &policy("dta"))]);
+    let v = ask(root, "HEAD");
+    assert_eq!(v["status"], "indeterminate");
+    let messages = v["doubts"].as_array().unwrap().iter();
+    let messages: Vec<_> = messages.map(|d| d["message"].as_str().unwrap()).collect();
+    let told = [
+        "ui → data · This change removes or edits this rule",
+        "ui → dta · This rule protects nothing",
+        "different policies",
+    ];
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    let mut pairs = messages.iter().zip(told);
+    assert!(pairs.all(|(m, part)| m.contains(part)), "{messages:?}");
+    // Afterwards, a clear answer still warns about it.
+    commit(root);
+    write(root, &[("services/c.ts", "export const c = 2;\n")]);
+    let v = ask(root, "HEAD");
+    assert_eq!(
+        (v["status"].as_str(), &v["doubts"]),
+        (Some("clear"), &json!([]))
+    );
+    let summary = v["summary"].as_str().unwrap();
+    assert!(
+        summary.ends_with("dta matches no file that ArchTuner reads."),
+        "{summary}"
+    );
+    // Other settings are a doubt, and say nothing more once there is a fault.
+    let (dir, _) = repo(&[("a.ts", A), ("b.ts", B)]);
+    let default = include_str!("../examples/default-policy.json");
+    write(
+        dir.path(),
+        &[(own, &default.replace("720", "721")), ("b.ts", LOOP)],
+    );
+    let v = ask(dir.path(), "HEAD");
+    assert_eq!(
+        (v["status"].as_str(), &v["doubts"]),
+        (Some("regression"), &json!([]))
+    );
+}
+
 /// The same question about a folder of the repository, before then after a commit.
 #[track_caller]
 fn ask_in_folder(root: &Path, folder: &str) -> Value {
@@ -762,7 +860,7 @@ fn a_folder_with_its_own_settings_cannot_hide_a_change() {
     write(root, &[files[1]]);
     commit(root);
     let mut policy_text: Value = serde_json::from_str(default).unwrap();
-    policy_text["exclude_paths"] = json!(["pkg/b.ts"]);
+    policy_text["exclude_paths"] = json!(["b.ts"]);
     write(root, &[looped, (own, &policy_text.to_string())]);
     let v = ask_in_folder(root, "pkg");
     assert_eq!(v["status"], "indeterminate");
@@ -823,7 +921,7 @@ fn excluded_in(recorded: &str, on_disk: &str) {
         fs::rename(root.join("other"), root.join(on_disk)).unwrap();
     }
     let mut policy: Value = serde_json::from_str(default).unwrap();
-    policy["exclude_paths"] = json!([paths[1]]);
+    policy["exclude_paths"] = json!(["b.ts"]);
     write(root, &[(&paths[1], LOOP), (&paths[2], &policy.to_string())]);
     let v = &ask_with(&root.join(on_disk), &[], "HEAD")["data"];
     assert_eq!(v["status"], "indeterminate", "{v}");

@@ -14,11 +14,11 @@ La première commande crée trois fichiers de configuration sous `.archtuner` sa
 
 ## Vérifier un changement avant que tu le relises
 
-`arch_diff` dit à l’agent si son travail en cours ferme un cycle de dépendances ou enfreint une règle obligatoire, fichiers non commités compris. Ajoute ceci aux règles de ton projet :
+`arch_diff` dit à l’agent si son travail en cours ferme un cycle de dépendances ou enfreint une règle du projet, comme [un lien que tu interdis](checks.md#séparer-deux-parties-du-projet), fichiers non commités compris. Ajoute ceci aux règles de ton projet :
 
 > Avant de rendre un changement, appelle arch_diff avec le commit ou la branche d’où le travail est parti. Sur `regression`, corrige le lien indiqué, puis redemande. `indeterminate` est un doute, pas un accord : lis ses raisons et signale-les.
 
-La réponse contient un `status`, un `summary`, le chemin de chaque nouveau cycle avec fichiers et lignes, et les raisons de chaque doute. L’outil lit tout le dépôt Git, n’y écrit rien et n’exécute aucun code du projet. Tu obtiens la même réponse avec
+La réponse contient un `status`, un `summary`, le chemin de chaque nouveau cycle avec fichiers et lignes, les règles enfreintes avec le lien et ta raison, et les raisons de chaque doute. L’outil lit tout le dépôt Git, n’y écrit rien et n’exécute aucun code du projet. Tu obtiens la même réponse avec
 
 ```sh
 archtuner pr --base main --worktree

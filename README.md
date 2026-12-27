@@ -84,13 +84,14 @@ Then pick what you need:
 | Compare any two commits | `archtuner diff v1.0.0 HEAD` |
 | Review a GitHub pull request | `archtuner pr 42 --repo owner/repo` |
 | Fail when drift exceeds a budget | `archtuner check . --max-drift 50` |
+| Forbid a part of the project to use another one | One line in `.archtuner/policy.json`, [as explained here](docs/checks.md#keeping-two-parts-apart) |
 | Rank possible refactorings | `archtuner optimize --root . --state ../state --out ../plan` |
 
 **Drift** combines three measurements into a score from 0 to 100: modules in cycles, how far a change can spread, and the largest number of outgoing dependencies. Compare it with your own baseline rather than with another project. [How it is computed](docs/checks.md#tuning-the-policy)
 
 ## Review pull requests in CI
 
-This GitHub Actions job writes a review to the job summary and fails only on a structural regression, such as a new cycle:
+This GitHub Actions job writes a review to the job summary and fails only on a structural regression, such as a new cycle or a link that you [forbid](docs/checks.md#keeping-two-parts-apart):
 
 ```yaml
 name: Architecture
@@ -130,7 +131,7 @@ Use `--portable` for a mixed repository that has a root `Cargo.toml`.
 
 ## Work with a coding agent
 
-An agent can check its own change before you read it: does it close a cycle, and where? ArchTuner includes a local MCP server with ten tools. Print the configuration for your client, review it, then merge it into your settings:
+An agent can check its own change before you read it: does it close a cycle or cross a boundary that you set, and where? ArchTuner includes a local MCP server with ten tools. Print the configuration for your client, review it, then merge it into your settings:
 
 ```sh
 archtuner mcp-config . --client claude   # or codex, cursor, vscode
@@ -149,7 +150,7 @@ The agent can then call `arch_diff` on its work in progress, read the graph and 
 
 | Guide | What you will find |
 |---|---|
-| [Scans, checks and policy](docs/checks.md) | Outputs, exit codes, drift and thresholds |
+| [Scans, checks and policy](docs/checks.md) | Outputs, exit codes, drift, thresholds and forbidden links |
 | [Comparing commits and pull requests](docs/comparing.md) | Verdicts, renames, limits and trusted CI |
 | [Planning a refactoring](docs/planning.md) | Recommendations, and checking a result against its forecast |
 | [Coding agents](docs/agents.md) | MCP setup, events and test runners |

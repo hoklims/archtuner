@@ -24,7 +24,8 @@ pub(super) struct Scan {
 }
 
 impl Scan {
-    /// `excludes` imposes the perimeter of the other side.
+    /// `excludes` imposes the perimeter of the other side. The paths of a policy in
+    /// `args` start at `start`.
     fn revision(
         materialized: &Materialized,
         sha: Option<String>,
@@ -32,6 +33,7 @@ impl Scan {
         args: &Args,
         time: u64,
         excludes: Option<&[String]>,
+        start: &str,
     ) -> R<Self> {
         let root = materialized
             .dir
@@ -44,8 +46,11 @@ impl Scan {
             root.to_str().ok_or("non-UTF8 temporary path")?.to_owned(),
         );
         quickstart::settings(&root, false, &mut flags)?;
+        // The policy that the folder keeps names its own files.
+        let given = flags.0.contains_key("--policy");
+        let start = spelled(&root, if given { start } else { folder });
         quickstart::settings(&root.join(folder), false, &mut flags)?;
-        let (mut raw, mut summary) = quickstart::capture(&flags, 100, time, excludes)
+        let (mut raw, mut summary) = quickstart::capture(&flags, 100, time, excludes, &start)
             .map_err(|e| format!("{}: {e}", sha.as_ref().map_or("working tree", |s| &s[..12])))?;
         if excludes.is_none() {
             note_unused(&flags.options()?.config()?, &raw);
@@ -172,21 +177,35 @@ pub(super) struct Pair {
     pub(super) unrecorded: Vec<PathBuf>,
 }
 
+/// A folder as this version writes it. The disk can ignore the case.
+fn spelled(top: &Path, folder: &str) -> String {
+    let real = top.join(folder).canonicalize().ok();
+    let real = real.as_ref().and_then(|p| p.strip_prefix(top).ok());
+    let names = real.into_iter().flat_map(Path::components);
+    let names: Option<Vec<_>> = names.map(|name| name.as_os_str().to_str()).collect();
+    match names {
+        Some(names) if !names.is_empty() => names.join("/") + "/",
+        _ => folder.to_owned(),
+    }
+}
+
 /// Add the settings on the disk that neither version records, because Git ignores
 /// them. They apply to both. When a version records some, each one reads its own.
 /// Those at the top of the repository come before those of the folder.
 ///
-/// Also give the places where Git would show no change of the settings.
+/// Also give the places where Git would show no change of the settings, and the
+/// folder where the paths of the policy start.
 fn unrecorded(
     folders: [(&Path, &str); 2],
     versions: [&Materialized; 2],
     args: &Args,
-) -> R<(Args, Vec<PathBuf>)> {
+) -> R<(Args, Vec<PathBuf>, String)> {
     let keys = ["--policy", "--forecast", "--catalog"].into_iter();
     let mut open: Vec<_> = keys.zip(git_input::SETTINGS).collect();
     open.retain(|(key, _)| !args.0.contains_key(*key));
     let mut all = Args(args.0.clone());
     let mut places = Vec::new();
+    let mut start = "";
     for (place, folder) in folders {
         let mut here = Args(args.0.clone());
         quickstart::settings(place, false, &mut here)?;
@@ -197,10 +216,13 @@ fn unrecorded(
             }
             places.push(place.join(path));
             let found = here.0.remove(*key);
+            if found.is_some() && *key == "--policy" {
+                start = folder;
+            }
             found.map(|v| all.0.insert((*key).into(), v)).is_none()
         });
     }
-    Ok((all, places))
+    Ok((all, places, start.to_owned()))
 }
 
 /// The folder of `--root` when its settings give way to others at the top.
@@ -275,9 +297,10 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
     let after = git_input::materialize(repo, head.as_deref(), &folder)?;
     let mut unused = None;
     let mut outside = Vec::new();
+    let mut start = String::new();
     if let Some(copy) = &copy {
         let folders = [(copy.top.as_path(), ""), (root.as_path(), folder.as_str())];
-        (settings, outside) = unrecorded(folders, [&before, &after], args)?;
+        (settings, outside, start) = unrecorded(folders, [&before, &after], args)?;
         for (_, path) in settings.0.iter().filter(|(k, _)| !args.0.contains_key(*k)) {
             eprintln!("note: Git does not record {path}, which applies to both versions");
         }
@@ -290,7 +313,7 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
     let time = now();
     // The head decides what is excluded. Reading the base with other limits
     // would turn an excluded area into added or removed modules.
-    let head = Scan::revision(&after, head, &folder, args, time, None)?;
+    let head = Scan::revision(&after, head, &folder, args, time, None, &start)?;
     let excludes = head.excludes();
     let base = match Scan::revision(
         &before,
@@ -299,11 +322,12 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         args,
         time,
         Some(&excludes),
+        &start,
     ) {
         // Everything the base had is excluded now. Its own limits make a report
         // possible, and the comparison says that the two sides differ.
         Err(e) if !excludes.is_empty() && e.contains("PORTABLE_NO_SUPPORTED_SOURCE") => {
-            Scan::revision(&before, Some(base), &folder, args, time, None)?
+            Scan::revision(&before, Some(base), &folder, args, time, None, &start)?
         }
         other => other?,
     };

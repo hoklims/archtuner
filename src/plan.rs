@@ -877,6 +877,50 @@ impl Problem for Domain<'_> {
         Ok(())
     }
 }
+/// Never advise a link that the project forbids, or a merge of the two parts.
+fn respect_rules(
+    c: &Config,
+    raw: &J,
+    ops: &mut Vec<Action>,
+    projections: &mut shared::Projections,
+) {
+    let rules = &c.p.forbid_links;
+    if rules.is_empty() {
+        return;
+    }
+    let mut files = Map::new();
+    for m in raw["graph"]["modules"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(path)) = (m["id"].as_str(), m["path"].as_str()) {
+            files.insert(id.to_owned(), path.to_owned());
+        }
+    }
+    // A step written by hand can use a module that another one creates.
+    for (id, file) in ops.iter().flat_map(|a| &a.create) {
+        files.entry(id.clone()).or_insert_with(|| file.clone());
+    }
+    ops.retain(|a| {
+        let file = |id: &String| a.create.get(id).or_else(|| files.get(id));
+        let forbidden = |from: &String, to: &String| {
+            let ends = file(from).zip(file(to));
+            ends.is_some_and(|(from, to)| rules.iter().any(|r| r.forbids(from, to)))
+        };
+        // A merge would hide the link between the two parts, not remove it.
+        let merged = a
+            .retire
+            .iter()
+            .flat_map(|r| a.targets.iter().map(move |t| (r, t)));
+        let broken = a.add_edges.iter().any(|(from, to)| forbidden(from, to))
+            || a.kind == "merge_modules" && { merged }
+                .any(|(r, t)| forbidden(r, t) || forbidden(t, r));
+        if broken {
+            projections.details.remove(&a.id);
+            projections
+                .excluded
+                .push(json!({"id":a.id,"subject":a.subject,"reason":"forbidden_link"}));
+        }
+        !broken
+    });
+}
 pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: bool) -> R<J> {
     let base = Graph::from_snapshot(raw)?;
     let ctx = EvaluationContext {
@@ -913,6 +957,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             .as_u64()
             .unwrap_or(0) as usize,
     );
+    respect_rules(c, raw, &mut ops, &mut projections);
     ops.retain(|a| {
         if a.method_edges.is_empty() {
             return true;

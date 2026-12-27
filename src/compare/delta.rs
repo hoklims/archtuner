@@ -1,8 +1,8 @@
 use super::input::{Pair, Scan};
 use arch_capture::portable;
 use arch_engine::{
-    J, R,
-    model::{site, type_only},
+    J, R, boundaries,
+    model::{Boundary, site, type_only},
 };
 use serde_json::json;
 use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
@@ -21,11 +21,14 @@ struct View {
     /// Imports that can lead anywhere, by file and identity, without following
     /// renames. Absent when the scan does not list them all.
     open: Option<Map<(String, String), Vec<J>>>,
+    /// The links that break each rule, where the files are on this side.
+    forbidden: Set<(usize, Edge)>,
+    rules: boundaries::Reading,
 }
 
 impl View {
     // Compare paths, not extractor IDs. Normalize old paths to the new side once.
-    fn new(scan: &Scan, renames: &Map<&str, &str>) -> R<Self> {
+    fn new(scan: &Scan, renames: &Map<&str, &str>, rules: &[Boundary]) -> R<Self> {
         let rename = |p: &str| renames.get(p).copied().unwrap_or(p).to_owned();
         let raw = &scan.graph;
         let groups = arch_visual::cyclic_components(raw)?;
@@ -97,7 +100,12 @@ impl View {
             }
             _ => None,
         };
+        let rules = boundaries::read(rules, raw);
+        let broken = rules.links.keys();
+        let forbidden = broken.map(|(rule, from, to)| (*rule, (rename(from), rename(to))));
         Ok(Self {
+            forbidden: forbidden.collect(),
+            rules,
             open,
             groups,
             component,
@@ -234,6 +242,56 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
     out
 }
 
+/// Why a rule of `forbid_links` could be broken without a link that shows it.
+fn rule_doubts<'a>(
+    pair: &Pair,
+    rules: &[Boundary],
+    newly_visible: &[J],
+    lost: impl Iterator<Item = &'a J>,
+) -> Vec<J> {
+    let mut out = Vec::new();
+    for link in newly_visible {
+        let mut doubt = link.clone();
+        doubt["reason"] = json!("forbidden_link_newly_visible");
+        out.push(doubt);
+    }
+    let kept = |old: &Boundary| {
+        rules
+            .iter()
+            .any(|r| (&r.from, &r.to) == (&old.from, &old.to))
+    };
+    let before = boundaries::recorded(&pair.base.summary);
+    for rule in before.iter().filter(|old| !kept(old)) {
+        out.push(
+            json!({"reason":"rule_removed","file":null,"line":null,"rule":rule.name(),
+            "detail":rule.reason}),
+        );
+    }
+    for rule in lost {
+        out.push(
+            json!({"reason":"rule_without_effect","file":null,"line":null,
+            "rule":rule["rule"],"empty":rule["empty"]}),
+        );
+    }
+    if pair.head.summary["profile"] != "portable-static-v1" {
+        return out;
+    }
+    let tests = pair.head.coverage["test_files"].as_array();
+    let tests: Set<_> = tests.into_iter().flatten().filter_map(J::as_str).collect();
+    for (status, _, path) in &pair.files {
+        let unread = pair.head.graph["fileModules"].get(path).is_none()
+            && portable::script(path) == Some(true)
+            && !tests.contains(path.as_str());
+        let rule = rules.iter().find(|r| r.watches(path));
+        if let Some(rule) = rule.filter(|_| unread && status != "D") {
+            out.push(
+                json!({"reason":"unread_file_in_rule","file":path,"line":null,"rule":rule.name()}),
+            );
+        }
+    }
+    out
+}
+
 fn edge_json((from, to): &Edge, line: u64) -> J {
     json!({"from":from,"to":to,"file":from,"line":line})
 }
@@ -299,8 +357,10 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .iter()
         .filter_map(|(_, old, new)| old.as_deref().map(|p| (p, new.as_str())))
         .collect();
-    let before = View::new(a, &renames)?;
-    let after = View::new(b, &Map::new())?;
+    // Those of the head judge both sides. Other settings before are a doubt.
+    let bans = boundaries::recorded(&b.summary);
+    let before = View::new(a, &renames, &bans)?;
+    let after = View::new(b, &Map::new(), &bans)?;
     // Keep evidence in its own revision's coordinate system.
     let original: Map<_, _> = renames.iter().map(|(old, new)| (*new, *old)).collect();
     let old_name = |path: &String| {
@@ -438,6 +498,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .map(|(_, _, path)| path)
         .collect();
     let mut obscured_edges = Vec::new();
+    let mut obscured = Set::new();
     let mut revealed = Set::new();
     let mut new_internal = Set::new();
     for &edge @ (from, to) in &new_edges {
@@ -454,6 +515,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
                 && !before.edges.contains_key(edge)
             {
                 obscured_edges.push(edge_json(edge, after.edges[edge]));
+                obscured.insert(edge);
             }
             if let Some(i) = group {
                 revealed.insert(*i);
@@ -529,14 +591,40 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     } else {
         Vec::new()
     };
+    // A link that was already forbidden is not the work of this change.
+    let mut forbidden = Vec::new();
+    let mut newly_visible = Vec::new();
+    for (rule, edge) in after.forbidden.difference(&before.forbidden) {
+        let mut link = edge_json(edge, after.edges[edge]);
+        link["rule"] = json!(bans[*rule].name());
+        link["reason"] = json!(bans[*rule].reason);
+        if same_profile && !obscured.contains(edge) {
+            forbidden.push(link);
+        } else {
+            newly_visible.push(link);
+        }
+    }
     let regression = same_profile
-        && (!added.is_empty() || !grown.is_empty() || !changed.is_empty() || !new_rules.is_empty());
+        && (!added.is_empty()
+            || !grown.is_empty()
+            || !changed.is_empty()
+            || !new_rules.is_empty()
+            || !forbidden.is_empty());
     let unchanged_inputs =
         same_settings && left["source_id"] == right["source_id"] && left["score"] == right["score"];
     let mut doubts = if local {
         doubts(pair, &before, &after)
     } else {
         Vec::new()
+    };
+    let same_policy = left["policy_id"] == right["policy_id"];
+    let useless = boundaries::without_effect(&bans, &after.rules);
+    let unsure = {
+        // An old mistake in a rule is reported without a doubt about this change.
+        let useful = &after.rules.useful;
+        let lost = (0..bans.len()).filter(|&i| !useful[i]).zip(&useless);
+        let lost = lost.filter(|(i, _)| before.rules.useful[*i] || !same_policy);
+        rule_doubts(pair, &bans, &newly_visible, lost.map(|(_, rule)| rule))
     };
     let open = if local {
         if unchanged_inputs {
@@ -558,6 +646,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     let status = if regression {
         "regression"
     } else if open
+        || !unsure.is_empty()
         || !newly_observed.is_empty()
         || right["score"]["hard"] == "unknown"
         || right["score"].is_null()
@@ -566,6 +655,17 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     } else {
         "clear"
     };
+    // A file that is not read already has its doubt.
+    let known: Set<_> = doubts.iter().map(|d| d["file"].to_string()).collect();
+    let twice =
+        |d: &J| d["reason"] == "unread_file_in_rule" && known.contains(&d["file"].to_string());
+    let (last, mut first): (Vec<_>, Vec<_>) = unsure
+        .into_iter()
+        .filter(|d| !twice(d))
+        .partition(|d| d["reason"] == "unread_file_in_rule");
+    first.append(&mut doubts);
+    first.extend(last);
+    let doubts = first;
     let base_evidence = witnesses(&before, &lost_edges, old_name);
     let head_evidence = witnesses(&after, &new_edges, String::clone);
     let evidence: Vec<_> = head_evidence
@@ -573,7 +673,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .filter(|w| same_profile && w["changed_edge"] == true)
         .map(|w| &w["path"])
         .collect();
-    Ok(json!({
+    let mut result = json!({
         "version":1,"status":status,"advisory":true,"pull_request":pair.pull,"unchanged_inputs":unchanged_inputs,
         "base":a.metadata(),"head":b.metadata(),"files":files,
         "score":{"comparable":comparable,"delta_bp":delta,"reasons":warnings},
@@ -585,5 +685,11 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         "imports":{"added":issues,"no_longer_reported":restored},
         "qualified_paths":{"added":paths,"no_longer_reported":resolved_paths},
         "new_rule_failures":new_rules,"doubts":doubts
-    }))
+    });
+    if !bans.is_empty() {
+        result["forbidden_links"] = json!({"added":forbidden,"newly_visible":newly_visible,
+            "existing":after.forbidden.intersection(&before.forbidden).count(),
+            "without_effect":useless});
+    }
+    Ok(result)
 }

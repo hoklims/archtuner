@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod boundaries;
 pub mod evaluate;
 pub mod forecast;
 pub mod model;

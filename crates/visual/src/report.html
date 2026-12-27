@@ -239,6 +239,7 @@ function reviewSummary(r){
     'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués'};
   add(panel,'p',r.score.comparable?'Dérive · '+drift(r.base)+' → '+drift(r.head):
     'Dérive non comparée · '+r.score.reasons.map(x=>reasons[x]||x).join(', ')+'.');
+  const useless=d=>d.rule+' · Cette règle ne protège rien : '+(d.empty.length?'aucun fichier lu pour '+d.empty.join(' ni pour '):'ses deux parties sont les mêmes fichiers')+'.';
   const doubt=d=>{
     const at=p=>p.line?p.file+':'+p.line:p.file;
     return {open_import_changed:()=>at(d)+' · Import non résolu ajouté, déplacé ou modifié. Il pourrait fermer un cycle.',
@@ -246,6 +247,10 @@ function reviewSummary(r){
       unread_file_changed:()=>at(d)+' · Fichier modifié mais non lu. L’import '+at(d.open)+' pourrait y mener.',
       language_without_open_imports:()=>at(d)+' · Les imports non résolus ne sont suivis qu’en TypeScript et JavaScript.',
       hard_rule_not_decided:()=>d.detail+' · Cette règle obligatoire n’a pas pu être vérifiée.',
+      forbidden_link_newly_visible:()=>at(d)+' → '+d.to+' · Lien interdit par la règle '+d.rule+'. Il est nouveau, ou existait sans pouvoir être vu.',
+      rule_removed:()=>d.rule+' · Ce changement retire ou modifie cette règle : '+d.detail,
+      rule_without_effect:()=>useless(d),
+      unread_file_in_rule:()=>at(d)+' · Fichier modifié mais non lu. Il pourrait enfreindre la règle '+d.rule+'.',
       open_imports_not_listed:()=>'Une capture ne liste pas tous ses imports non résolus.'}[d.reason]?.()||d.reason
   };
   const doubts=r.doubts||[];
@@ -255,6 +260,13 @@ function reviewSummary(r){
   for(const edge of (r.edges.newly_observed||[]).slice(0,4))
     add(panel,'p','Lien potentiellement antérieur · '+edge.file+':'+edge.line+' → '+edge.to,'mono');
   for(const name of r.new_rule_failures.slice(0,5))add(panel,'p','Nouvelle violation · '+name);
+  const links=r.forbidden_links;
+  if(links){
+    for(const l of links.added.slice(0,5))add(panel,'p','Lien interdit · '+l.file+':'+l.line+' → '+l.to+' · '+l.rule+' · '+l.reason,'mono');
+    if(links.added.length>5)add(panel,'p',links.added.length+' liens interdits nouveaux au total.');
+    if(links.existing)add(panel,'p',count(links.existing,'lien interdit était','liens interdits étaient')+' déjà là.');
+    for(const d of links.without_effect)if(!doubts.some(x=>x.reason==='rule_without_effect'&&x.rule===d.rule))add(panel,'p',useless(d));
+  }
   for(const i of [...r.imports.added,...r.qualified_paths.added].slice(0,4))add(panel,'p',i.file+':'+i.line+' · '+i.reason,'mono');
   function cyclePath(container,steps,index){
     const text=steps.slice(0,10).map(s=>s.file+':'+s.line).concat(steps.length>10?'…':steps[0].from).join(' → ');
