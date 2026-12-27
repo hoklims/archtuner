@@ -891,18 +891,23 @@ fn respect_rules(
     let mut files = Map::new();
     for m in raw["graph"]["modules"].as_array().into_iter().flatten() {
         if let (Some(id), Some(path)) = (m["id"].as_str(), m["path"].as_str()) {
-            files.insert(id.to_owned(), path.to_owned());
+            files.insert(id.to_owned(), vec![path.to_owned()]);
         }
     }
-    // A step written by hand can use a module that another one creates.
+    // A step written by hand can use a module that another one creates, perhaps in
+    // several places to choose from.
     for (id, file) in ops.iter().flat_map(|a| &a.create) {
-        files.entry(id.clone()).or_insert_with(|| file.clone());
+        files.entry(id.clone()).or_default().push(file.clone());
     }
     ops.retain(|a| {
-        let file = |id: &String| a.create.get(id).or_else(|| files.get(id));
+        let places = |id: &String| match a.create.get(id) {
+            Some(file) => std::slice::from_ref(file),
+            None => files.get(id).map(Vec::as_slice).unwrap_or_default(),
+        };
         let forbidden = |from: &String, to: &String| {
-            let ends = file(from).zip(file(to));
-            ends.is_some_and(|(from, to)| rules.iter().any(|r| r.forbids(from, to)))
+            let ends = places(from).iter();
+            let mut ends = ends.flat_map(|from| places(to).iter().map(move |to| (from, to)));
+            ends.any(|(from, to)| rules.iter().any(|r| r.forbids(from, to)))
         };
         // A merge would hide the link between the two parts, not remove it.
         let merged = a
@@ -1297,6 +1302,15 @@ mod tests {
             assert_eq!(ids, kept);
             assert_eq!(projections.excluded.len(), 2 - kept.len());
         }
+        // Two steps offer the module in different places: any of them counts.
+        let mut ops = vec![
+            step("near", &[("port", "src/other/port.ts")], &[]),
+            step("far", &[("port", "src/ui/port.ts")], &[]),
+            step("use", &[], &[("b", "port")]),
+        ];
+        respect_rules(&c, &raw, &mut ops, &mut shared::Projections::default());
+        let ids: Vec<_> = ops.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["near", "far"]);
     }
 
     #[test]

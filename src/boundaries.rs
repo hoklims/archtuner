@@ -52,19 +52,22 @@ impl Boundary {
         let parts = |r: &Self| [&r.from, &r.to].map(|p| p.trim().trim_end_matches('/').to_owned());
         parts(self) == parts(other)
     }
-    /// Whether an import that is not resolved could break it. Only a relative one
-    /// says where it leads.
+    /// Whether an import that is not resolved could break it. Some say where they lead.
     pub fn reached_by(&self, import: &J) -> bool {
         let from = self.place(import["file"].as_str().unwrap_or(""));
-        let Some(path) = import["toward"].as_str() else {
+        let Some(paths) = import["toward"].as_array() else {
             return from.0;
         };
-        let stem = [".js", ".jsx", ".mjs", ".cjs"]
-            .iter()
-            .find_map(|end| path.strip_suffix(end));
-        let paths = [Some(path), stem].into_iter().flatten();
-        let mut paths = paths.flat_map(|p| ENDINGS.map(|end| format!("{p}{end}")));
-        from.0 && paths.any(|p| crosses(from, self.place(&p)))
+        let mut paths = paths.iter().filter_map(J::as_str).flat_map(|path| {
+            let mut ends = [".js", ".jsx", ".mjs", ".cjs"].iter();
+            [Some(path), ends.find_map(|end| path.strip_suffix(end))]
+        });
+        let leads = |p: &str| {
+            ENDINGS
+                .iter()
+                .any(|end| crosses(from, self.place(&format!("{p}{end}"))))
+        };
+        from.0 && paths.any(|p| p.is_some_and(leads))
     }
     /// Whether an import of this file could break it.
     pub fn watches(&self, path: &str) -> bool {

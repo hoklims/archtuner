@@ -1118,3 +1118,61 @@ fn a_test_in_a_language_that_is_not_read_gives_no_doubt() {
     let v = change(dir.path(), &quiet);
     assert_eq!((v["status"].as_str(), doubts(&v)), (Some("clear"), vec![]));
 }
+
+#[test]
+fn an_import_of_types_with_another_target_is_a_doubt() {
+    // The bundler can read the data in the place of the service.
+    let browser = |to: &str| format!(r#"{{"browser":{{"./src/services/s.ts":"./src/{to}.ts"}}}}"#);
+    for (to, status) in [("data/db", "indeterminate"), ("services/t", "clear")] {
+        let manifest = browser(to);
+        let mut files = LAYERS.to_vec();
+        files.push(("package.json", &manifest));
+        files.push(("src/services/t.ts", "export const t = 1;\n"));
+        let dir = repo(&files);
+        let v = change(
+            dir.path(),
+            &[("src/ui/b.ts", "import type { S } from '../services/s';\n")],
+        );
+        assert_eq!(v["status"], status, "{to}: {}", v["doubts"]);
+    }
+}
+
+#[test]
+fn an_alias_with_a_colon_is_not_a_tool() {
+    let mut files = LAYERS.to_vec();
+    let alias = r#"{"compilerOptions":{"paths":{"app:*":["./src/data/*"]}}}"#;
+    files.push(("tsconfig.json", alias));
+    let dir = repo(&files);
+    let v = change(
+        dir.path(),
+        &[("src/ui/b.ts", "import type { S } from 'app:Store.vue';\n")],
+    );
+    assert_eq!(
+        (v["status"].as_str(), doubts(&v)),
+        (Some("indeterminate"), vec!["type_import_in_rule"])
+    );
+}
+
+#[test]
+fn a_list_of_types_that_was_cut_accuses_no_one() {
+    let mut files = LAYERS.to_vec();
+    let many: String = (0..1000)
+        .map(|i| format!("import type {{ T{i} }} from '@gen/t{i}';\n"))
+        .collect();
+    files.push(("src/aaa.ts", &many));
+    files[1].1 = "import type { Db } from '@data/db';\n";
+    let dir = repo(&files);
+    let alias = r#"{"compilerOptions":{"paths":{"@data/*":["./src/data/*"]}}}"#;
+    let next = [
+        ("src/aaa.ts", "export const a = 1;\n"),
+        ("tsconfig.json", alias),
+        ("src/ui/new.ts", "import type { Db } from '../data/db';\n"),
+    ];
+    let v = change(dir.path(), &next);
+    // Only the file that is new is certain.
+    assert_eq!(added(&v), ["src/ui/new.ts:1 → src/data/db.ts"]);
+    assert_eq!(
+        v["forbidden_links"]["newly_visible"][0]["file"],
+        "src/ui/b.ts"
+    );
+}

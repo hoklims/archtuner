@@ -1245,11 +1245,13 @@ impl JsResolver {
         }
     }
 
-    /// Whether a declared `@types` package describes this one.
+    /// Whether the types of this name come from elsewhere: a declared `@types`
+    /// package, or a tool or the runtime for a name such as `virtual:icons`.
     pub fn describes(&self, file: &str, spec: &str) -> bool {
         let (name, _) = split_package_spec(spec);
         let types = name.trim_start_matches('@').replace('/', "__");
-        !self.local(file, spec, name) && self.installs(file, &format!("@types/{types}"))
+        !self.local(file, spec, name)
+            && (spec.contains(':') || self.installs(file, &format!("@types/{types}")))
     }
 
     /// Whether only another package of the repository declares this one. Most

@@ -132,12 +132,10 @@ impl<'a> Project<'a> {
         asset(path) && !self.stems.contains(&name)
     }
 
-    /// The same for an import of types. A name such as `virtual:icons` belongs to a
-    /// tool or to the runtime.
+    /// The same for an import of types.
     pub fn outside_types(&self, file: &str, path: &str, reason: &str) -> bool {
         let named = reason == "package_or_alias" && !self.based(file, path);
-        self.outside(file, path, reason)
-            || named && (path.contains(':') || self.js.describes(file, path))
+        self.outside(file, path, reason) || named && self.js.describes(file, path)
     }
 
     /// The code to which a manifest leads with this path when no source fits: a
@@ -246,8 +244,9 @@ struct Item<'a> {
     id: String,
     /// See `asked_id`.
     asked: Option<String>,
-    /// Where a relative import leads, without the ending that it leaves out.
-    toward: Option<String>,
+    /// The files to which it is known to lead besides the link of the graph, or the
+    /// path of a relative import, without the ending that it leaves out.
+    toward: Vec<String>,
     /// See `JsResolver::borrows`.
     borrowed: bool,
     /// Tests that this import leads to.
@@ -258,8 +257,8 @@ struct Item<'a> {
 impl Item<'_> {
     fn place(&self) -> Value {
         let mut item = json!({"file":self.file,"line":self.line,"reason":self.reason,"id":self.id});
-        if let Some(toward) = &self.toward {
-            item["toward"] = json!(toward);
+        if !self.toward.is_empty() {
+            item["toward"] = json!(self.toward);
         }
         item
     }
@@ -303,6 +302,7 @@ impl<'a> Open<'a> {
         let sources = project.candidates(file, lang, import, project.sources);
         let tests = project.candidates(file, lang, import, project.tests);
         let (mut sources, mut tests) = (sources.unwrap_or_default(), tests.unwrap_or_default());
+        let known: Vec<_> = others.iter().cloned().collect();
         sources.extend(others.iter().map(String::as_str));
         let others = others.iter().filter_map(|f| project.tests.get_key_value(f));
         tests.extend(others.map(|(f, _)| f.as_str()));
@@ -314,8 +314,11 @@ impl<'a> Open<'a> {
             id: digest(json!([place, sources, tests, settings]).to_string()),
             asked: (!path.is_empty()).then(|| asked_id(&target)),
             toward: match path.starts_with('.') {
-                true => join(dir(file), path.split('?').next().unwrap_or("")),
-                false => None,
+                _ if !known.is_empty() => known,
+                true => join(dir(file), path.split('?').next().unwrap_or(""))
+                    .into_iter()
+                    .collect(),
+                false => Vec::new(),
             },
             borrowed: reason == "package_or_alias"
                 && project.js.borrows(file, path)

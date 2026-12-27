@@ -628,6 +628,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     let settled: Set<_> = settled
         .map(|file| renames.get(file).copied().unwrap_or(file))
         .collect();
+    let unlisted = a.coverage["open_imports"]["types"]["truncated"] == true;
     for (rule, edge) in &after.forbidden {
         let was_there = before.edges.contains_key(edge);
         // The base forbade this link at its old place, or its rules never spoke of it:
@@ -638,7 +639,8 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
             continue;
         }
         let from = edge.0.as_str();
-        let types = !after.runtime.contains(edge) && settled.contains(from);
+        let known = settled.contains(from) || unlisted && !added_files.contains(&edge.0);
+        let types = known && !after.runtime.contains(edge);
         let unseen = !was_there && (types || hidden.contains(from));
         let mut link = edge_json(edge, after.edges[edge]);
         link["rule"] = json!(bans[*rule].name());
