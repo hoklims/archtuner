@@ -499,10 +499,7 @@ fn an_agent_is_told_why_there_is_a_doubt() {
     write(root, &[("c.ts", &many)]);
     let v = ask(root, "HEAD");
     assert_eq!(v["doubts"].as_array().unwrap().len(), 10);
-    assert_eq!(
-        v["omitted"],
-        json!({"cycles":0,"broken_rules":0,"doubts":4})
-    );
+    assert_eq!(v["omitted"], json!({"cycles":0,"doubts":4}));
     // Another language has no list of doubts, and still says why.
     let manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
     let (dir, _) = repo(&[

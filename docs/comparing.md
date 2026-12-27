@@ -26,7 +26,7 @@ By default both commands exit 0 for a successfully generated report. With `--fai
 
 - **regression** · A new or expanded cyclic component, a new internal dependency closing another cycle, a new link that the project [forbids](checks.md#keeping-two-parts-apart), or a newly failing hard rule under equivalent settings. The score alone never triggers this status.
 - **indeterminate** · An incompatible profile, changed settings, incomplete evidence or an unknown hard rule prevents a conclusion. A newly visible cycle whose added link was previously obscured is flagged for review. With the portable profile, this applies only when an unresolved import of the same file disappeared, so an external package that is still imported does not hide a new cycle. In TypeScript and JavaScript, neither does a declared package that is no longer imported. Missing dependencies are kept uncertain when coverage deteriorates.
-- **clear** · No new structural regression was observed. It means no new cycle, not a confirmed fix: existing cycles can remain, and one that vanished from a portable capture stays in `cycles.uncertain`. Identical analyzed inputs can be clear even when the score is withheld. Check how many changed paths are in the module graph, especially on mixed projects.
+- **clear** · No new structural regression was observed. It means no new cycle or forbidden link, not a confirmed fix: existing ones can remain, and one that vanished from a portable capture stays in `cycles.uncertain`. Identical analyzed inputs can be clear even when the score is withheld. Check how many changed paths are in the module graph, especially on mixed projects.
 
 ### TypeScript and JavaScript
 
@@ -43,9 +43,10 @@ ArchTuner cannot resolve every import, for example `import(name)` or an alias se
 | `forbidden_link_newly_visible` | A link that the project forbids is new, or was already there and could not be seen. `to` and `rule` give it. |
 | `rule_removed` | The change removes `rule` or edits its paths. `detail` is the reason that it gave. |
 | `rule_without_effect` | With this change, no file matches a part of `rule`, so it protects nothing. |
-| `unread_file_in_rule` | A changed file that is not read, such as a `.vue` file, could break `rule`. |
+| `type_import_in_rule` | A new or moved import of types cannot be resolved, and it could break `rule`. |
+| `unread_file_in_rule` | A changed file that is not read, such as a `.vue` or a `.kt` file, could break `rule`. |
 
-The last four come from [your own rules](checks.md#keeping-two-parts-apart), in any language. Declared packages, Node.js modules, styles and images give no doubt, nor does a change to a data file such as `.yml` or `.sql`. Some changes stay invisible:
+The last five come from [your own rules](checks.md#keeping-two-parts-apart), in any language. Declared packages, Node.js modules, styles and images give no doubt, nor does a change to a data file such as `.yml` or `.sql`. Some changes stay invisible:
 
 - Saved scans do not record files that the capture leaves out, such as `.vue` files and generated folders. Compare commits to see them.
 - Files that are not read, such as two `.vue` files, can form a cycle among themselves. Without an unresolved import in the files that are read, changing them gives no doubt.

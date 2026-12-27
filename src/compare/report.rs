@@ -81,6 +81,11 @@ pub(super) fn doubt(d: &J, code: impl Fn(&str) -> String) -> String {
             code(string(&d["detail"]))
         ),
         "rule_without_effect" => warning(d, code),
+        "type_import_in_rule" => format!(
+            "{} · This import of types cannot be resolved, and it could break a rule: {}.",
+            at(d),
+            code(string(&d["rule"]))
+        ),
         "unread_file_in_rule" => format!(
             "{} · This changed file is not read, and it could break a rule: {}.",
             at(d),

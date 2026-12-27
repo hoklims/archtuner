@@ -20,7 +20,7 @@ Le dossier de sortie doit être neuf. Ouvre `architecture.html` pour voir les de
 
 | État | Interprétation |
 |---|---|
-| `clear` | Aucune nouvelle régression observée dans le périmètre analysé. Cela signifie « pas de nouveau cycle », pas « correction confirmée » : des cycles peuvent déjà exister, et un cycle disparu d’une capture portable reste dans `cycles.uncertain`. |
+| `clear` | Aucune nouvelle régression observée dans le périmètre analysé. Cela signifie « pas de nouveau cycle ni de nouveau lien interdit », pas « correction confirmée » : il peut déjà en exister, et un cycle disparu d’une capture portable reste dans `cycles.uncertain`. |
 | `regression` | Nouveau groupe cyclique, groupe élargi, nouveau lien interne fermant un cycle, nouveau lien que le projet [interdit](checks.md#séparer-deux-parties-du-projet) ou nouvelle violation d’une règle obligatoire. |
 | `indeterminate` | La couverture ou les réglages ne permettent pas de conclure. Un cycle perdu faute de visibilité reste incertain. Un cycle qui apparaît quand un import non résolu du même fichier disparaît l’est aussi. Avec le profil portable, un paquet externe toujours importé ne masque pas un nouveau cycle. En TypeScript et JavaScript, un paquet déclaré qui disparaît non plus. |
 
@@ -39,9 +39,10 @@ ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou 
 | `forbidden_link_newly_visible` | Un lien que le projet interdit est nouveau, ou existait déjà sans pouvoir être vu. `to` et `rule` le donnent. |
 | `rule_removed` | Le changement retire `rule` ou modifie ses chemins. `detail` est la raison qu’elle donnait. |
 | `rule_without_effect` | Avec ce changement, aucun fichier ne correspond à une partie de `rule`, qui ne protège donc rien. |
-| `unread_file_in_rule` | Un fichier modifié mais non lu, comme un fichier `.vue`, pourrait enfreindre `rule`. |
+| `type_import_in_rule` | Un import de types nouveau ou déplacé ne peut pas être résolu, et pourrait enfreindre `rule`. |
+| `unread_file_in_rule` | Un fichier modifié mais non lu, comme un fichier `.vue` ou `.kt`, pourrait enfreindre `rule`. |
 
-Les quatre dernières viennent de [tes propres règles](checks.md#séparer-deux-parties-du-projet), dans tous les langages. Les paquets déclarés, les modules de Node.js, les styles et les images ne créent aucun doute, et la modification d’un fichier de données comme `.yml` ou `.sql` non plus. Certains changements restent invisibles :
+Les cinq dernières viennent de [tes propres règles](checks.md#séparer-deux-parties-du-projet), dans tous les langages. Les paquets déclarés, les modules de Node.js, les styles et les images ne créent aucun doute, et la modification d’un fichier de données comme `.yml` ou `.sql` non plus. Certains changements restent invisibles :
 
 - Les captures enregistrées ne gardent pas trace des fichiers écartés, comme les fichiers `.vue` et les dossiers générés. Compare des commits pour les voir.
 - Des fichiers non lus, comme deux fichiers `.vue`, peuvent former un cycle entre eux. Sans import non résolu dans les fichiers lus, les modifier ne crée aucun doute.

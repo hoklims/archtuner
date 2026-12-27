@@ -372,6 +372,12 @@ fn forbidden_links(v: &J) {
             text(&link["reason"])
         );
     }
+    let unresolved = &v["unresolved"];
+    if let Some(n @ 1..) = unresolved["count"].as_u64() {
+        let first = &unresolved["items"][0];
+        let place = format!("{}:{}", text(&first["file"]), first["line"]);
+        println!("Unresolved imports that could break a rule: {n}, such as {place}");
+    }
     for rule in v["without_effect"].as_array().into_iter().flatten() {
         println!(
             "Warning: {}",
@@ -474,7 +480,7 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
     }
     let rules = &cfg.p.forbid_links;
     if !rules.is_empty() {
-        summary["forbidden_links"] = boundaries::summary(rules, &raw["graph"]);
+        summary["forbidden_links"] = boundaries::summary(rules, raw);
     }
     let forbidden = &summary["forbidden_links"];
     let broken = forbidden["total"].as_u64().is_some_and(|n| n > 0);

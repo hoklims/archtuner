@@ -415,6 +415,14 @@ impl<'a> Open<'a> {
             .collect()
     }
 
+    /// The items alone, if there are any.
+    pub fn listed(&self) -> Option<Value> {
+        let items = self.items.iter();
+        let items = items.map(|i| json!({"file":i.file,"line":i.line,"reason":i.reason,"id":i.id}));
+        let items: Vec<_> = items.collect();
+        (!items.is_empty()).then(|| json!({"truncated":self.count > MAX_UNKNOWN,"items":items}))
+    }
+
     /// `links` are those that exist at runtime.
     pub fn report(
         &self,

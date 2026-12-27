@@ -587,7 +587,9 @@ fn the_page_shows_the_forbidden_link() {
         .success()
     );
     let page = fs::read_to_string(out.join("architecture.html")).unwrap();
-    assert!(page.contains("Lien interdit") && page.contains(REASON));
+    // The script writes the link from the data of the page.
+    assert!(page.contains("'Lien interdit · '+l.file+':'+l.line+' → '+l.to"));
+    assert!(page.contains("for(const l of links.added") && page.contains(REASON));
 }
 
 #[test]
@@ -695,4 +697,261 @@ fn a_file_with_two_doubts_is_named_once() {
         (v["status"].as_str(), doubts(&v)),
         (Some("indeterminate"), vec!["unread_file_changed"])
     );
+}
+
+/// The base of these tests: a screen that already uses the data.
+fn old_link() -> TempDir {
+    let mut files = LAYERS;
+    files[0] = SHORTCUT;
+    repo(&files)
+}
+
+#[test]
+fn a_folder_that_moves_with_its_rule_brings_its_old_links() {
+    let old = |v: &Value| {
+        assert_eq!(v["status"], "indeterminate");
+        assert_eq!(
+            (added(v).len(), &v["forbidden_links"]["existing"]),
+            (0, &json!(1))
+        );
+        assert_eq!(doubts(v), ["rule_removed"]);
+    };
+    let dir = old_link();
+    let root = dir.path();
+    git(root, &["mv", "src", "app"]);
+    old(&change(
+        root,
+        &[(SETTINGS, &policy(&[("app/ui", "app/data")]))],
+    ));
+    // Only one end moves.
+    let dir = old_link();
+    let root = dir.path();
+    git(root, &["mv", "src/data", "src/store"]);
+    let moved = [
+        (SETTINGS, policy(&[("src/ui", "src/store")])),
+        ("src/ui/a.ts", SHORTCUT.1.replace("data", "store")),
+        ("src/services/s.ts", LAYERS[2].1.replace("data", "store")),
+    ];
+    let moved: Vec<_> = moved.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    old(&change(root, &moved));
+    // The settings move with the folder that they describe.
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "--template=", "-q", "-b", "main"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    let policy = policy(&[("src/ui", "src/data")]);
+    let files = [
+        LAYERS[1],
+        LAYERS[2],
+        LAYERS[3],
+        SHORTCUT,
+        (SETTINGS, &policy),
+    ];
+    let files = files.map(|(path, text)| (format!("app/{path}"), text));
+    let files: Vec<_> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+    write(root, &files);
+    commit(root);
+    git(root, &["mv", "app", "web"]);
+    commit(root);
+    let v = json_of(&root.join("web"), &["diff", "HEAD~1", "HEAD", "--json"]);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(
+        (added(&v).len(), &v["forbidden_links"]["existing"]),
+        (0, &json!(1))
+    );
+}
+
+#[test]
+fn an_import_of_types_that_is_not_resolved_is_a_doubt() {
+    let mut files = LAYERS.to_vec();
+    files.push((
+        "src/data/shape.d.ts",
+        "export interface Shape { x: number }\n",
+    ));
+    files.push((
+        "package.json",
+        "{\"dependencies\":{\"react\":\"19.0.0\"}}\n",
+    ));
+    let dir = repo(&files);
+    let root = dir.path();
+    let clear = |v: &Value| assert_eq!((v["status"].as_str(), doubts(v)), (Some("clear"), vec![]));
+    for target in ["../data/shape", "@data/db", "../data/Store.vue"] {
+        let text = format!("import type {{ Shape }} from '{target}';\n");
+        let v = change(root, &[("src/ui/b.ts", &text)]);
+        assert_eq!(v["status"], "indeterminate", "{target}");
+        assert_eq!(doubts(&v), ["type_import_in_rule"], "{target}");
+        assert_eq!(
+            (&v["doubts"][0]["file"], &v["doubts"][0]["line"]),
+            (&json!("src/ui/b.ts"), &json!(1))
+        );
+        // Afterwards it is no longer the work of the change.
+        clear(&change(
+            root,
+            &[("src/ui/b.ts", &format!("// Moved.\n{text}"))],
+        ));
+        change(root, &[("src/ui/b.ts", LAYERS[1].1)]);
+    }
+    // Neither a declared package nor a part that no rule watches.
+    clear(&change(
+        root,
+        &[
+            ("src/ui/b.ts", "import type { FC } from 'react';\n"),
+            (
+                "src/services/s.ts",
+                "import '../data/db';\nimport type { X } from '@data/db';\n",
+            ),
+        ],
+    ));
+}
+
+#[test]
+fn a_link_for_types_that_becomes_visible_is_a_doubt() {
+    let mut files = LAYERS;
+    files[1].1 = "import type { Db } from '@data/db';\n";
+    let dir = repo(&files);
+    let root = dir.path();
+    let alias = r#"{"compilerOptions":{"paths":{"@data/*":["./src/data/*"]}}}"#;
+    let v = change(root, &[("tsconfig.json", alias)]);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(
+        (added(&v).len(), doubts(&v)),
+        (0, vec!["forbidden_link_newly_visible"])
+    );
+    // A real import in the place of the old one is new.
+    let dir = repo(&files);
+    let v = change(dir.path(), &[("src/ui/b.ts", "import '../data/db';\n")]);
+    assert_eq!(
+        (v["status"].as_str(), added(&v).len()),
+        (Some("regression"), 1)
+    );
+}
+
+#[test]
+fn a_file_that_was_not_read_before_is_not_accused() {
+    let mut files = LAYERS.to_vec();
+    let text = "import '../data/db';\nexport const one = 1;\nexport const two = 2;\n";
+    files.push(("src/ui/password.ts", text));
+    let dir = repo(&files);
+    let root = dir.path();
+    git(root, &["mv", "src/ui/password.ts", "src/ui/form.ts"]);
+    let v = change(root, &[]);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(
+        (added(&v).len(), doubts(&v)),
+        (0, vec!["forbidden_link_newly_visible"])
+    );
+}
+
+#[test]
+fn a_file_in_a_language_that_is_not_read_is_a_doubt() {
+    let mut files = LAYERS.to_vec();
+    files.push(("src/ui/build/gen.py", "x = 1\n"));
+    let dir = repo(&files);
+    let root = dir.path();
+    for path in ["src/ui/Page.kt", "src/ui/page.dart", "src/ui/build/gen.py"] {
+        let v = change(root, &[(path, "import data.db\n")]);
+        assert_eq!(
+            (v["status"].as_str(), doubts(&v)),
+            (Some("indeterminate"), vec!["unread_file_in_rule"]),
+            "{path}"
+        );
+    }
+    // In a Rust project too.
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("src/lib.rs", "pub mod data;\npub mod ui;\n"),
+        ("src/ui.rs", "pub mod page;\n"),
+        ("src/ui/page.rs", "pub fn page() {}\n"),
+        ("src/data.rs", "pub fn read() {}\n"),
+    ];
+    let dir = repo_with(&[("src/ui", "src/data.rs")], &files);
+    let root = dir.path();
+    let v = change(root, &[("src/ui/view.ts", "import '../data/db';\n")]);
+    assert_eq!(
+        (v["status"].as_str(), doubts(&v)),
+        (Some("indeterminate"), vec!["unread_file_in_rule"])
+    );
+    let v = change(root, &[("src/ui/tests.rs", "fn page() {}\n")]);
+    assert_eq!((v["status"].as_str(), doubts(&v)), (Some("clear"), vec![]));
+}
+
+#[test]
+fn a_scan_counts_the_imports_that_could_break_a_rule_unseen() {
+    let mut files = LAYERS.to_vec();
+    files[1].1 = "import '@data/db';\nimport type { X } from '@data/x';\nimport './a.css';\n";
+    files.push(("src/services/t.ts", "import '@data/db';\n"));
+    let dir = repo(&files);
+    let root = dir.path();
+    let v = json_of(root, &["scan", "--json"]);
+    let places = json!([{"file":"src/ui/b.ts","line":1},{"file":"src/ui/b.ts","line":2}]);
+    assert_eq!(
+        v["forbidden_links"]["unresolved"],
+        json!({"count":2,"items":places})
+    );
+    let text = text_of(root, &["scan"]);
+    assert!(
+        text.contains("that could break a rule: 2, such as src/ui/b.ts:1"),
+        "{text}"
+    );
+    // A package of several files, in Go.
+    let files = [
+        ("go.mod", "module ex.com/m\n"),
+        (
+            "ui/a.go",
+            "package ui\nimport \"ex.com/m/data\"\nimport \"fmt\"\n",
+        ),
+        ("data/a.go", "package data\n"),
+        ("data/b.go", "package data\n"),
+    ];
+    let dir = repo_with(&[("ui", "data")], &files);
+    let v = json_of(dir.path(), &["scan", "--json"]);
+    assert_eq!(
+        v["forbidden_links"]["unresolved"],
+        json!({"count":1,"items":[{"file":"ui/a.go","line":2}]})
+    );
+}
+
+#[test]
+fn an_explicit_policy_starts_at_the_top_of_the_repository() {
+    let inside = LAYERS.map(|(path, text)| (format!("app/{path}"), text));
+    let files: Vec<_> = inside.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+    let dir = repo_with(&[], &files);
+    let root = dir.path();
+    let given = tempdir().unwrap();
+    let given = given.path().join("policy.json");
+    fs::write(&given, policy(&[("app/src/ui", "app/src/data")])).unwrap();
+    write(root, &[("app/src/ui/a.ts", SHORTCUT.1)]);
+    let args = [
+        "diff",
+        "--worktree",
+        "--json",
+        "--policy",
+        given.to_str().unwrap(),
+    ];
+    let v = json_of(&root.join("app"), &args);
+    assert_eq!(added(&v), ["app/src/ui/a.ts:2 → app/src/data/db.ts"]);
+}
+
+#[test]
+fn advice_that_ignores_the_rules_of_the_project_says_so() {
+    let dir = repo(&LAYERS);
+    let root = dir.path();
+    let state = tempdir().unwrap();
+    let state = state.path().join("s");
+    let note = |command: &str, more: &[&str]| {
+        let args = [command, "--root", ".", "--state", state.to_str().unwrap()];
+        let output = run(root, &[&args, more].concat());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let text = note("optimize", &[]);
+    assert!(
+        text.contains("the advice does not follow forbid_links"),
+        "{text}"
+    );
+    assert!(text.contains("--policy ./.archtuner/policy.json"), "{text}");
+    assert!(!note("optimize", &["--policy", SETTINGS]).contains("forbid_links"));
+    assert!(!note("analyze", &[]).contains("forbid_links"));
 }

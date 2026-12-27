@@ -251,6 +251,7 @@ function reviewSummary(r){
       forbidden_link_newly_visible:()=>at(d)+' → '+d.to+' · Lien interdit, nouveau ou déjà là sans pouvoir être vu · '+rule(d),
       rule_removed:()=>rule(d)+' · Ce changement retire ou modifie cette règle : '+d.detail,
       rule_without_effect:()=>useless(d),
+      type_import_in_rule:()=>at(d)+' · Import de types non résolu. Il pourrait enfreindre une règle · '+rule(d),
       unread_file_in_rule:()=>at(d)+' · Fichier modifié mais non lu. Il pourrait enfreindre une règle · '+rule(d),
       open_imports_not_listed:()=>'Une capture ne liste pas tous ses imports non résolus.'}[d.reason]?.()||d.reason
   };

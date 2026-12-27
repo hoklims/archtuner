@@ -169,6 +169,7 @@ fn answer(v: &J, mut rules: Vec<J>) -> J {
     let files = list(&v["files"]);
     let mapped = files.iter().filter(|f| f["module"] == true).count();
     let base = v["base"]["commit"].as_str().unwrap_or_default();
+    let forbidden = !list(&v["forbidden_links"]["added"]).is_empty();
     let summary = match v["status"].as_str() {
         Some("regression") => {
             let link = |s: &J| {
@@ -184,13 +185,18 @@ fn answer(v: &J, mut rules: Vec<J>) -> J {
             }
             if let Some(rule) = rules.first() {
                 let text = |key: &str| rule[key].as_str().unwrap_or("?");
-                out += &format!("It breaks the rule “{}” ({})", text("id"), text("reason"));
+                let (id, reason) = (text("id"), text("reason"));
+                out += &if forbidden {
+                    format!("It breaks the rule “{id}” ({reason})")
+                } else {
+                    format!("It breaks the hard rule {id} ({reason})")
+                };
                 if !rule["file"].is_null() {
                     out += &format!(" with the link {}", link(rule));
                 }
                 out += ". ";
-                if let n @ 1.. = rules.len() - 1 {
-                    out += &format!("See broken_rules for {n} more. ");
+                if forbidden && rules.len() > 1 {
+                    out += &format!("See broken_rules for {} more. ", rules.len() - 1);
                 }
             }
             out + "Correct it, then ask again."
@@ -225,11 +231,13 @@ fn answer(v: &J, mut rules: Vec<J>) -> J {
     };
     let useless = report::useless(v).map(|rule| format!(" {}", warning(rule, str::to_owned)));
     let summary = summary + &useless.take(LISTED).collect::<String>();
-    let omitted = json!({"cycles":cycles.len().saturating_sub(LISTED),
-        "broken_rules":rules.len().saturating_sub(LISTED),
+    let mut omitted = json!({"cycles":cycles.len().saturating_sub(LISTED),
         "doubts":doubts.len().saturating_sub(LISTED)});
+    if forbidden {
+        omitted["broken_rules"] = json!(rules.len().saturating_sub(LISTED));
+        rules.truncate(LISTED);
+    }
     cycles.truncate(LISTED);
-    rules.truncate(LISTED);
     json!({"status":v["status"],"summary":summary,"base":base,
         "changed_files":{"count":files.len(),"in_map":mapped},
         "cycles":cycles,"broken_rules":rules,

@@ -1263,6 +1263,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_step_cannot_reach_a_forbidden_module_that_another_one_creates() {
+        let mut c = Config::load(None, None, None).unwrap();
+        let raw = json!({"graph":{"modules":[{"id":"b","path":"src/data/b.ts"}]}});
+        let step = |id: &str, create: &[(&str, &str)], links: &[(&str, &str)]| Action {
+            id: id.into(),
+            create: create
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            add_edges: links
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ..Action::default()
+        };
+        let steps = [
+            step("first", &[("port", "src/ui/port.ts")], &[]),
+            step("second", &[], &[("b", "port")]),
+        ];
+        for (from, kept) in [
+            ("src/other", vec!["first", "second"]),
+            ("src/data", vec!["first"]),
+        ] {
+            c.p.forbid_links = vec![crate::model::Boundary {
+                from: from.into(),
+                to: "src/ui".into(),
+                reason: "apart".into(),
+            }];
+            let (mut ops, mut projections) = (steps.to_vec(), shared::Projections::default());
+            respect_rules(&c, &raw, &mut ops, &mut projections);
+            let ids: Vec<_> = ops.iter().map(|a| a.id.as_str()).collect();
+            assert_eq!(ids, kept);
+            assert_eq!(projections.excluded.len(), 2 - kept.len());
+        }
+    }
+
+    #[test]
     fn only_very_large_graphs_get_fewer_evaluations() {
         assert_eq!(bounded(500, 654, 3000), 500);
         assert_eq!(bounded(500, 4000, 24_000), 26);

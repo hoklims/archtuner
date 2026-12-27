@@ -4,7 +4,7 @@ use crate::{
     J,
     model::{Boundary, site},
 };
-use arch_capture::portable::path_excluded;
+use arch_capture::portable::{path_excluded, script};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, slice::from_ref};
 
@@ -22,6 +22,10 @@ impl Boundary {
     fn place(&self, path: &str) -> Place {
         let inside = |part: &String| path_excluded(path, from_ref(part));
         (inside(&self.from), inside(&self.to))
+    }
+    /// Whether it separates the same parts. The reason can change.
+    pub fn same(&self, other: &Self) -> bool {
+        (&self.from, &self.to) == (&other.from, &other.to)
     }
     /// Whether an import of this file could break it.
     pub fn watches(&self, path: &str) -> bool {
@@ -90,9 +94,35 @@ pub fn read(rules: &[Boundary], graph: &J) -> Reading {
     }
 }
 
+/// Imports of the files that a rule watches which could lead to the other part.
+fn unresolved(rules: &[Boundary], raw: &J) -> J {
+    let open = &raw["coverage"]["open_imports"];
+    let list = |v: &'static str, from: &J| from[v].as_array().cloned().unwrap_or_default();
+    let mut all = list("items", open);
+    all.extend(list("items", &open["types"]));
+    // For the other languages of this profile, an unknown name is often a package.
+    let local = |i: &J| {
+        let ambiguous = i["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("ambiguous"));
+        open.is_null() || ambiguous && script(i["file"].as_str().unwrap_or("")) != Some(true)
+    };
+    let others = list("items", &raw["graph"]["unresolved"]);
+    all.extend(others.into_iter().filter(local));
+    all.retain(|i| {
+        i["file"]
+            .as_str()
+            .is_some_and(|f| rules.iter().any(|r| r.watches(f)))
+    });
+    all.sort_by_key(|i| (i["file"].to_string(), i["line"].as_u64()));
+    let first = all.iter().take(5);
+    let first = first.map(|i| json!({"file":i["file"],"line":i["line"]}));
+    json!({"count":all.len(),"items":first.collect::<Vec<_>>()})
+}
+
 /// The part of a scan summary that a comparison reads again.
-pub fn summary(rules: &[Boundary], graph: &J) -> J {
-    let found = read(rules, graph);
+pub fn summary(rules: &[Boundary], raw: &J) -> J {
+    let found = read(rules, &raw["graph"]);
     let broken = |i: usize| found.links.keys().filter(|(rule, ..)| *rule == i).count();
     let list = rules.iter().enumerate().map(|(i, r)| {
         json!({"from":r.from,"to":r.to,"reason":r.reason,"files":found.files[i],"links":broken(i)})
@@ -101,7 +131,8 @@ pub fn summary(rules: &[Boundary], graph: &J) -> J {
         json!({"file":from,"line":line,"to":to,"rule":rules[*i].name(),"reason":rules[*i].reason})
     });
     json!({"total":found.links.len(),"rules":list.collect::<Vec<_>>(),
-        "links":links.collect::<Vec<_>>(),"without_effect":without_effect(rules, &found)})
+        "links":links.collect::<Vec<_>>(),"without_effect":without_effect(rules, &found),
+        "unresolved":unresolved(rules, raw)})
 }
 
 /// The rules that a scan followed.
