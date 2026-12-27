@@ -708,8 +708,12 @@ fn an_agent_is_told_which_link_breaks_a_rule() {
         assert_eq!(v["broken_rules"], broken);
         assert_eq!(v["cycles"], json!([]));
         let summary = v["summary"].as_str().unwrap();
-        assert!(summary.contains("b.ts:2 → c.ts"), "{summary}");
-        assert!(summary.contains("screens do not read data"), "{summary}");
+        let start = "It breaks the hard rule layer (screens do not read data) with";
+        assert!(
+            summary.starts_with(start) && summary.contains("b.ts:2 → c.ts"),
+            "{summary}"
+        );
+        assert_eq!(v["omitted"], json!({"cycles":0,"doubts":0}));
         // As `mcp-config` describes the server.
         let path = root.join(".archtuner/policy.json");
         let flags = ["--policy", path.to_str().unwrap()];

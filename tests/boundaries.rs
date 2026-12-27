@@ -955,3 +955,30 @@ fn advice_that_ignores_the_rules_of_the_project_says_so() {
     assert!(!note("optimize", &["--policy", SETTINGS]).contains("forbid_links"));
     assert!(!note("analyze", &[]).contains("forbid_links"));
 }
+
+#[test]
+fn too_many_unresolved_imports_of_types_are_a_doubt() {
+    let mut files = LAYERS.to_vec();
+    let many: String = (0..1001)
+        .map(|i| format!("import type {{ T{i} }} from '@gen/t{i}';\n"))
+        .collect();
+    files.push(("src/types.ts", &many));
+    let quiet = [(
+        "src/services/s.ts",
+        "import '../data/db';\nexport const s = 2;\n",
+    )];
+    for (rules, status) in [
+        (&[("src/ui", "src/data")][..], "indeterminate"),
+        (&[], "clear"),
+    ] {
+        let dir = repo_with(rules, &files);
+        let v = change(dir.path(), &quiet);
+        assert_eq!(v["status"], status);
+        let expected = if rules.is_empty() {
+            vec![]
+        } else {
+            vec!["open_imports_not_listed"]
+        };
+        assert_eq!(doubts(&v), expected);
+    }
+}

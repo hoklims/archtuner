@@ -638,8 +638,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         }
         let from = edge.0.as_str();
         let types = !after.runtime.contains(edge) && settled.contains(from);
-        let unseen =
-            !was_there && !added_files.contains(&edge.0) && (types || hidden.contains(from));
+        let unseen = !was_there && (types || hidden.contains(from));
         let mut link = edge_json(edge, after.edges[edge]);
         link["rule"] = json!(bans[*rule].name());
         link["reason"] = json!(bans[*rule].reason);
