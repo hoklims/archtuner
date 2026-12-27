@@ -233,6 +233,36 @@
         "maxLength": 180
       },
       "maxItems": 256
+    },
+    "forbid_links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "to": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 100
     }
   },
   "required": [

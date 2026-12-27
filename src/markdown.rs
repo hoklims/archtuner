@@ -468,6 +468,9 @@ pub(crate) fn recommendations(report: &J) -> String {
                     "Les appels de méthode conservent des liens avec le module initial et le nombre de modules en cycle ne baisse pas."
                 }
                 Some("shared_module_still_cyclic") => "Le module extrait resterait dans un cycle.",
+                Some("forbidden_link") => {
+                    "Elle ne respecterait pas les liens que le projet interdit."
+                }
                 Some("unresolved_declarations") => {
                     "Les déclarations à déplacer ou leurs dépendances restent incertaines."
                 }

@@ -877,6 +877,55 @@ impl Problem for Domain<'_> {
         Ok(())
     }
 }
+/// Never advise a link that the project forbids, or a merge of the two parts.
+fn respect_rules(
+    c: &Config,
+    raw: &J,
+    ops: &mut Vec<Action>,
+    projections: &mut shared::Projections,
+) {
+    let rules = &c.p.forbid_links;
+    if rules.is_empty() {
+        return;
+    }
+    let mut files = Map::new();
+    for m in raw["graph"]["modules"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(path)) = (m["id"].as_str(), m["path"].as_str()) {
+            files.insert(id.to_owned(), vec![path.to_owned()]);
+        }
+    }
+    // A step written by hand can use a module that another one creates, perhaps in
+    // several places to choose from.
+    for (id, file) in ops.iter().flat_map(|a| &a.create) {
+        files.entry(id.clone()).or_default().push(file.clone());
+    }
+    ops.retain(|a| {
+        let places = |id: &String| match a.create.get(id) {
+            Some(file) => std::slice::from_ref(file),
+            None => files.get(id).map(Vec::as_slice).unwrap_or_default(),
+        };
+        let forbidden = |from: &String, to: &String| {
+            let ends = places(from).iter();
+            let mut ends = ends.flat_map(|from| places(to).iter().map(move |to| (from, to)));
+            ends.any(|(from, to)| rules.iter().any(|r| r.forbids(from, to)))
+        };
+        // A merge would hide the link between the two parts, not remove it.
+        let merged = a
+            .retire
+            .iter()
+            .flat_map(|r| a.targets.iter().map(move |t| (r, t)));
+        let broken = a.add_edges.iter().any(|(from, to)| forbidden(from, to))
+            || a.kind == "merge_modules" && { merged }
+                .any(|(r, t)| forbidden(r, t) || forbidden(t, r));
+        if broken {
+            projections.details.remove(&a.id);
+            projections
+                .excluded
+                .push(json!({"id":a.id,"subject":a.subject,"reason":"forbidden_link"}));
+        }
+        !broken
+    });
+}
 pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: bool) -> R<J> {
     let base = Graph::from_snapshot(raw)?;
     let ctx = EvaluationContext {
@@ -913,6 +962,7 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
             .as_u64()
             .unwrap_or(0) as usize,
     );
+    respect_rules(c, raw, &mut ops, &mut projections);
     ops.retain(|a| {
         if a.method_edges.is_empty() {
             return true;
@@ -1216,6 +1266,52 @@ pub fn compute(c: &Config, raw: &J, at: u64, mode: &str, budget: usize, ready: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_cannot_reach_a_forbidden_module_that_another_one_creates() {
+        let mut c = Config::load(None, None, None).unwrap();
+        let raw = json!({"graph":{"modules":[{"id":"b","path":"src/data/b.ts"}]}});
+        let step = |id: &str, create: &[(&str, &str)], links: &[(&str, &str)]| Action {
+            id: id.into(),
+            create: create
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            add_edges: links
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ..Action::default()
+        };
+        let steps = [
+            step("first", &[("port", "src/ui/port.ts")], &[]),
+            step("second", &[], &[("b", "port")]),
+        ];
+        for (from, kept) in [
+            ("src/other", vec!["first", "second"]),
+            ("src/data", vec!["first"]),
+        ] {
+            c.p.forbid_links = vec![crate::model::Boundary {
+                from: from.into(),
+                to: "src/ui".into(),
+                reason: "apart".into(),
+            }];
+            let (mut ops, mut projections) = (steps.to_vec(), shared::Projections::default());
+            respect_rules(&c, &raw, &mut ops, &mut projections);
+            let ids: Vec<_> = ops.iter().map(|a| a.id.as_str()).collect();
+            assert_eq!(ids, kept);
+            assert_eq!(projections.excluded.len(), 2 - kept.len());
+        }
+        // Two steps offer the module in different places: any of them counts.
+        let mut ops = vec![
+            step("near", &[("port", "src/other/port.ts")], &[]),
+            step("far", &[("port", "src/ui/port.ts")], &[]),
+            step("use", &[], &[("b", "port")]),
+        ];
+        respect_rules(&c, &raw, &mut ops, &mut shared::Projections::default());
+        let ids: Vec<_> = ops.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["near", "far"]);
+    }
 
     #[test]
     fn only_very_large_graphs_get_fewer_evaluations() {

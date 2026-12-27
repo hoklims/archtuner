@@ -12,7 +12,7 @@ archtuner diff --before capture-a --after capture-b --json
 
 `diff` compare directement deux commits. La commande `pr` compare la branche proposée à son ancêtre commun avec la branche cible. Elle isole ainsi les changements de la PR. Le mode local exige les deux révisions et un Git récent prenant en charge `--no-lazy-fetch`. Il ne modifie ni la branche, ni l’index, ni les fichiers en cours. Les liens symboliques vers des sources, des manifestes ou des réglages, les sous-modules et les chemins non portables sont refusés. Les autres liens symboliques sont ignorés.
 
-`--worktree` prend les fichiers tels qu’ils sont maintenant, commités ou non. Les nouveaux comptent, ceux que Git ignore non. `diff --worktree` les compare au dernier commit, `diff BASE --worktree` à un autre, et `pr --base main --worktree` au point de départ de la branche. La réponse est celle qu’on aurait en commitant tout. Rien n’est écrit dans le projet, et aucun filtre, hook ou moniteur de Git ne s’exécute. Un fichier qu’un filtre transformerait est donc lu tel qu’il est sur le disque. Les fichiers marqués `assume-unchanged` ou `skip-worktree` comptent comme inchangés, comme pour Git, et un dépôt placé dans le projet est laissé de côté. Les réglages de `.archtuner` que Git ignore valent pour les deux versions. Sinon, chaque version lit les siens : ceux à la racine du dépôt, ou à défaut ceux du dossier donné avec `--root`. Quand les premiers remplacent les seconds, la réponse le dit. Pendant une fusion, résous et indexe d’abord les conflits. Avec un index clairsemé (`sparse index`), Git peut mettre à jour la date de ses propres objets. Les [agents de code](agents.md#vérifier-un-changement-avant-que-tu-le-relises) obtiennent la même comparaison.
+`--worktree` prend les fichiers tels qu’ils sont maintenant, commités ou non. Les nouveaux comptent, ceux que Git ignore non. `diff --worktree` les compare au dernier commit, `diff BASE --worktree` à un autre, et `pr --base main --worktree` au point de départ de la branche. La réponse est celle qu’on aurait en commitant tout. Rien n’est écrit dans le projet, et aucun filtre, hook ou moniteur de Git ne s’exécute. Un fichier qu’un filtre transformerait est donc lu tel qu’il est sur le disque. Les fichiers marqués `assume-unchanged` ou `skip-worktree` comptent comme inchangés, comme pour Git, et un dépôt placé dans le projet est laissé de côté. Les réglages de `.archtuner` que Git ignore valent pour les deux versions. Sinon, chaque version lit les siens : ceux à la racine du dépôt, ou à défaut ceux du dossier donné avec `--root`, dont les chemins partent alors de ce dossier. Quand les premiers remplacent les seconds, la réponse le dit. Pendant une fusion, résous et indexe d’abord les conflits. Avec un index clairsemé (`sparse index`), Git peut mettre à jour la date de ses propres objets. Les [agents de code](agents.md#vérifier-un-changement-avant-que-tu-le-relises) obtiennent la même comparaison.
 
 Seul un numéro ou une URL de PR GitHub déclenche une lecture en ligne. Il faut alors la CLI GitHub `gh` et un accès Git HTTPS. Les révisions manquantes sont récupérées dans un dépôt temporaire. Aucun commentaire n’est publié. Avec `--root DIR`, choisis un autre dépôt local.
 
@@ -20,8 +20,8 @@ Le dossier de sortie doit être neuf. Ouvre `architecture.html` pour voir les de
 
 | État | Interprétation |
 |---|---|
-| `clear` | Aucune nouvelle régression observée dans le périmètre analysé. Cela signifie « pas de nouveau cycle », pas « correction confirmée » : des cycles peuvent déjà exister, et un cycle disparu d’une capture portable reste dans `cycles.uncertain`. |
-| `regression` | Nouveau groupe cyclique, groupe élargi, nouveau lien interne fermant un cycle ou nouvelle violation d’une règle obligatoire. |
+| `clear` | Aucune nouvelle régression observée dans le périmètre analysé. Cela signifie « pas de nouveau cycle ni de nouveau lien interdit », pas « correction confirmée » : il peut déjà en exister, et un cycle disparu d’une capture portable reste dans `cycles.uncertain`. |
+| `regression` | Nouveau groupe cyclique, groupe élargi, nouveau lien interne fermant un cycle, nouveau lien que le projet [interdit](checks.md#séparer-deux-parties-du-projet) ou nouvelle violation d’une règle obligatoire. |
 | `indeterminate` | La couverture ou les réglages ne permettent pas de conclure. Un cycle perdu faute de visibilité reste incertain. Un cycle qui apparaît quand un import non résolu du même fichier disparaît l’est aussi. Avec le profil portable, un paquet externe toujours importé ne masque pas un nouveau cycle. En TypeScript et JavaScript, un paquet déclaré qui disparaît non plus. |
 
 ### TypeScript et JavaScript
@@ -36,8 +36,13 @@ ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou 
 | `language_without_open_imports` | Le changement touche un autre langage ou `go.mod`. |
 | `hard_rule_not_decided` | Une règle obligatoire de la politique ne peut pas être vérifiée. |
 | `open_imports_not_listed` | Une capture ne liste pas ces imports, ou en compte plus de 1 000. |
+| `forbidden_link_newly_visible` | Un lien que le projet interdit est nouveau, ou existait déjà sans pouvoir être vu. `to` et `rule` le donnent. |
+| `rule_removed` | Le changement retire `rule` ou modifie ses chemins. `detail` est la raison qu’elle donnait. |
+| `rule_without_effect` | Avec ce changement, aucun fichier ne correspond à une partie de `rule`, qui ne protège donc rien. |
+| `type_import_in_rule` | Un import de types nouveau ou déplacé ne peut pas être résolu, et pourrait enfreindre `rule`. |
+| `unread_file_in_rule` | Un fichier modifié mais non lu, comme un fichier `.vue` ou `.kt`, pourrait enfreindre `rule`. |
 
-Les paquets déclarés, les modules de Node.js, les styles et les images ne créent aucun doute, et la modification d’un fichier de données comme `.yml` ou `.sql` non plus. Certains changements restent invisibles :
+Les cinq dernières viennent de [tes propres règles](checks.md#séparer-deux-parties-du-projet), dans tous les langages. Les paquets déclarés, les modules de Node.js, les styles et les images ne créent aucun doute, et la modification d’un fichier de données comme `.yml` ou `.sql` non plus. Certains changements restent invisibles :
 
 - Les captures enregistrées ne gardent pas trace des fichiers écartés, comme les fichiers `.vue` et les dossiers générés. Compare des commits pour les voir.
 - Des fichiers non lus, comme deux fichiers `.vue`, peuvent former un cycle entre eux. Sans import non résolu dans les fichiers lus, les modifier ne crée aucun doute.

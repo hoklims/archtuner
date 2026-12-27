@@ -1,4 +1,4 @@
-use arch_engine::J;
+use arch_engine::{J, boundaries::warning};
 use std::fmt::Write as _;
 
 use crate::markdown::code;
@@ -69,8 +69,40 @@ pub(super) fn doubt(d: &J, code: impl Fn(&str) -> String) -> String {
             "{} · This hard rule could not be decided.",
             code(string(&d["detail"]))
         ),
+        "forbidden_link_newly_visible" => format!(
+            "{} → {} · This forbidden link is new, or was there and could not be seen: {}.",
+            at(d),
+            code(string(&d["to"])),
+            code(string(&d["rule"]))
+        ),
+        "rule_removed" => format!(
+            "{} · This change removes or edits this rule: {}",
+            code(string(&d["rule"])),
+            code(string(&d["detail"]))
+        ),
+        "rule_without_effect" => warning(d, code),
+        "type_import_in_rule" => format!(
+            "{} · This import of types cannot be resolved, and it could break a rule: {}.",
+            at(d),
+            code(string(&d["rule"]))
+        ),
+        "unread_file_in_rule" => format!(
+            "{} · This changed file is not read, and it could break a rule: {}.",
+            at(d),
+            code(string(&d["rule"]))
+        ),
         _ => "A scan does not list all its unresolved imports.".into(),
     }
+}
+
+/// The rules without effect that no doubt names.
+pub(super) fn useless(v: &J) -> impl Iterator<Item = &J> {
+    let told = |rule: &J| {
+        let mut doubts = list(&v["doubts"]).iter();
+        doubts.any(|d| d["reason"] == "rule_without_effect" && d["rule"] == rule["rule"])
+    };
+    let all = list(&v["forbidden_links"]["without_effect"]).iter();
+    all.filter(move |rule| !told(rule))
 }
 
 pub(super) fn summary(v: &J) -> String {
@@ -129,6 +161,26 @@ pub(super) fn summary(v: &J) -> String {
         )
         .unwrap();
     }
+    let forbidden = &v["forbidden_links"];
+    let links = list(&forbidden["added"]);
+    if !links.is_empty() {
+        out.push_str("### Links that the project forbids\n\n");
+        for link in links.iter().take(8) {
+            writeln!(
+                out,
+                "- {} → {} · {}: {}",
+                code(&format!("{}:{}", string(&link["file"]), link["line"])),
+                code(string(&link["to"])),
+                code(string(&link["rule"])),
+                code(string(&link["reason"]))
+            )
+            .unwrap();
+        }
+        if links.len() > 8 {
+            writeln!(out, "\n{} in total.", links.len()).unwrap();
+        }
+        out.push('\n');
+    }
     let doubts = list(&v["doubts"]);
     if !doubts.is_empty() {
         out.push_str("### Why this is not clear\n\n");
@@ -139,6 +191,12 @@ pub(super) fn summary(v: &J) -> String {
             writeln!(out, "\n{} in total.", doubts.len()).unwrap();
         }
         out.push('\n');
+    }
+    if let Some(n @ 1..) = forbidden["existing"].as_u64() {
+        writeln!(out, "Forbidden links that were already there: {n}.\n").unwrap();
+    }
+    for rule in useless(v) {
+        writeln!(out, "**Warning** · {}\n", warning(rule, code)).unwrap();
     }
     writeln!(out, "| Observed | {origin} | Head |\n|---|---:|---:|").unwrap();
     for (key, name) in [
@@ -280,6 +338,30 @@ pub(super) fn terminal(v: &J) -> String {
             .escape_debug()
         )
         .unwrap();
+    }
+    let forbidden = &v["forbidden_links"];
+    let links = list(&forbidden["added"]);
+    for link in links.iter().take(5) {
+        writeln!(
+            out,
+            "Forbidden link: {}:{} → {} · {}: {}",
+            string(&link["file"]).escape_debug(),
+            link["line"],
+            string(&link["to"]).escape_debug(),
+            string(&link["rule"]).escape_debug(),
+            string(&link["reason"]).escape_debug()
+        )
+        .unwrap();
+    }
+    if links.len() > 5 {
+        writeln!(out, "Forbidden links: {} new in total", links.len()).unwrap();
+    }
+    if let Some(n @ 1..) = forbidden["existing"].as_u64() {
+        writeln!(out, "Forbidden links that were already there: {n}").unwrap();
+    }
+    for rule in useless(v) {
+        let text = warning(rule, |s| s.escape_debug().to_string());
+        writeln!(out, "Warning: {text}").unwrap();
     }
     if v["score"]["comparable"] == true {
         writeln!(

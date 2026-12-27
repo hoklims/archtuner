@@ -84,13 +84,14 @@ Choisis ensuite selon ton besoin :
 | Comparer deux commits | `archtuner diff v1.0.0 HEAD` |
 | Relire une PR GitHub | `archtuner pr 42 --repo owner/repo` |
 | Échouer si la dérive dépasse un budget | `archtuner check . --max-drift 50` |
+| Interdire à une partie du projet d’en utiliser une autre | Une ligne dans `.archtuner/policy.json`, [expliquée ici](docs/fr/checks.md#séparer-deux-parties-du-projet) |
 | Classer des refactorisations possibles | `archtuner optimize --root . --state ../etat --out ../plan` |
 
 La **dérive** réunit trois mesures dans un score de 0 à 100 : les modules en cycle, la portée d’un changement et le plus grand nombre de dépendances sortantes. Plus elle est basse, mieux c’est. Compare-la à ton propre point de départ plutôt qu’à un autre projet. [Lire un contrôle](docs/fr/checks.md)
 
 ## Relire les PR en CI
 
-Ce job GitHub Actions écrit une revue dans le résumé du job. Il n’échoue que sur une régression de structure, comme un nouveau cycle :
+Ce job GitHub Actions écrit une revue dans le résumé du job. Il n’échoue que sur une régression de structure, comme un nouveau cycle ou un lien que tu [interdis](docs/fr/checks.md#séparer-deux-parties-du-projet) :
 
 ```yaml
 name: Architecture
@@ -115,7 +116,7 @@ jobs:
           jq -e '.status != "regression"' "$RUNNER_TEMP/review/comparison.json"
 ```
 
-L’option `--fail-on-regression`, plus stricte, échoue aussi sur `indeterminate`. En TypeScript et JavaScript, cela n’arrive que si le changement peut cacher un nouveau cycle, et le rapport nomme le fichier à regarder. Dans les autres langages hors Rust, c’est le résultat habituel dès qu’un fichier source change. Si ton dépôt accepte des contributions externes, fixe une version et fournis ta propre politique. [Comparer des commits et des PR](docs/fr/comparing.md)
+L’option `--fail-on-regression`, plus stricte, échoue aussi sur `indeterminate`. En TypeScript et JavaScript, cela n’arrive que si le changement peut cacher un nouveau cycle ou un lien interdit, et le rapport nomme le fichier à regarder. Dans les autres langages hors Rust, c’est le résultat habituel dès qu’un fichier source change. Si ton dépôt accepte des contributions externes, fixe une version et fournis ta propre politique. [Comparer des commits et des PR](docs/fr/comparing.md)
 
 ## Ce qu’il comprend
 
@@ -130,7 +131,7 @@ Ajoute `--portable` pour un dépôt mixte avec un `Cargo.toml` à la racine.
 
 ## Travailler avec un agent de code
 
-Un agent peut vérifier son changement avant que tu le relises : ferme-t-il un cycle, et où ? ArchTuner inclut un serveur MCP local avec dix outils. Affiche la configuration de ton client, relis-la, puis ajoute-la à tes réglages :
+Un agent peut vérifier son changement avant que tu le relises : ferme-t-il un cycle ou franchit-il une limite que tu as fixée, et où ? ArchTuner inclut un serveur MCP local avec dix outils. Affiche la configuration de ton client, relis-la, puis ajoute-la à tes réglages :
 
 ```sh
 archtuner mcp-config . --client claude   # ou codex, cursor, vscode
@@ -149,7 +150,7 @@ L’agent peut alors appeler `arch_diff` sur son travail en cours, lire le graph
 
 | Guide | Contenu |
 |---|---|
-| [Analyses, contrôles et couverture](docs/fr/checks.md) | Résultats, codes de sortie, dérive et seuils |
+| [Analyses, contrôles et couverture](docs/fr/checks.md) | Résultats, codes de sortie, dérive, seuils et liens interdits |
 | [Comparer des commits et des PR](docs/fr/comparing.md) | Verdicts, renommages, limites et CI |
 | [Préparer une refactorisation](docs/fr/planning.md) | Recommandations et vérification d’un résultat face à sa prévision |
 | [Politique et agents](docs/fr/agents.md) | Réglages, MCP et surveillance |

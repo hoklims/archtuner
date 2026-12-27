@@ -239,6 +239,8 @@ function reviewSummary(r){
     'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués'};
   add(panel,'p',r.score.comparable?'Dérive · '+drift(r.base)+' → '+drift(r.head):
     'Dérive non comparée · '+r.score.reasons.map(x=>reasons[x]||x).join(', ')+'.');
+  const rule=d=>d.rule.replace(' must not use ',' ne doit pas utiliser ');
+  const useless=d=>rule(d)+' · Cette règle ne protège rien : '+(d.empty.length?'aucun fichier lu pour '+d.empty.join(' ni pour '):'ses deux parties sont les mêmes fichiers')+'.';
   const doubt=d=>{
     const at=p=>p.line?p.file+':'+p.line:p.file;
     return {open_import_changed:()=>at(d)+' · Import non résolu ajouté, déplacé ou modifié. Il pourrait fermer un cycle.',
@@ -246,9 +248,21 @@ function reviewSummary(r){
       unread_file_changed:()=>at(d)+' · Fichier modifié mais non lu. L’import '+at(d.open)+' pourrait y mener.',
       language_without_open_imports:()=>at(d)+' · Les imports non résolus ne sont suivis qu’en TypeScript et JavaScript.',
       hard_rule_not_decided:()=>d.detail+' · Cette règle obligatoire n’a pas pu être vérifiée.',
+      forbidden_link_newly_visible:()=>at(d)+' → '+d.to+' · Lien interdit, nouveau ou déjà là sans pouvoir être vu · '+rule(d),
+      rule_removed:()=>rule(d)+' · Ce changement retire ou modifie cette règle : '+d.detail,
+      rule_without_effect:()=>useless(d),
+      type_import_in_rule:()=>at(d)+' · Import de types non résolu. Il pourrait enfreindre une règle · '+rule(d),
+      unread_file_in_rule:()=>at(d)+' · Fichier modifié mais non lu. Il pourrait enfreindre une règle · '+rule(d),
       open_imports_not_listed:()=>'Une capture ne liste pas tous ses imports non résolus.'}[d.reason]?.()||d.reason
   };
   const doubts=r.doubts||[];
+  const links=r.forbidden_links;
+  if(links){
+    for(const l of links.added.slice(0,5))add(panel,'p','Lien interdit · '+l.file+':'+l.line+' → '+l.to+' · '+rule(l)+' · '+l.reason,'mono');
+    if(links.added.length>5)add(panel,'p',links.added.length+' liens interdits nouveaux au total.');
+    if(links.existing)add(panel,'p',count(links.existing,'lien interdit était','liens interdits étaient')+' déjà là.');
+    for(const d of links.without_effect)if(!doubts.some(x=>x.reason==='rule_without_effect'&&x.rule===d.rule))add(panel,'p',useless(d));
+  }
   if(doubts.length)add(panel,'p',count(doubts.length,'doute','doutes')+' à lever.');
   for(const d of doubts.slice(0,5))add(panel,'p',doubt(d),'mono');
   if(c.newly_observed.length)add(panel,'p','La résolution de certains imports a changé. Un cycle nouvellement visible peut être antérieur à cette révision.');

@@ -67,23 +67,30 @@ fn simulate(args: &Args, mode: &str) -> R<()> {
     output(args, &raw, Some(&report))
 }
 /// These commands take their settings from the host, not from the project.
-fn note_perimeter(service: &Service, root: &str) {
+fn note_perimeter(service: &Service, root: &str, advises: bool) {
     let (opts, cfg) = (&service.opts, &service.config);
     let settings = opts.settings_info(cfg);
     let ignored = settings["ignored_project_files"].as_array().unwrap();
     let local = Path::new(root).join(".archtuner").join("policy.json");
-    let unread = ignored.iter().any(|f| f == ".archtuner/policy.json")
-        && read::<J>(&local).is_ok_and(|p| {
-            let list = p["exclude_paths"].as_array();
-            list.is_some_and(|l| !l.is_empty() && json!(l) != json!(cfg.p.exclude_paths))
-        });
+    let own = ignored.iter().any(|f| f == ".archtuner/policy.json");
+    let own = own.then(|| read::<J>(&local).ok()).flatten();
+    let differs = |key: &str, used: J| {
+        let list = own.as_ref().and_then(|p| p[key].as_array());
+        list.is_some_and(|l| !l.is_empty() && json!(l) != used)
+    };
+    let shown = local.display().to_string().replace('\\', "/");
+    if advises && differs("forbid_links", json!(cfg.p.forbid_links)) {
+        eprintln!(
+            "note: the advice does not follow forbid_links of the project, use --policy {shown}"
+        );
+    }
+    let unread = differs("exclude_paths", json!(cfg.p.exclude_paths));
     if !arch_capture::honors_excludes(&opts.root) {
         if unread || !cfg.p.exclude_paths.is_empty() {
             eprintln!("{RUST_NOTE}");
         }
     } else if unread {
-        let path = local.display().to_string().replace('\\', "/");
-        eprintln!("note: exclude_paths of the project is not applied, use --policy {path}");
+        eprintln!("note: exclude_paths of the project is not applied, use --policy {shown}");
     }
 }
 fn run() -> R<()> {
@@ -216,7 +223,8 @@ fn run() -> R<()> {
         cmd.as_str(),
         "mcp" | "verify" | "analyze" | "optimize" | "watch"
     ) {
-        note_perimeter(&service, args.get("--root", "."));
+        let advises = matches!(cmd.as_str(), "optimize" | "watch" | "mcp");
+        note_perimeter(&service, args.get("--root", "."), advises);
     }
     let db = service.db()?;
     match cmd.as_str() {

@@ -41,6 +41,35 @@ Use `archtuner scan . --portable` for a mixed repository with a root Cargo manif
 
 In JSON, `cycles.evidence.base` and `cycles.evidence.head` contain one closed path per cyclic group with the file and outgoing line from that revision. This covers pre-existing and resolved groups as well as additions. `cycles.witnesses` focuses on newly observed edges in the proposed revision.
 
+## Keeping two parts apart
+
+Write once that a part of the project must not use another one, and ArchTuner reports each link that does. Run `archtuner init .` if there is no `.archtuner/policy.json` yet, then add a line per rule to it:
+
+```json
+"forbid_links": [
+  { "from": "src/ui", "to": "src/data", "reason": "Screens go through the services." },
+  { "from": "src/billing", "to": "src/shop", "reason": "Billing stays independent." }
+]
+```
+
+`from` and `to` are a folder, a file or a pattern such as `**/*.view.ts`, written from the folder that holds `.archtuner`. In a policy given with `--policy`, they start at the project directory, or at the top of the repository for a comparison. A rule covers everything below a folder, in one direction only.
+
+- **A comparison judges the change.** In `diff`, `pr` and [`arch_diff`](agents.md#checking-a-change-before-you-read-it), a new forbidden link is a `regression`, with its file, its line and your reason. The links that were already there are counted and never blamed on a new change. When a file moves, the rules of its new place apply.
+- **`scan` and `check` judge the whole project.** They list the forbidden links, old ones included, and `check` fails if there is one. In CI, use `pr` while old links remain. They also count the unresolved imports that could break a rule unseen, which `check` accepts, but not the files that are not read. In Go, an import of a package with several files is one of them.
+- **A rule that protects nothing is reported**, for example when a name is wrong or a folder has moved. A change that makes it so is `indeterminate`, like one that removes a rule, and `check` does not pass.
+- **The advice follows the rules that you give it.** With `--policy .archtuner/policy.json`, `optimize` proposes neither a link that they forbid nor a merge of the two parts. Without it, a note says that they are ignored.
+
+Limits:
+
+- Only direct links count. If `src/ui` uses `src/shared`, which uses `src/data`, no rule is broken.
+- An import of types only counts as a link, so turning it into a real import adds none. So does a link that Rust code makes without `use`, when ArchTuner [resolves it](rust.md).
+- When one part contains the other, such as `src` and `src/data`, the smaller one can still use itself.
+- Only links between code files count. Importing a style, an image or a JSON file breaks no rule.
+- A rule sees what the map shows. An import that ArchTuner cannot resolve gives a doubt, and so does a changed file of `from` that is not read, such as `.vue` or `.kt`. Some links leave no trace: in Rust, the body of a macro of the project, a file added with `include!` or code behind a feature that is off, and elsewhere an alias set in a bundler, a script in an HTML page, `new Worker(new URL(…))`, `/// <reference path>` or a folder reached through a symbolic link.
+- Tests are not read, so the rules do not cover them.
+- Git recognizes a moved file by its content. If most of it changes at the same time, its old links count as new.
+- In Rust, `src/ui.rs` is not in the folder `src/ui`. The pattern `src/ui*` covers both.
+
 ## Tuning the policy
 
 The `settings` object in scan/check JSON and service snapshots records the origin and content fingerprint of the policy, forecast and catalog. Stateful commands keep host-controlled settings. Check `ignored_project_files` for local files that did not take effect. On an `observe` decision, `snapshot.observation` explains the opening threshold, current streak, required count and cooldown. Repeating the same source does not increment the streak.

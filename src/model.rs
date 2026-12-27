@@ -59,6 +59,14 @@ pub struct Rule {
     pub parameters: Map<String, String>,
     pub reason: String,
 }
+/// Files under `from` must not import files under `to`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Boundary {
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -86,6 +94,22 @@ pub struct Policy {
     pub execution: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbid_links: Vec<Boundary>,
+}
+impl Policy {
+    /// Paths of the settings of a folder start at that folder, also when the whole
+    /// repository is read.
+    pub fn start_at(&mut self, folder: &str) {
+        if folder.is_empty() {
+            return;
+        }
+        let parts = self.forbid_links.iter_mut();
+        let parts = parts.flat_map(|b| [&mut b.from, &mut b.to]);
+        for path in self.exclude_paths.iter_mut().chain(parts) {
+            *path = format!("{folder}{}", path.trim());
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,6 +335,30 @@ impl Config {
         }
         if !exclude_patterns(&p.exclude_paths) {
             return Err("INVALID_POLICY: exclude_paths".into());
+        }
+        if p.forbid_links.len() > 100 {
+            return Err("INVALID_POLICY: forbid_links has more than 100 rules".into());
+        }
+        for (i, b) in p.forbid_links.iter().enumerate() {
+            let problem = if !exclude_pattern(&b.from) {
+                "from must be a path such as src/ui or a pattern such as **/*.view.ts"
+            } else if !exclude_pattern(&b.to) {
+                "to must be a path such as src/ui or a pattern such as **/*.view.ts"
+            } else if b.from == b.to {
+                "from and to are the same"
+            } else if b.reason.trim().is_empty() {
+                "the reason is empty"
+            } else if b.reason.chars().count() > 180 || b.reason.chars().any(char::is_control) {
+                "the reason must be one line of 180 characters at most"
+            } else if p.forbid_links[..i].contains(b) {
+                "it is there twice"
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "INVALID_POLICY: forbid_links, rule {}: {problem}",
+                i + 1
+            ));
         }
         ids.clear();
         let mut weights = 0u32;

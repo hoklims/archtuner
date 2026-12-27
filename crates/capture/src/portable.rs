@@ -86,7 +86,39 @@ pub fn accepts_referenced_config(path: &str) -> bool {
         && path.rsplit('/').next() != Some("package.json")
 }
 
-fn test_file(path: &str) -> bool {
+/// Whether a file could hold an import, in a language that is read or not. In one
+/// that is not, a test is left out.
+pub fn holds_code(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    if script(&name) == Some(true) || language(&name).is_some() {
+        return true;
+    }
+    // `PageTest.kt` and `page_test.dart` are tests by their usual names.
+    let stem = path.rsplit_once('.').map_or("", |(stem, _)| stem);
+    if ["Test", "Tests", "Spec", "_test"]
+        .iter()
+        .any(|end| stem.ends_with(end))
+    {
+        return false;
+    }
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    matches!(
+        ext,
+        "kt" | "kts" | "scala" | "groovy" | "clj" | "cljs" | "cljc" | "swift" | "m" | "mm"
+    ) || matches!(
+        ext,
+        "dart" | "lua" | "ex" | "exs" | "erl" | "hs" | "ml" | "mli" | "fsx" | "vb"
+    ) || matches!(
+        ext,
+        "jl" | "r" | "pl" | "pm" | "zig" | "nim" | "cr" | "sol" | "elm" | "purs"
+    ) || matches!(
+        ext,
+        "ipynb" | "pyx" | "pxd" | "cshtml" | "razor" | "erb" | "ejs" | "templ"
+    )
+}
+
+/// Whether the name or the folder of a file makes it a test.
+pub fn test_file(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or("");
     path.split('/').any(|s| {
@@ -723,6 +755,8 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         js_config::Settings::new(&inv.json_configs, &inv.files),
     );
     let mut open = open::Open::default();
+    // Those of types only cannot close a cycle, but they can break a rule.
+    let mut types = open::Open::default();
     for (file, lang, imports) in &extracted {
         for import in imports {
             let result = index.resolve(
@@ -736,10 +770,11 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             let type_only = !project.runs(file, import);
             let js = matches!(*lang, "javascript" | "typescript");
             // Even when it leads back to its own file.
-            if let Some(target) = result.ok().filter(|_| js && !type_only) {
+            let list = if type_only { &mut types } else { &mut open };
+            if let Some(target) = result.ok().filter(|_| js) {
                 let others = project.others(file, import, target);
                 if !others.is_empty() {
-                    open.add(&project, file, lang, import, "several_targets", &others);
+                    list.add(&project, file, lang, import, "several_targets", &others);
                 }
             }
             match result {
@@ -769,13 +804,15 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 }
                 other => {
                     let reason = other.err().unwrap_or("self_reference");
-                    if other.is_err()
-                        && js
-                        && !type_only
-                        && !project.outside(file, &import.path, reason)
-                    {
-                        unsettled.insert(&mapping[file]);
-                        open.add(&project, file, lang, import, reason, &Set::new());
+                    let outside = match type_only {
+                        true => project.outside_types(file, &import.path, reason),
+                        false => project.outside(file, &import.path, reason),
+                    };
+                    if other.is_err() && js && !outside {
+                        if !type_only {
+                            unsettled.insert(&mapping[file]);
+                        }
+                        list.add(&project, file, lang, import, reason, &Set::new());
                     }
                     *unknown_reasons.entry(reason).or_insert(0usize) += 1;
                     if unknown.len() < MAX_UNKNOWN {
@@ -791,7 +828,10 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         }
     }
     let runtime = links.iter().filter(|(_, e)| e.count > e.type_only);
-    let open_imports = open.report(&project, runtime.map(|(link, _)| *link));
+    let mut open_imports = open.report(&project, runtime.map(|(link, _)| *link));
+    if let Some(types) = types.listed() {
+        open_imports["types"] = types;
+    }
     let mut described = Map::new();
     let mut room = MAX_DETAILS;
     for file in looping(&links) {

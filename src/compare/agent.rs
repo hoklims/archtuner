@@ -2,7 +2,7 @@
 //! `pr --base BASE --worktree`, cut down to what it needs to correct its change.
 use super::{delta, input, report};
 use crate::{cli::Args, git_input};
-use arch_engine::{J, R, service::Service};
+use arch_engine::{J, R, boundaries::warning, service::Service};
 use arch_protocol::{Backend, Fault};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, fs, path::PathBuf, sync::Arc};
@@ -109,7 +109,8 @@ impl Agent {
     }
 }
 
-/// The new failures, with the new link that breaks the rule when there is one.
+/// The new links that the project forbids, then the new failures of the other rules,
+/// with the new link that breaks the rule when there is one.
 fn broken_rules(head: &input::Scan, v: &J) -> Vec<J> {
     let rules = list(&head.summary["rules"]);
     let modules = list(&head.graph["modules"]);
@@ -128,14 +129,19 @@ fn broken_rules(head: &input::Scan, v: &J) -> Vec<J> {
         json!({"id":id,"reason":rule.map(|r| &r["reason"]),
             "file":part("file"),"line":part("line"),"to":part("to")})
     };
-    list(&v["new_rule_failures"]).iter().map(describe).collect()
+    let forbidden = list(&v["forbidden_links"]["added"]).iter().map(|link| {
+        json!({"id":link["rule"],"reason":link["reason"],
+            "file":link["file"],"line":link["line"],"to":link["to"]})
+    });
+    let others = list(&v["new_rule_failures"]).iter().map(describe);
+    forbidden.chain(others).collect()
 }
 
 fn list(j: &J) -> &[J] {
     j.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn answer(v: &J, rules: Vec<J>) -> J {
+fn answer(v: &J, mut rules: Vec<J>) -> J {
     let mut cycles = Vec::new();
     for (key, kind) in [
         ("added", "new"),
@@ -163,6 +169,7 @@ fn answer(v: &J, rules: Vec<J>) -> J {
     let files = list(&v["files"]);
     let mapped = files.iter().filter(|f| f["module"] == true).count();
     let base = v["base"]["commit"].as_str().unwrap_or_default();
+    let forbidden = !list(&v["forbidden_links"]["added"]).is_empty();
     let summary = match v["status"].as_str() {
         Some("regression") => {
             let link = |s: &J| {
@@ -178,15 +185,19 @@ fn answer(v: &J, rules: Vec<J>) -> J {
             }
             if let Some(rule) = rules.first() {
                 let text = |key: &str| rule[key].as_str().unwrap_or("?");
-                out += &format!(
-                    "It breaks the hard rule {} ({})",
-                    text("id"),
-                    text("reason")
-                );
+                let (id, reason) = (text("id"), text("reason"));
+                out += &if forbidden {
+                    format!("It breaks the rule “{id}” ({reason})")
+                } else {
+                    format!("It breaks the hard rule {id} ({reason})")
+                };
                 if !rule["file"].is_null() {
                     out += &format!(" with the link {}", link(rule));
                 }
                 out += ". ";
+                if forbidden && rules.len() > 1 {
+                    out += &format!("See broken_rules for {} more. ", rules.len() - 1);
+                }
             }
             out + "Correct it, then ask again."
         }
@@ -195,20 +206,46 @@ fn answer(v: &J, rules: Vec<J>) -> J {
              already committed, give the commit or the branch where it started.",
             &base[..base.len().min(12)]
         ),
-        Some("clear") => "No new dependency cycle was seen. This does not prove that none exists, \
-             and older cycles can remain."
-            .into(),
-        _ => "Not an approval: this change could hide a new dependency cycle, or could not be \
-              compared. The doubts say why."
-            .into(),
+        Some("clear") => {
+            let links = &v["forbidden_links"];
+            let (what, old) = match links["existing"].as_u64() {
+                Some(1..) => ("cycle or forbidden link", "cycles and forbidden links"),
+                Some(0) => ("cycle or forbidden link", "cycles"),
+                None => ("cycle", "cycles"),
+            };
+            format!(
+                "No new dependency {what} was seen. This does not prove that none exists, and \
+                 older {old} can remain."
+            )
+        }
+        _ => {
+            let what = match v["forbidden_links"] {
+                J::Null => "cycle",
+                _ => "cycle or a forbidden link",
+            };
+            format!(
+                "Not an approval: this change could hide a new dependency {what}, or could not be \
+                 compared. The doubts say why."
+            )
+        }
     };
-    let omitted = json!({"cycles":cycles.len().saturating_sub(LISTED),
+    let useless = report::useless(v).map(|rule| format!(" {}", warning(rule, str::to_owned)));
+    let summary = summary + &useless.take(LISTED).collect::<String>();
+    let mut omitted = json!({"cycles":cycles.len().saturating_sub(LISTED),
         "doubts":doubts.len().saturating_sub(LISTED)});
+    if forbidden {
+        omitted["broken_rules"] = json!(rules.len().saturating_sub(LISTED));
+        rules.truncate(LISTED);
+    }
     cycles.truncate(LISTED);
     json!({"status":v["status"],"summary":summary,"base":base,
         "changed_files":{"count":files.len(),"in_map":mapped},
         "cycles":cycles,"broken_rules":rules,
         "doubts":doubts.iter().take(LISTED).collect::<Vec<_>>(),"omitted":omitted})
+}
+
+fn limited(reason: &str) -> String {
+    format!("The two versions cannot be fully compared: {reason}.")
 }
 
 /// Each reason not to conclude, with its place when there is one.
@@ -236,7 +273,13 @@ fn doubts(v: &J) -> Vec<J> {
         let reason = d["reason"].as_str().unwrap_or("?");
         out.push(item(reason, d, report::doubt(d, str::to_owned)));
     }
+    let reasons = list(&v["score"]["reasons"]).iter().filter_map(J::as_str);
     if v["status"] != "indeterminate" || !list(&v["doubts"]).is_empty() {
+        // A doubt about a rule does not say that the settings changed.
+        let settings = reasons.filter(|r| r.starts_with("different "));
+        for reason in settings.filter(|_| v["status"] == "indeterminate") {
+            out.push(item("limited_comparison", &J::Null, limited(reason)));
+        }
         return out;
     }
     let new = [&v["imports"]["added"], &v["qualified_paths"]["added"]];
@@ -246,14 +289,12 @@ fn doubts(v: &J) -> Vec<J> {
         let message = format!("{} · {message}", place(i));
         out.push(item("unresolved_reference", i, message));
     }
-    let reasons = list(&v["score"]["reasons"]).iter().filter_map(J::as_str);
     let imports = "incomplete import coverage";
     for reason in reasons
         .clone()
         .filter(|r| *r != imports && !r.starts_with("new unresolved"))
     {
-        let message = format!("The two versions cannot be fully compared: {reason}.");
-        out.push(item("limited_comparison", &J::Null, message));
+        out.push(item("limited_comparison", &J::Null, limited(reason)));
     }
     // Always true for some projects, so only when nothing says more.
     if out.is_empty() && reasons.clone().any(|r| r == imports) {

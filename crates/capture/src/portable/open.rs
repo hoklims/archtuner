@@ -132,6 +132,12 @@ impl<'a> Project<'a> {
         asset(path) && !self.stems.contains(&name)
     }
 
+    /// The same for an import of types.
+    pub fn outside_types(&self, file: &str, path: &str, reason: &str) -> bool {
+        let named = reason == "package_or_alias" && !self.based(file, path);
+        self.outside(file, path, reason) || named && self.js.describes(file, path)
+    }
+
     /// The code to which a manifest leads with this path when no source fits: a
     /// test, a file too large to read or one that is never read. A file of a build
     /// folder counts as the source that it comes from.
@@ -238,11 +244,24 @@ struct Item<'a> {
     id: String,
     /// See `asked_id`.
     asked: Option<String>,
+    /// The files to which it is known to lead besides the link of the graph, or the
+    /// path of a relative import, without the ending that it leaves out.
+    toward: Vec<String>,
     /// See `JsResolver::borrows`.
     borrowed: bool,
     /// Tests that this import leads to.
     tests: Set<&'a str>,
     guess: Guess,
+}
+
+impl Item<'_> {
+    fn place(&self) -> Value {
+        let mut item = json!({"file":self.file,"line":self.line,"reason":self.reason,"id":self.id});
+        if !self.toward.is_empty() {
+            item["toward"] = json!(self.toward);
+        }
+        item
+    }
 }
 
 /// The first imports that can lead anywhere, and the number of them all.
@@ -283,6 +302,7 @@ impl<'a> Open<'a> {
         let sources = project.candidates(file, lang, import, project.sources);
         let tests = project.candidates(file, lang, import, project.tests);
         let (mut sources, mut tests) = (sources.unwrap_or_default(), tests.unwrap_or_default());
+        let known: Vec<_> = others.iter().cloned().collect();
         sources.extend(others.iter().map(String::as_str));
         let others = others.iter().filter_map(|f| project.tests.get_key_value(f));
         tests.extend(others.map(|(f, _)| f.as_str()));
@@ -293,6 +313,13 @@ impl<'a> Open<'a> {
             reason,
             id: digest(json!([place, sources, tests, settings]).to_string()),
             asked: (!path.is_empty()).then(|| asked_id(&target)),
+            toward: match path.starts_with('.') {
+                _ if !known.is_empty() => known,
+                true => join(dir(file), path.split('?').next().unwrap_or(""))
+                    .into_iter()
+                    .collect(),
+                false => Vec::new(),
+            },
             borrowed: reason == "package_or_alias"
                 && project.js.borrows(file, path)
                 && !project.based(file, path),
@@ -415,6 +442,12 @@ impl<'a> Open<'a> {
             .collect()
     }
 
+    /// The items alone, if there are any.
+    pub fn listed(&self) -> Option<Value> {
+        let items: Vec<_> = self.items.iter().map(Item::place).collect();
+        (!items.is_empty()).then(|| json!({"truncated":self.count > MAX_UNKNOWN,"items":items}))
+    }
+
     /// `links` are those that exist at runtime.
     pub fn report(
         &self,
@@ -423,7 +456,7 @@ impl<'a> Open<'a> {
     ) -> Value {
         let items = self.items.iter();
         let items = items.map(|i| {
-            let mut item = json!({"file":i.file,"line":i.line,"reason":i.reason,"id":i.id});
+            let mut item = i.place();
             if let Some(asked) = &i.asked {
                 item["asked"] = json!(asked);
             }

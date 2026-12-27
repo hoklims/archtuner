@@ -13,11 +13,11 @@ Merge the printed entry into your client's MCP configuration. For [Codex](https:
 
 ## Checking a change before you read it
 
-`arch_diff` tells the agent whether its work in progress closes a dependency cycle or breaks a hard rule, files that are not committed yet included. Add this to your project rules:
+`arch_diff` tells the agent whether its work in progress closes a dependency cycle or breaks a rule of the project, such as [a link that you forbid](checks.md#keeping-two-parts-apart), files that are not committed yet included. Add this to your project rules:
 
 > Before you hand over a change, call arch_diff with the commit or the branch where the work started. On `regression`, correct the link that it names, then ask again. `indeterminate` is a doubt and not an approval: read its reasons and report them.
 
-The answer has a `status`, a `summary`, the path of each new cycle with files and lines, and the reasons of each doubt. It reads the whole Git repository, writes nothing in it and runs no project code. You get the same answer with
+The answer has a `status`, a `summary`, the path of each new cycle with files and lines, the broken rules with the link and your reason, and the reasons of each doubt. It reads the whole Git repository, writes nothing in it and runs no project code. You get the same answer with
 
 ```sh
 archtuner pr --base main --worktree
