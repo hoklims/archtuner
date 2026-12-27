@@ -182,24 +182,35 @@ impl Modules {
         // A module that depends on itself stays in a loop until that link is cut.
         let own = |i: &usize| self.arcs[*i].ends.0 == self.arcs[*i].ends.1;
         let (own, inside): (Vec<_>, Vec<_>) = inside.into_iter().partition(own);
-        let list: Vec<_> = inside.iter().map(|&i| self.arcs[i]).collect();
+        // A loop that only joins tied modules can stay: nobody pays for their links in
+        // the search, and most come back below.
+        let tied = |a: &Arc| self.tied[a.ends.0] && self.tied[a.ends.1];
+        let list = inside.iter().map(|&i| self.arcs[i]).map(|a| Arc {
+            uses: if tied(&a) { 0 } else { a.uses },
+            ..a
+        });
         let work = budget.0 / 10;
         budget.spend(work)?;
-        let (cut, least) = fewest(self.size.len(), &list, work);
+        let (cut, least) = fewest(self.size.len(), &list.collect::<Vec<_>>(), work)?;
         let mut cut: Set<_> = cut.into_iter().map(|i| inside[i]).collect();
-        // Leave out a link that opens nothing, the heaviest first.
-        let mut kept = vec![Vec::new(); self.size.len()];
+        // Leave out a link that frees nobody, the heaviest first.
+        let mut next = vec![Vec::new(); self.size.len()];
+        let mut previous = next.clone();
         for i in inside.iter().filter(|i| !cut.contains(i)) {
-            kept[self.arcs[*i].ends.0].push(self.arcs[*i].ends.1);
+            let (a, b) = self.arcs[*i].ends;
+            next[a].push(b);
+            previous[b].push(a);
         }
         let mut heavy: Vec<_> = cut.iter().copied().collect();
         heavy.sort_by_key(|&i| (Reverse(self.arcs[i].uses), i));
         for i in heavy {
-            budget.spend(inside.len())?;
+            budget.spend(2 * inside.len())?;
             let (a, b) = self.arcs[i].ends;
-            if !leads(&kept, b, a) {
+            let (after, before) = (reach(&next, b), reach(&previous, a));
+            if after.intersection(&before).all(|&v| self.tied[v]) {
                 cut.remove(&i);
-                kept[a].push(b);
+                next[a].push(b);
+                previous[b].push(a);
             }
         }
         let extra: i128 = own.iter().map(|&i| self.arcs[i].uses).sum();
@@ -211,16 +222,14 @@ impl Modules {
 /// Steps charged for each link of a pass over a group, against one for a plain walk.
 const SORTED: usize = 4;
 
-fn leads(next: &[Vec<usize>], from: usize, to: usize) -> bool {
+/// This module and all those that it leads to.
+fn reach(next: &[Vec<usize>], from: usize) -> Set<usize> {
     let mut seen = Set::from([from]);
     let mut open = vec![from];
     while let Some(v) = open.pop() {
-        if v == to {
-            return true;
-        }
         open.extend(next[v].iter().filter(|&&w| seen.insert(w)));
     }
-    false
+    seen
 }
 
 /// The links of two trees that join the first module to all the others, both ways,
@@ -365,9 +374,11 @@ pub(super) fn plan(
         json!({"from":from,"to":to,"file":site["file"],"line":site["line"],
             "uses":e.uses,"cycle_modules":left,"group":group})
     };
-    let total = cuts.iter().map(|(_, e, _)| e.uses);
-    json!({"status":status,"links":cuts.len(),"uses":total.fold(0, u64::saturating_add),
-        "least_uses":u64::try_from(least).unwrap_or(u64::MAX),"cycle_modules":cycle,
+    let total: i128 = cuts.iter().map(|(_, e, _)| i128::from(e.uses)).sum();
+    // Two numbers too large to be written never look equal by accident.
+    let short = u64::MAX - u64::from(least < total);
+    json!({"status":status,"links":cuts.len(),"uses":u64::try_from(total).unwrap_or(u64::MAX),
+        "least_uses":u64::try_from(least).unwrap_or(short),"cycle_modules":cycle,
         "remaining":remaining,"steps":cuts.iter().map(step).collect::<Vec<_>>()})
 }
 
@@ -426,11 +437,14 @@ mod tests {
         assert_eq!(p["uses"], uses);
         assert_eq!(p["remaining"], cycle(&left));
         assert_eq!(p["status"] == "complete", cycle(&left) == 0);
-        // Putting any of these links back closes a loop again.
+        // Putting any of these links back catches a module again.
+        let end = cycle(&left);
         for s in steps {
-            let links: Set<_> = left.keys().cloned().collect();
-            let (a, b) = (s["from"].as_str().unwrap(), s["to"].as_str().unwrap());
-            assert!(a == b || path(&links, b, a), "{a} {b}");
+            let link = ["from", "to"].map(|k| s[k].as_str().unwrap().to_owned());
+            let link: (String, String) = link.into();
+            left.insert(link.clone(), 1);
+            assert!(cycle(&left) > end, "{link:?} {p}");
+            left.remove(&link);
         }
     }
 
@@ -659,8 +673,8 @@ mod tests {
             .collect();
         let raw = graph(&links);
         let status = |work| plan(&raw, &uses(&raw), |_| false, work)["status"].clone();
-        assert_eq!(status(70_000), "too_large");
-        assert_eq!(status(80_000), "complete");
+        assert_eq!(status(80_000), "too_large");
+        assert_eq!(status(85_000), "complete");
     }
 
     #[test]
@@ -721,6 +735,109 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_between_modules_that_stay_in_one_anyway_is_left_alone() {
+        // Each generated file holds a or b in a loop, whatever is cut.
+        let tied = [
+            ("gen1", "a", 1),
+            ("a", "gen1", 1),
+            ("gen2", "b", 1),
+            ("b", "gen2", 1),
+            ("a", "b", 100),
+            ("b", "a", 100),
+        ];
+        let p = compute(&graph(&tied));
+        assert_eq!(
+            p,
+            json!({"status":"partial","links":0,"uses":0,"least_uses":0,"cycle_modules":4,
+                "remaining":4,"steps":[]})
+        );
+        // Now x is free once one of these links goes: b -> a costs far more than a -> x,
+        // and nothing says that this path is the lightest.
+        let raw = graph(&[&tied[..], &[("a", "x", 1), ("x", "b", 50)]].concat());
+        let p = compute(&raw);
+        assert_eq!(
+            (&p["cycle_modules"], &p["remaining"]),
+            (&json!(5), &json!(4))
+        );
+        assert!(p["least_uses"].as_u64() <= Some(1), "{p}");
+        follow(&raw, &p);
+    }
+
+    #[test]
+    fn every_choice_of_links_confirms_the_path() {
+        let names = ["gen1", "gen2", "a", "b", "c", "d"];
+        let mut seed = 3u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut open = 0;
+        let mut extra = 0;
+        let mut seen = 0;
+        for round in 0..600 {
+            let mut links = Vec::new();
+            for a in names {
+                for b in names {
+                    let dense = if a == b { 10 } else { 20 + round % 30 };
+                    if next(100) < dense {
+                        links.push((a, b, next(7)));
+                    }
+                }
+            }
+            let is_free =
+                |l: &(&str, &str, u64)| !l.0.starts_with("gen") && !l.1.starts_with("gen");
+            let (free, fixed): (Vec<_>, Vec<_>) = links.iter().copied().partition(is_free);
+            let raw = graph(&links);
+            let p = compute(&raw);
+            if p.is_null() || free.len() > 9 {
+                continue;
+            }
+            follow(&raw, &p);
+            // Modules in loops and uses, for every set of links to cut.
+            let results = (0..1usize << free.len()).map(|set| {
+                let cut = |i: &usize| set & (1 << i) != 0;
+                let uses: u64 = (0..free.len()).filter(cut).map(|i| free[i].2).sum();
+                let kept = (0..free.len()).filter(|i| !cut(i)).map(|i| free[i]);
+                let kept: Vec<_> = fixed.iter().copied().chain(kept).collect();
+                let caught: Set<_> = cyclic(&kept, |l| (l.0, l.1))
+                    .concat()
+                    .iter()
+                    .map(|l| l.0)
+                    .collect();
+                (caught.len() as u64, uses)
+            });
+            let (left, best) = results.min().unwrap();
+            let [remaining, least, uses] =
+                ["remaining", "least_uses", "uses"].map(|k| p[k].as_u64().unwrap());
+            assert_eq!(remaining, left, "{p}");
+            assert!(
+                least <= best && best <= uses,
+                "{least} {best} {uses} {links:?}"
+            );
+            seen += 1;
+            open += usize::from(least < uses);
+            extra += uses - best;
+        }
+        // The bound is loose only with two groups of generated files.
+        assert!(
+            seen > 500 && open < 6 && extra == 0,
+            "{seen} {open} {extra}"
+        );
+    }
+
+    #[test]
+    fn numbers_too_large_to_be_written_prove_nothing() {
+        let max = u64::MAX;
+        let p = compute(&graph(&[
+            ("a", "b", max),
+            ("b", "a", max),
+            ("c", "d", max),
+            ("d", "c", max),
+        ]));
+        assert_eq!((&p["uses"], &p["least_uses"]), (&json!(max), &json!(max)));
+    }
+
+    #[test]
     fn a_module_that_stays_in_a_loop_does_not_count_as_free() {
         // Two uses for each module of the other pair, against three for y alone: x
         // depends on itself.
@@ -746,6 +863,34 @@ mod tests {
         ]);
         let p = compute(&raw);
         assert_eq!(cuts(&p), ["c-d", "a-b"]);
+        follow(&raw, &p);
+        // Cutting every link that enters a frees nobody either.
+        let raw = graph(&[
+            ("gen1", "gen2", 1),
+            ("gen2", "a", 1),
+            ("a", "gen1", 1),
+            ("a", "b", 9),
+            ("a", "c", 9),
+            ("b", "a", 1),
+            ("c", "a", 1),
+            ("b", "c", 9),
+            ("c", "b", 5),
+            ("x", "y", 4),
+            ("y", "x", 9),
+        ]);
+        let p = compute(&raw);
+        assert_eq!(cuts(&p), ["x-y", "c-a", "c-b", "b-a"]);
+        follow(&raw, &p);
+        // Without y, x is alone: both are free.
+        let raw = graph(&[
+            ("c", "d", 5),
+            ("d", "c", 9),
+            ("x", "y", 9),
+            ("y", "x", 3),
+            ("y", "y", 1),
+        ]);
+        let p = compute(&raw);
+        assert_eq!(cuts(&p), ["y-y", "y-x", "c-d"]);
         follow(&raw, &p);
         // The link of a module to itself goes with those that enter it.
         let raw = graph(&[

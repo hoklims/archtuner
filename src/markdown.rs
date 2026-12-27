@@ -277,10 +277,12 @@ fn cut_plan(out: &mut String, p: &J) {
     )
     .unwrap();
     match &p["least_uses"] {
-        // A report stored by an earlier version.
-        J::Null => out.push_str("Un chemin avec moins d’usages peut exister.\n\n"),
         least if *least == p["uses"] => {
             out.push_str("Aucun autre chemin ne demande moins d’usages.\n\n");
+        }
+        // Nothing is known, as in a report stored by an earlier version.
+        least if least.as_u64().is_none_or(|n| n == 0) => {
+            out.push_str("Un chemin avec moins d’usages peut exister.\n\n");
         }
         least => {
             writeln!(
@@ -559,6 +561,8 @@ mod tests {
         let text = report(&plan);
         assert!(text.contains("mais jamais moins de 2."), "{text}");
         assert!(!text.contains("Aucun autre chemin"), "{text}");
+        plan["least_uses"] = json!(0);
+        assert!(report(&plan).contains("Un chemin avec moins d’usages peut exister."));
         // As stored by an earlier version.
         plan.as_object_mut().unwrap().remove("least_uses");
         for step in plan["steps"].as_array_mut().unwrap() {

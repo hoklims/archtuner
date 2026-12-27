@@ -23,8 +23,8 @@ enum State {
 }
 
 /// The places of the arcs to cut, for the fewest uses found within `work` steps, and
-/// the uses that no other choice can avoid.
-pub(super) fn fewest(n: usize, arcs: &[Arc], work: usize) -> (Vec<usize>, i128) {
+/// the uses that no other choice can avoid. `None` when this is not enough to find any.
+pub(super) fn fewest(n: usize, arcs: &[Arc], work: usize) -> Option<(Vec<usize>, i128)> {
     // Of two opposite links, one always goes: pay the lighter one now, and only
     // search with the difference.
     let mut pairs = Map::<(usize, usize), [Option<usize>; 2]>::new();
@@ -90,7 +90,7 @@ pub(super) fn fewest(n: usize, arcs: &[Arc], work: usize) -> (Vec<usize>, i128) 
             ..*a
         });
         let mut search = Search::new(ids.len(), local.collect(), share as usize);
-        least += search.run();
+        least += search.run()?;
         for (v, i) in ids {
             place[v] = search.place[i];
         }
@@ -99,7 +99,7 @@ pub(super) fn fewest(n: usize, arcs: &[Arc], work: usize) -> (Vec<usize>, i128) 
     let rank = |v: usize| (std::cmp::Reverse(component[v]), place[v]);
     let back = |a: &Arc| rank(a.ends.0) > rank(a.ends.1);
     let cut = (0..arcs.len()).filter(|&i| back(&arcs[i]));
-    (cut.collect(), least)
+    Some((cut.collect(), least))
 }
 
 /// One group, where every module leads to all the others.
@@ -245,7 +245,7 @@ impl Search {
 
     /// Give each loop a part of the uses of its links, until none remains: these
     /// parts add up to uses that nobody can avoid. `None` when this branch cannot
-    /// do better than the best order.
+    /// do better than the best order, or without any work left.
     fn pack(&mut self, paid: i128) -> Option<Packed> {
         let n = self.out.len();
         let arcs = self.arcs.iter().zip(&self.state);
@@ -272,7 +272,7 @@ impl Search {
             on[root] = 0;
             path.push(root);
             while let Some(&u) = path.last() {
-                self.work = self.work.saturating_sub(1);
+                self.work = self.work.checked_sub(1)?;
                 let Some(&i) = self.out[u].get(next[u]) else {
                     closed[u] = true;
                     found.order.push(u);
@@ -320,18 +320,21 @@ impl Search {
     }
 
     /// Look for the best order. The result is what nobody can avoid.
-    fn run(&mut self) -> i128 {
+    fn run(&mut self) -> Option<i128> {
         let mut open: Vec<Branch> = Vec::new();
         let (mut paid, mut least) = (0, 0);
         let mut cut_short = i128::MAX;
         'search: loop {
-            if self.work == 0 && !self.place.is_empty() {
+            let found = if least.max(paid) < self.uses {
+                self.pack(paid)
+            } else {
+                None
+            };
+            if self.work == 0 && found.is_none() {
                 cut_short = least.max(paid);
                 break;
             }
-            if least.max(paid) < self.uses
-                && let Some(found) = self.pack(paid)
-            {
+            if let Some(found) = found {
                 least = least.max(found.least);
                 self.offer(&found.order);
                 if least < self.uses && !found.ring.is_empty() {
@@ -378,7 +381,7 @@ impl Search {
                 cut_short = cut_short.min(branch.least.max(branch.paid + self.arcs[i].uses));
             }
         }
-        cut_short.min(self.uses)
+        (!self.place.is_empty()).then(|| cut_short.min(self.uses))
     }
 }
 
@@ -444,7 +447,7 @@ mod tests {
         for round in 0..1_000 {
             let n = 2 + round % 10;
             let arcs = random(n, 15 + (round as u64 % 7) * 12, &mut seed);
-            let (cut, least) = fewest(n, &arcs, 10_000_000);
+            let (cut, least) = fewest(n, &arcs, 10_000_000).unwrap();
             let uses = check(n, &arcs, &cut);
             assert_eq!((uses, least), (exact(n, &arcs), uses), "{round}");
         }
@@ -457,16 +460,17 @@ mod tests {
         for round in 0..150 {
             let arcs = random(12, 45, &mut seed);
             let best = exact(12, &arcs);
+            assert_eq!(fewest(12, &arcs, 10), None);
             for (work, (extra, missing, proven)) in
-                [0, 1_000, 5_000, 20_000].into_iter().zip(&mut all)
+                [400, 1_000, 5_000, 20_000].into_iter().zip(&mut all)
             {
-                let (cut, least) = fewest(12, &arcs, work);
+                let (cut, least) = fewest(12, &arcs, work).unwrap();
                 let uses = check(12, &arcs, &cut);
                 assert!(
                     least <= best && best <= uses,
                     "{round} {work}: {least} {best} {uses}"
                 );
-                assert_eq!(fewest(12, &arcs, work), (cut, least));
+                assert_eq!(fewest(12, &arcs, work), Some((cut, least)));
                 *extra += uses - best;
                 *missing += best - least;
                 *proven += usize::from(least == uses);
@@ -486,16 +490,16 @@ mod tests {
             fixed,
         };
         let arcs = [arc(0, 1, 3, false), arc(1, 0, 5, false)];
-        assert_eq!(fewest(2, &arcs, 100), (vec![0], 3));
+        assert_eq!(fewest(2, &arcs, 100).unwrap(), (vec![0], 3));
         let arcs = [arc(0, 1, 3, true), arc(1, 0, 5, false)];
-        assert_eq!(fewest(2, &arcs, 100), (vec![1], 5));
+        assert_eq!(fewest(2, &arcs, 100).unwrap(), (vec![1], 5));
         // A light link that stays never pays for the heavy one that it opposes.
         let more = [arc(1, 2, 1, false), arc(2, 0, 1, false)];
         let arcs = [&[arc(0, 1, 1, true), arc(1, 0, 50, false)], &more[..]].concat();
-        assert_eq!(fewest(3, &arcs, 100), (vec![1, 2], 51));
+        assert_eq!(fewest(3, &arcs, 100).unwrap(), (vec![1, 2], 51));
         // The usual example of a ring that shares nothing with another pair.
         let ring = [arc(0, 1, 8, false), arc(1, 2, 5, false), arc(2, 0, 2, true)];
-        assert_eq!(fewest(3, &ring, 100), (vec![1], 5));
-        assert_eq!(fewest(3, &[], 100), (vec![], 0));
+        assert_eq!(fewest(3, &ring, 100).unwrap(), (vec![1], 5));
+        assert_eq!(fewest(3, &[], 100).unwrap(), (vec![], 0));
     }
 }
