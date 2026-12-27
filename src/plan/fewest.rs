@@ -58,7 +58,8 @@ pub(super) fn fewest(n: usize, arcs: &[Arc], work: usize) -> (Vec<usize>, i128) 
             )
         };
         least += light.uses;
-        let uses = heavy.uses - light.uses;
+        // A fixed link can be the lighter one.
+        let uses = (heavy.uses - light.uses).max(0);
         if heavy.fixed || uses > 0 {
             left.push(Arc { uses, ..heavy });
         }
@@ -123,7 +124,8 @@ struct Branch {
     paid: i128,
 }
 
-/// What the loops found in the links that are not cut say.
+/// What the loops found in the links that are not cut say. The search goes on from
+/// the first one: on real projects, it does better than from the shortest one.
 struct Packed {
     least: i128,
     ring: Vec<usize>,
@@ -220,6 +222,7 @@ impl Search {
                 if gain > 0 {
                     uses -= gain;
                     let (low, high) = (at.min(to), at.max(to));
+                    self.work = self.work.saturating_sub(high - low);
                     if at < to {
                         order[low..=high].rotate_left(1);
                     } else {
@@ -262,7 +265,6 @@ impl Search {
             ring: Vec::new(),
             order: Vec::with_capacity(n),
         };
-        let mut choice = (usize::MAX, 0);
         for root in 0..n {
             if closed[root] {
                 continue;
@@ -308,8 +310,7 @@ impl Search {
                 for u in path.drain(stay..) {
                     on[u] = NONE;
                 }
-                if (free.len(), -part) < choice {
-                    choice = (free.len(), -part);
+                if found.ring.is_empty() {
                     found.ring = free;
                 }
             }
@@ -387,17 +388,19 @@ mod tests {
 
     /// The fewest uses over every order of the modules.
     fn exact(n: usize, arcs: &[Arc]) -> i128 {
+        const FIXED: i128 = 1 << 40;
+        let mut uses = vec![vec![0; n]; n];
+        for a in arcs {
+            uses[a.ends.0][a.ends.1] = if a.fixed { FIXED } else { a.uses };
+        }
         let mut best = vec![i128::MAX; 1 << n];
         best[0] = 0;
         for set in 1..1usize << n {
             for last in (0..n).filter(|v| set & (1 << v) != 0) {
                 let before = set & !(1 << last);
-                let back = |a: &&Arc| a.ends.0 == last && before & (1 << a.ends.1) != 0;
-                let back: Vec<_> = arcs.iter().filter(back).collect();
-                if best[before] < i128::MAX && !back.iter().any(|a| a.fixed) {
-                    let uses = best[before] + back.iter().map(|a| a.uses).sum::<i128>();
-                    best[set] = best[set].min(uses);
-                }
+                let back = (0..n).filter(|v| before & (1 << v) != 0);
+                let back: i128 = back.map(|v| uses[last][v]).sum();
+                best[set] = best[set].min(best[before] + back);
             }
         }
         best[(1 << n) - 1]
@@ -420,11 +423,12 @@ mod tests {
             (*seed >> 33) % n
         };
         let mut arcs = Vec::new();
+        let up = next(2) == 0;
         for a in 0..n {
             for b in (0..n).filter(|b| *b != a) {
                 if next(100) < dense {
                     // Fixed links that all go one way never make a loop alone.
-                    let fixed = a < b && next(6) == 0;
+                    let fixed = (a < b) == up && next(6) == 0;
                     let uses = i128::from(next(9));
                     let ends = (a, b);
                     arcs.push(Arc { ends, uses, fixed });
@@ -437,8 +441,8 @@ mod tests {
     #[test]
     fn the_search_finds_the_fewest_uses_of_small_graphs() {
         let mut seed = 11;
-        for round in 0..400 {
-            let n = 2 + round % 8;
+        for round in 0..1_000 {
+            let n = 2 + round % 10;
             let arcs = random(n, 15 + (round as u64 % 7) * 12, &mut seed);
             let (cut, least) = fewest(n, &arcs, 10_000_000);
             let uses = check(n, &arcs, &cut);
@@ -449,22 +453,29 @@ mod tests {
     #[test]
     fn a_search_cut_short_gives_a_valid_answer_and_an_honest_bound() {
         let mut seed = 5;
-        let mut open = 0;
-        for round in 0..60 {
-            let arcs = random(11, 45, &mut seed);
-            let best = exact(11, &arcs);
-            for work in [0, 200, 2_000, 20_000] {
-                let (cut, least) = fewest(11, &arcs, work);
-                let uses = check(11, &arcs, &cut);
+        let mut all = [(0, 0, 0); 4];
+        for round in 0..150 {
+            let arcs = random(12, 45, &mut seed);
+            let best = exact(12, &arcs);
+            for (work, (extra, missing, proven)) in
+                [0, 1_000, 5_000, 20_000].into_iter().zip(&mut all)
+            {
+                let (cut, least) = fewest(12, &arcs, work);
+                let uses = check(12, &arcs, &cut);
                 assert!(
                     least <= best && best <= uses,
                     "{round} {work}: {least} {best} {uses}"
                 );
-                open += usize::from(least < uses);
-                assert_eq!(fewest(11, &arcs, work), (cut, least));
+                assert_eq!(fewest(12, &arcs, work), (cut, least));
+                *extra += uses - best;
+                *missing += best - least;
+                *proven += usize::from(least == uses);
             }
         }
-        assert!(open > 20, "{open}");
+        // Uses above the fewest, uses missing in the bound, and graphs that are sure.
+        let (first, last) = (all[0], all[3]);
+        assert!(first.0 < 260 && last.0 < 20, "{all:?}");
+        assert!(last.1 < 330 && last.2 > 105, "{all:?}");
     }
 
     #[test]
@@ -478,6 +489,10 @@ mod tests {
         assert_eq!(fewest(2, &arcs, 100), (vec![0], 3));
         let arcs = [arc(0, 1, 3, true), arc(1, 0, 5, false)];
         assert_eq!(fewest(2, &arcs, 100), (vec![1], 5));
+        // A light link that stays never pays for the heavy one that it opposes.
+        let more = [arc(1, 2, 1, false), arc(2, 0, 1, false)];
+        let arcs = [&[arc(0, 1, 1, true), arc(1, 0, 50, false)], &more[..]].concat();
+        assert_eq!(fewest(3, &arcs, 100), (vec![1, 2], 51));
         // The usual example of a ring that shares nothing with another pair.
         let ring = [arc(0, 1, 8, false), arc(1, 2, 5, false), arc(2, 0, 2, true)];
         assert_eq!(fewest(3, &ring, 100), (vec![1], 5));
