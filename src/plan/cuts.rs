@@ -1,5 +1,9 @@
-//! Links to cut until no loop remains, starting with the most useful for their uses.
-use super::links::{Link, candidates, components, cyclic, index};
+//! The path to no loop: the links to cut for the fewest uses, starting with those
+//! that free the most modules.
+use super::{
+    fewest::{Arc, fewest},
+    links::{Link, components, cyclic, index},
+};
 use crate::{
     J,
     model::{site, type_only},
@@ -7,18 +11,15 @@ use crate::{
 use serde_json::json;
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BTreeMap as Map, BTreeSet as Set},
+    collections::{BTreeMap as Map, BTreeSet as Set, VecDeque},
 };
-
-/// Steps charged for each link of a pass that sorts, against one for a plain walk.
-const SORTED: usize = 32;
 
 struct Edge<'a> {
     link: &'a Link,
     /// Numbers of the two modules, in natural order of the links.
     ends: (usize, usize),
     uses: u64,
-    /// Cutting it is allowed and can open a loop.
+    /// Neither module is one to leave alone.
     free: bool,
 }
 
@@ -31,199 +32,232 @@ impl Budget {
     }
 }
 
-fn loops<'a>(links: impl IntoIterator<Item = &'a Edge<'a>>) -> Vec<Vec<&'a Edge<'a>>> {
-    cyclic(links, |e| e.ends)
+/// Links to cut together, and the modules that they free.
+struct Move {
+    arcs: Vec<usize>,
+    uses: i128,
+    freed: usize,
 }
-/// Modules caught in these loops. Each one has a link that leaves it.
-fn modules(groups: &[Vec<&Edge>]) -> usize {
+impl Move {
+    /// Most modules for its uses first, then the lightest.
+    fn order(&self, other: &Self) -> Ordering {
+        let value = |a: &Self, b: &Self| a.freed as i128 * b.uses.max(1);
+        let ratio = value(other, self).cmp(&value(self, other));
+        let light = (self.uses, self.arcs.len(), &self.arcs);
+        ratio.then_with(|| light.cmp(&(other.uses, other.arcs.len(), &other.arcs)))
+    }
+}
+
+/// The modules and their links. Those that no cut can separate count as one.
+struct Modules {
+    size: Vec<usize>,
+    /// They stay in a loop whatever is cut.
+    tied: Vec<bool>,
+    arcs: Vec<Arc>,
+}
+
+impl Modules {
+    fn loops(&self, arcs: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
+        cyclic(arcs, |i| self.arcs[i].ends)
+    }
+
+    /// The best cuts of a loop, the first one last: one link, or all those that enter
+    /// or leave a module. A large group gives a few at once.
+    fn best(&self, part: &[usize], cut: &Set<usize>, budget: &mut Budget) -> Option<Vec<Move>> {
+        let (next, pairs) = index(part.iter().map(|&i| self.arcs[i].ends));
+        let n = next.len();
+        let mut names = vec![0; n];
+        // Links that leave and enter each module, then the one to itself.
+        let mut sides = vec![[Vec::new(), Vec::new()]; n];
+        let mut own = vec![None; n];
+        for (&i, &(a, b)) in part.iter().zip(&pairs) {
+            (names[a], names[b]) = self.arcs[i].ends;
+            if a == b {
+                own[a] = Some(i);
+            } else {
+                sides[a][0].push(i);
+                sides[b][1].push(i);
+            }
+        }
+        let mut next = next;
+        // Modules in no loop any more, when `gone` also loses its link to itself.
+        let freed = |next: &[Vec<usize>], skip, gone: Option<usize>| -> usize {
+            let (component, sizes) = components(next, skip);
+            let alone = |v: &usize| {
+                let own = own[*v].is_some() && gone != Some(*v);
+                sizes[component[*v]] == 1 && !own && !self.tied[names[*v]]
+            };
+            (0..n).filter(alone).map(|v| self.size[names[v]]).sum()
+        };
+        let (steps, inner) = trees(&next);
+        let step = SORTED * (n + part.len());
+        budget.spend(step)?;
+        let mut list = Vec::new();
+        for (&i, &(a, b)) in part.iter().zip(&pairs).filter(|(i, _)| cut.contains(i)) {
+            let mut count = 0;
+            if a == b {
+                let alone = n == 1 && !self.tied[names[a]];
+                count = if alone { self.size[names[a]] } else { 0 };
+            } else if steps.contains(&(a, b)) {
+                budget.spend(step)?;
+                count = freed(&next, Some((a, b)), None);
+            }
+            list.push(Move {
+                arcs: vec![i],
+                uses: self.arcs[i].uses,
+                freed: count,
+            });
+        }
+        for v in (0..n).filter(|&v| !self.tied[names[v]]) {
+            let all = sides[v].iter().map(|side| {
+                let mut arcs: Vec<_> = side.iter().chain(&own[v]).copied().collect();
+                arcs.sort_unstable();
+                (arcs.iter().map(|&i| self.arcs[i].uses).sum::<i128>(), arcs)
+            });
+            let all =
+                all.filter(|(_, arcs)| arcs.len() > 1 && arcs.iter().all(|i| cut.contains(i)));
+            let Some((uses, arcs)) = all.min() else {
+                continue;
+            };
+            // Without it, the others still lead to one another.
+            let mut count = self.size[names[v]];
+            if inner[v] || n < 3 {
+                budget.spend(step)?;
+                let kept = std::mem::take(&mut next[v]);
+                count = freed(&next, None, Some(v));
+                next[v] = kept;
+            }
+            list.push(Move {
+                arcs,
+                uses,
+                freed: count,
+            });
+        }
+        list.sort_by(Move::order);
+        list.truncate(1 + n / 100);
+        list.reverse();
+        Some(list)
+    }
+
+    /// The moves in the order to make them.
+    fn sequence(&self, cut: &Set<usize>, budget: &mut Budget) -> Option<Vec<Move>> {
+        // A cut only changes the loops it belongs to: keep the best ones of the others.
+        let mut parts = Vec::<(Vec<Move>, Vec<usize>)>::new();
+        let mut fresh = self.loops(0..self.arcs.len());
+        let (mut later, mut moves) = (Vec::<Move>::new(), Vec::new());
+        loop {
+            for part in std::mem::take(&mut fresh) {
+                let inside: Set<_> = part.iter().copied().collect();
+                let still = later.iter().filter_map(|m| {
+                    let arcs = m.arcs.iter().copied().filter(|i| inside.contains(i));
+                    let arcs: Vec<_> = arcs.collect();
+                    let uses = arcs.iter().map(|&i| self.arcs[i].uses).sum();
+                    (!arcs.is_empty()).then_some(Move { arcs, uses, ..*m })
+                });
+                let mut list: Vec<_> = still.collect();
+                if list.is_empty() {
+                    list = self.best(&part, cut, budget)?;
+                }
+                if !list.is_empty() {
+                    parts.push((list, part));
+                }
+            }
+            budget.spend(parts.len())?;
+            let first = parts.iter().enumerate();
+            let first = first.filter_map(|(i, (list, _))| Some((list.last()?, i)));
+            let Some((_, i)) = first.min_by(|(a, _), (b, _)| a.order(b)) else {
+                return Some(moves);
+            };
+            let (mut list, part) = parts.swap_remove(i);
+            let best = list.pop()?;
+            fresh = self.loops(part.into_iter().filter(|i| !best.arcs.contains(i)));
+            later = list;
+            moves.push(best);
+        }
+    }
+
+    /// The whole path, with the uses that no path can avoid.
+    fn path(&self, budget: &mut Budget) -> Option<(Vec<Move>, i128)> {
+        let inside = self.loops(0..self.arcs.len()).concat();
+        // A module that depends on itself stays in a loop until that link is cut.
+        let own = |i: &usize| self.arcs[*i].ends.0 == self.arcs[*i].ends.1;
+        let (own, inside): (Vec<_>, Vec<_>) = inside.into_iter().partition(own);
+        let list: Vec<_> = inside.iter().map(|&i| self.arcs[i]).collect();
+        let work = budget.0 / 10;
+        budget.spend(work)?;
+        let (cut, least) = fewest(self.size.len(), &list, work);
+        let mut cut: Set<_> = cut.into_iter().map(|i| inside[i]).collect();
+        // Leave out a link that opens nothing, the heaviest first.
+        let mut kept = vec![Vec::new(); self.size.len()];
+        for i in inside.iter().filter(|i| !cut.contains(i)) {
+            kept[self.arcs[*i].ends.0].push(self.arcs[*i].ends.1);
+        }
+        let mut heavy: Vec<_> = cut.iter().copied().collect();
+        heavy.sort_by_key(|&i| (Reverse(self.arcs[i].uses), i));
+        for i in heavy {
+            budget.spend(inside.len())?;
+            let (a, b) = self.arcs[i].ends;
+            if !leads(&kept, b, a) {
+                cut.remove(&i);
+                kept[a].push(b);
+            }
+        }
+        let extra: i128 = own.iter().map(|&i| self.arcs[i].uses).sum();
+        cut.extend(own);
+        Some((self.sequence(&cut, budget)?, least + extra))
+    }
+}
+
+/// Steps charged for each link of a pass over a group, against one for a plain walk.
+const SORTED: usize = 4;
+
+fn leads(next: &[Vec<usize>], from: usize, to: usize) -> bool {
+    let mut seen = Set::from([from]);
+    let mut open = vec![from];
+    while let Some(v) = open.pop() {
+        if v == to {
+            return true;
+        }
+        open.extend(next[v].iter().filter(|&&w| seen.insert(w)));
+    }
+    false
+}
+
+/// The links of two trees that join the first module to all the others, both ways,
+/// and whether each module leads to another one there. Without any other link or
+/// module, the first one still reaches, and is reached by, all the others.
+fn trees(next: &[Vec<usize>]) -> (Set<(usize, usize)>, Vec<bool>) {
+    let mut previous = vec![Vec::new(); next.len()];
+    for (a, list) in next.iter().enumerate() {
+        for &b in list {
+            previous[b].push(a);
+        }
+    }
+    let mut inner = vec![false; next.len()];
+    inner[0] = true;
+    let mut links = Set::new();
+    for (lists, forward) in [(next, true), (&previous, false)] {
+        let mut seen = vec![false; next.len()];
+        let mut open = VecDeque::from([0]);
+        seen[0] = true;
+        while let Some(a) = open.pop_front() {
+            for &b in &lists[a] {
+                if !std::mem::replace(&mut seen[b], true) {
+                    inner[a] = true;
+                    links.insert(if forward { (a, b) } else { (b, a) });
+                    open.push_back(b);
+                }
+            }
+        }
+    }
+    (links, inner)
+}
+
+/// Modules caught in the loops of these links.
+fn caught<'a>(edges: impl IntoIterator<Item = &'a Edge<'a>>) -> usize {
+    let groups = cyclic(edges, |e| e.ends);
     let from: Set<_> = groups.iter().flatten().map(|e| e.ends.0).collect();
     from.len()
-}
-fn lightest<'a>(links: &[&'a Edge<'a>]) -> Option<&'a Edge<'a>> {
-    let free = links.iter().copied().filter(|e| e.free);
-    free.min_by_key(|e| (e.uses, e.ends))
-}
-
-/// Links that go backwards once the modules are put in the order of Eades, Lin
-/// and Smyth (1993), where few uses do.
-fn backward<'a>(part: &[&'a Edge<'a>]) -> Vec<&'a Edge<'a>> {
-    let (next, pairs) = index(part.iter().map(|e| e.ends));
-    let n = next.len();
-    // A link that cannot be cut weighs as much as all the others together.
-    let total: i128 = part.iter().map(|e| i128::from(e.uses)).sum();
-    let mut around = vec![Vec::new(); n];
-    let (mut out, mut into) = (vec![0; n], vec![0; n]);
-    for (e, &(a, b)) in part.iter().zip(&pairs) {
-        let weight = if e.free { e.uses.into() } else { total };
-        out[a] += weight;
-        into[b] += weight;
-        around[a].push((b, 0, weight));
-        around[b].push((a, weight, 0));
-    }
-    // Modules that use nothing left go last, those that nothing left uses go first.
-    let key = |v: usize, out: &[i128], into: &[i128]| {
-        let rank = if out[v] == 0 {
-            0
-        } else if into[v] == 0 {
-            1
-        } else {
-            2
-        };
-        (rank, Reverse(out[v] - into[v]), v)
-    };
-    let mut queue: Set<_> = (0..n).map(|v| key(v, &out, &into)).collect();
-    let mut place = vec![0; n];
-    let (mut first, mut last) = (0, n);
-    while let Some((rank, _, v)) = queue.pop_first() {
-        if rank == 0 {
-            last -= 1;
-            place[v] = last;
-        } else {
-            place[v] = first;
-            first += 1;
-        }
-        for &(w, less_out, less_in) in &around[v] {
-            if queue.remove(&key(w, &out, &into)) {
-                out[w] -= less_out;
-                into[w] -= less_in;
-                queue.insert(key(w, &out, &into));
-            }
-        }
-    }
-    let links = part.iter().zip(pairs);
-    links
-        .filter(|(_, (a, b))| place[*b] < place[*a])
-        .map(|(e, _)| *e)
-        .collect()
-}
-
-/// Links whose removal opens every loop of a group, without a useless one.
-fn choose<'a>(group: &[&'a Edge<'a>], budget: &mut Budget) -> Option<Vec<&'a Edge<'a>>> {
-    let mut cuts = Vec::new();
-    let mut open = vec![group.to_vec()];
-    while let Some(part) = open.pop() {
-        budget.spend(part.len().saturating_mul(SORTED))?;
-        // One cut changes the order of the others: compute it again each time.
-        let Some(cut) = lightest(&backward(&part)).or_else(|| lightest(&part)) else {
-            continue;
-        };
-        cuts.push(cut);
-        open.extend(loops(part.into_iter().filter(|e| e.ends != cut.ends)));
-    }
-    // Put each one back, the heaviest first. It is useless when nothing loops, and
-    // a lighter link may open the same loops alone. Each change lowers the total.
-    let removed: Set<_> = cuts.iter().map(|e| e.ends).collect();
-    let mut kept = group.to_vec();
-    kept.retain(|e| !removed.contains(&e.ends));
-    let mut changed = true;
-    while changed {
-        changed = false;
-        cuts.sort_by_key(|e| (Reverse(e.uses), e.ends));
-        for cut in std::mem::take(&mut cuts) {
-            budget.spend(group.len().saturating_mul(SORTED))?;
-            kept.push(cut);
-            let mut parts = loops(kept.iter().copied()).into_iter();
-            let closed = |part: &Vec<&Edge>| part.last().is_some_and(|e| e.ends == cut.ends);
-            if let Some(part) = parts.find(closed) {
-                let new = lighter(&part, cut);
-                changed |= new.ends != cut.ends;
-                kept.retain(|e| e.ends != new.ends);
-                cuts.push(new);
-            }
-        }
-    }
-    Some(cuts)
-}
-
-/// The lightest link that opens alone every loop closed by the last one, `cut`.
-fn lighter<'a>(part: &[&'a Edge<'a>], cut: &'a Edge<'a>) -> &'a Edge<'a> {
-    let (next, mut pairs) = index(part.iter().map(|e| e.ends));
-    // Without `cut`, every link goes down in this order. One of them opens all the
-    // loops when no other passes over the same step.
-    let (place, sizes) = components(&next, pairs.pop());
-    let mut over = vec![0isize; sizes.len() + 1];
-    for &(a, b) in &pairs {
-        over[place[b]] += 1;
-        over[place[a]] -= 1;
-    }
-    for i in 1..over.len() {
-        over[i] += over[i - 1];
-    }
-    let alone = part
-        .iter()
-        .zip(pairs)
-        .filter(|(_, (_, b))| over[place[*b]] == 1);
-    let alone: Vec<_> = alone.map(|(e, _)| *e).collect();
-    lightest(&alone)
-        .filter(|e| e.uses < cut.uses)
-        .unwrap_or(cut)
-}
-
-/// A cut, with the modules it frees.
-type Cut<'a> = (usize, &'a Edge<'a>);
-/// Most modules for its uses first, then the lightest.
-fn compare(x: &Cut, y: &Cut) -> Ordering {
-    let value = |a: &Cut, b: &Cut| a.0 as u128 * u128::from(b.1.uses);
-    let ratio = value(y, x).cmp(&value(x, y));
-    ratio.then_with(|| (x.1.uses, x.1.ends).cmp(&(y.1.uses, y.1.ends)))
-}
-fn best<'a>(
-    part: &[&'a Edge<'a>],
-    cuts: &Set<(usize, usize)>,
-    budget: &mut Budget,
-) -> Option<Option<Cut<'a>>> {
-    let (next, pairs) = index(part.iter().map(|e| e.ends));
-    let mut useful = candidates(&next);
-    // A module that depends on itself stays in a loop until that link is cut.
-    let own: Set<_> = pairs.iter().filter(|(a, b)| a == b).copied().collect();
-    useful.extend(&own);
-    let list = part
-        .iter()
-        .zip(pairs)
-        .filter(|(e, _)| cuts.contains(&e.ends));
-    let list: Vec<_> = list.collect();
-    let tried = list
-        .iter()
-        .filter(|(_, pair)| useful.contains(pair))
-        .count();
-    budget.spend(part.len().saturating_mul(SORTED + tried))?;
-    let freed = |pair: (usize, usize)| {
-        if !useful.contains(&pair) {
-            return 0;
-        }
-        let (component, sizes) = components(&next, Some(pair));
-        let alone = (0..next.len()).filter(|v| sizes[component[*v]] == 1);
-        alone
-            .filter(|&v| pair == (v, v) || !own.contains(&(v, v)))
-            .count()
-    };
-    let list = list.into_iter().map(|(e, pair)| (freed(pair), *e));
-    Some(list.min_by(compare))
-}
-
-/// The cuts in the order to make them.
-fn sequence<'a>(groups: Vec<Vec<&'a Edge<'a>>>, budget: &mut Budget) -> Option<Vec<Cut<'a>>> {
-    let mut cuts = Set::new();
-    for group in &groups {
-        cuts.extend(choose(group, budget)?.iter().map(|e| e.ends));
-    }
-    // A cut only changes the loops it belongs to: keep the best one of the others.
-    let (mut parts, mut fresh, mut steps) = (Vec::new(), groups, Vec::new());
-    loop {
-        for part in fresh {
-            if let Some(cut) = best(&part, &cuts, budget)? {
-                parts.push((cut, part));
-            }
-        }
-        budget.spend(parts.len())?;
-        let order = parts.iter().enumerate();
-        let Some((i, _)) = order.min_by(|(_, (x, _)), (_, (y, _))| compare(x, y)) else {
-            return Some(steps);
-        };
-        let (cut, part) = parts.swap_remove(i);
-        steps.push(cut);
-        fresh = loops(part.into_iter().filter(|e| e.ends != cut.1.ends));
-    }
 }
 
 /// The whole path, or null without a loop. `fixed` tells the modules to leave alone.
@@ -233,8 +267,8 @@ pub(super) fn plan(
     fixed: impl Fn(&str) -> bool,
     max_work: usize,
 ) -> J {
-    let (_, pairs) = index(uses.keys().map(|(a, b)| (a, b)));
-    let mut edges: Vec<_> = uses
+    let (next, pairs) = index(uses.keys().map(|(a, b)| (a, b)));
+    let edges: Vec<_> = uses
         .iter()
         .zip(pairs)
         .map(|((link, uses), ends)| Edge {
@@ -244,51 +278,84 @@ pub(super) fn plan(
             free: !fixed(&link.0) && !fixed(&link.1),
         })
         .collect();
-    // Modules that a loop without any free link ties together stay in it whatever
-    // is cut between them.
-    let mut tied = Map::new();
-    for (i, group) in loops(edges.iter().filter(|e| !e.free)).iter().enumerate() {
-        tied.extend(group.iter().map(|e| (e.ends.0, i)));
-    }
-    for e in &mut edges {
-        let group = tied.get(&e.ends.0);
-        e.free &= group.is_none() || group != tied.get(&e.ends.1);
-    }
-    let groups = loops(&edges);
-    let cycle = modules(&groups);
+    let cycle = caught(&edges);
     if cycle == 0 {
         return J::Null;
     }
-    let found = sequence(groups, &mut Budget(max_work));
-    let too_large = found.is_none();
-    let path = found.unwrap_or_default();
-    // Never trust the running count: look for loops again without these links.
-    let cut: Set<_> = path.iter().map(|(_, e)| e.ends).collect();
-    let remaining = modules(&loops(edges.iter().filter(|e| !cut.contains(&e.ends))));
-    let status = match remaining {
-        _ if too_large => "too_large",
-        0 => "complete",
-        _ => "partial",
+    // Modules that a loop without any free link ties together stay in it whatever
+    // is cut between them.
+    let n = next.len();
+    let mut group: Vec<_> = (0..n).collect();
+    let mut modules = Modules {
+        size: vec![0; n],
+        tied: vec![false; n],
+        arcs: Vec::new(),
     };
+    for part in cyclic(edges.iter().filter(|e| !e.free), |e| e.ends) {
+        let first = part[0].ends.0;
+        modules.tied[first] = true;
+        for e in part {
+            group[e.ends.0] = first;
+        }
+    }
+    for &first in &group {
+        modules.size[first] += 1;
+    }
+    let mut links = Vec::<Vec<&Edge>>::new();
+    let mut known = Map::new();
+    for e in &edges {
+        let ends = (group[e.ends.0], group[e.ends.1]);
+        if ends.0 == ends.1 && modules.tied[ends.0] {
+            continue;
+        }
+        let i = *known.entry(ends).or_insert(links.len());
+        if i == links.len() {
+            links.push(Vec::new());
+            modules.arcs.push(Arc {
+                ends,
+                uses: 0,
+                fixed: false,
+            });
+        }
+        links[i].push(e);
+        modules.arcs[i].uses += i128::from(e.uses);
+        modules.arcs[i].fixed |= !e.free;
+    }
+    let found = modules.path(&mut Budget(max_work));
+    let too_large = found.is_none();
+    let (moves, least) = found.unwrap_or_default();
     let list = raw["graph"]["edges"].as_array().into_iter().flatten().rev();
     let sites: Map<_, _> = list
         .filter(|e| !type_only(e))
         .map(|e| ((e["from"].as_str(), e["to"].as_str()), site(e)))
         .collect();
-    let mut left = cycle;
-    let steps: Vec<_> = path
-        .iter()
-        .map(|(freed, e)| {
-            left -= freed;
+    let mut cut = Set::new();
+    let mut steps = Vec::new();
+    let mut remaining = cycle;
+    for (i, found) in moves.iter().enumerate() {
+        let mut together: Vec<_> = found.arcs.iter().flat_map(|&i| &links[i]).collect();
+        together.sort_by_key(|e| (e.uses, e.ends));
+        for e in together {
+            cut.insert(e.ends);
+            // Never trust the count above: look for loops again without these links.
+            remaining = caught(edges.iter().filter(|e| !cut.contains(&e.ends)));
             let (from, to) = e.link;
             let site = sites[&(Some(from.as_str()), Some(to.as_str()))];
-            json!({"from":from,"to":to,"file":site["file"],"line":site["line"],
-                "uses":e.uses,"cycle_modules":left})
-        })
-        .collect();
-    let uses = path.iter().fold(0u64, |n, (_, e)| n.saturating_add(e.uses));
-    json!({"status":status,"links":steps.len(),"uses":uses,
-        "cycle_modules":cycle,"remaining":remaining,"steps":steps})
+            steps.push(
+                json!({"from":from,"to":to,"file":site["file"],"line":site["line"],
+                "uses":e.uses,"cycle_modules":remaining,"group":i + 1}),
+            );
+        }
+    }
+    let status = match remaining {
+        _ if too_large => "too_large",
+        0 => "complete",
+        _ => "partial",
+    };
+    let total = steps.iter().filter_map(|s| s["uses"].as_u64());
+    json!({"status":status,"links":steps.len(),"uses":total.fold(0, u64::saturating_add),
+        "least_uses":u64::try_from(least).unwrap_or(u64::MAX),"cycle_modules":cycle,
+        "remaining":remaining,"steps":steps})
 }
 
 #[cfg(test)]
@@ -360,8 +427,9 @@ mod tests {
         let p = compute(&raw);
         assert_eq!(
             p,
-            json!({"status":"complete","links":1,"uses":2,"cycle_modules":3,"remaining":0,
-                "steps":[{"from":"b","to":"c","file":"b.rs","line":2,"uses":2,"cycle_modules":0}]})
+            json!({"status":"complete","links":1,"uses":2,"least_uses":2,"cycle_modules":3,
+                "remaining":0,"steps":[{"from":"b","to":"c","file":"b.rs","line":2,"uses":2,
+                    "cycle_modules":0,"group":1}]})
         );
         follow(&raw, &p);
     }
@@ -409,7 +477,9 @@ mod tests {
             ("gen", "b", 8),
         ]);
         let p = compute(&raw);
-        assert_eq!(cuts(&p), ["d-b", "c-b"]);
+        // Both leave c: neither one frees anything alone.
+        assert_eq!(cuts(&p), ["c-b", "c-d"]);
+        assert_eq!([0, 1].map(|i| p["steps"][i]["group"].clone()), [1, 1]);
         follow(&raw, &p);
         // Putting the lightest cuts back first would leave fifteen uses to rework.
         let raw = graph(&[
@@ -435,7 +505,8 @@ mod tests {
     fn entries_of_one_link_add_up_and_the_first_one_gives_the_place() {
         let mut raw = graph(&[("a", "b", 2), ("a", "b", 3), ("a", "b", 4), ("b", "a", 9)]);
         raw["graph"]["edges"][0]["kinds"]["typeOnly"] = json!(2);
-        let step = json!({"from":"a","to":"b","file":"a.rs","line":3,"uses":7,"cycle_modules":0});
+        let step = json!({"from":"a","to":"b","file":"a.rs","line":3,"uses":7,
+            "cycle_modules":0,"group":1});
         assert_eq!(compute(&raw)["steps"], json!([step]));
         // An entry without a count is still one use.
         for e in raw["graph"]["edges"].as_array_mut().unwrap() {
@@ -561,13 +632,12 @@ mod tests {
     #[test]
     fn too_much_work_gives_no_path_at_all() {
         let raw = graph(&[("a", "b", 1), ("b", "a", 1)]);
-        let p = plan(&raw, &uses(&raw), |_| false, 100);
+        let p = plan(&raw, &uses(&raw), |_| false, 10);
         assert_eq!(
             p,
-            json!({"status":"too_large","links":0,"uses":0,"cycle_modules":2,"remaining":2,"steps":[]})
+            json!({"status":"too_large","links":0,"uses":0,"least_uses":0,"cycle_modules":2,
+                "remaining":2,"steps":[]})
         );
-        // Choosing the cuts, putting them back and ordering them all count: each one
-        // takes more than the difference between these two limits.
         let spokes: Vec<_> = (0..60).map(|i| format!("m{i:02}")).collect();
         let spokes = spokes.iter().map(|m| &m[..]);
         let links: Vec<_> = spokes
@@ -575,8 +645,8 @@ mod tests {
             .collect();
         let raw = graph(&links);
         let status = |work| plan(&raw, &uses(&raw), |_| false, work)["status"].clone();
-        assert_eq!(status(600_000), "too_large");
-        assert_eq!(status(620_000), "complete");
+        assert_eq!(status(55_000), "too_large");
+        assert_eq!(status(60_000), "complete");
     }
 
     #[test]
@@ -610,5 +680,55 @@ mod tests {
             }
         }
         assert!(partial > 10 && partial < 190, "{partial}");
+    }
+
+    #[test]
+    fn links_that_only_free_a_module_together_are_one_step() {
+        // Three light links enter a: cutting one or two of them frees nothing.
+        let raw = graph(&[
+            ("a", "b", 9),
+            ("b", "c", 9),
+            ("c", "d", 9),
+            ("d", "b", 5),
+            ("b", "a", 1),
+            ("c", "a", 1),
+            ("d", "a", 1),
+        ]);
+        let p = compute(&raw);
+        assert_eq!(cuts(&p), ["b-a", "c-a", "d-a", "d-b"]);
+        let part = |key: &str| -> Vec<u64> {
+            let steps = p["steps"].as_array().unwrap().iter();
+            steps.map(|s| s[key].as_u64().unwrap()).collect()
+        };
+        assert_eq!(part("group"), [1, 1, 1, 2]);
+        assert_eq!(part("cycle_modules"), [4, 4, 3, 0]);
+        follow(&raw, &p);
+    }
+
+    #[test]
+    fn a_very_large_loop_gets_a_path() {
+        // Each module uses the next one, and often one that comes just before.
+        let names: Vec<_> = (0..900).map(|i| format!("m{i:03}")).collect();
+        let mut links = Vec::new();
+        for i in 0..names.len() {
+            links.push((&names[i][..], &names[(i + 1) % names.len()][..], 9));
+            for back in [2, 5, 11, 23] {
+                if i >= back && (i * 7 + back) % 3 == 0 {
+                    links.push((&names[i][..], &names[i - back][..], 1 + (i % 4) as u64));
+                }
+            }
+        }
+        let raw = graph(&links);
+        let p = compute(&raw);
+        assert_eq!(
+            (&p["status"], &p["cycle_modules"]),
+            (&json!("complete"), &json!(900))
+        );
+        assert!(p["least_uses"].as_u64() <= p["uses"].as_u64(), "{p}");
+        let mut left: Set<_> = links.iter().map(|(a, b, _)| (*a, *b)).collect();
+        for s in p["steps"].as_array().unwrap() {
+            assert!(left.remove(&(s["from"].as_str().unwrap(), s["to"].as_str().unwrap())));
+        }
+        assert!(cyclic(&left, |(a, b)| (*a, *b)).is_empty());
     }
 }

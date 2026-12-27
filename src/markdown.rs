@@ -276,13 +276,27 @@ fn cut_plan(out: &mut String, p: &J) {
         p["links"], p["uses"]
     )
     .unwrap();
+    match &p["least_uses"] {
+        // A report stored by an earlier version.
+        J::Null => out.push_str("Un chemin avec moins d’usages peut exister.\n\n"),
+        least if *least == p["uses"] => {
+            out.push_str("Aucun autre chemin ne demande moins d’usages.\n\n");
+        }
+        least => {
+            writeln!(
+                out,
+                "Un autre chemin peut demander moins d’usages, mais jamais moins de {least}.\n"
+            )
+            .unwrap();
+        }
+    }
     out.push_str("| Étape | Lien à couper | Premier endroit | Usages (minimum observé) | Modules encore en cycle |\n|---:|---|---|---:|---:|\n");
     for (i, s) in steps.iter().take(SHOWN).enumerate() {
         let name = |key: &str| code(s[key].as_str().unwrap_or("?"));
         writeln!(
             out,
             "| {} | {} → {} | {} | {} | {} |",
-            i + 1,
+            s["group"].as_u64().unwrap_or(i as u64 + 1),
             name("from"),
             name("to"),
             code(&format!(
@@ -295,11 +309,11 @@ fn cut_plan(out: &mut String, p: &J) {
         )
         .unwrap();
     }
-    out.push_str("\nL’ordre compte · une étape peut ne libérer aucun module et préparer la suivante. Le calcul suppose que chaque lien disparaît sans en créer un autre, et ne garantit pas que ce chemin soit le plus court. Un usage n’est pas une durée.\n\n");
+    out.push_str("\nLes liens qui portent le même numéro vont ensemble. L’ordre compte · une étape peut ne libérer aucun module et préparer la suivante. Le calcul suppose que chaque lien disparaît sans en créer un autre. Un usage n’est pas une durée.\n\n");
     if steps.len() > SHOWN {
         writeln!(
             out,
-            "Étapes suivantes · {}. Elles figurent dans `decision.json`, sous `recommendations.cut_plan`.\n",
+            "Liens suivants · {}. Ils figurent dans `decision.json`, sous `recommendations.cut_plan`.\n",
             steps.len() - SHOWN
         )
         .unwrap();
@@ -520,6 +534,39 @@ mod tests {
         assert!(out.contains("trop grand"), "{out}");
         assert!(out.contains("Les 900 modules en cycle restent"), "{out}");
         assert!(!out.contains("Liens à couper"), "{out}");
+    }
+
+    #[test]
+    fn the_path_says_what_goes_together_and_whether_a_lighter_one_can_exist() {
+        let step = |from: &str, group: u64| json!({"from":from,"to":"a","file":"x.rs","line":1,"uses":1,"cycle_modules":2,"group":group});
+        let mut plan = json!({"status":"complete","links":3,"uses":3,"least_uses":3,"cycle_modules":4,
+            "remaining":0,"steps":[step("b", 1), step("c", 1), step("d", 2)]});
+        let report = |plan: &J| {
+            let mut out = String::new();
+            cut_plan(&mut out, plan);
+            out
+        };
+        let text = report(&plan);
+        for row in [
+            "| 1 | <code>b</code>",
+            "| 1 | <code>c</code>",
+            "| 2 | <code>d</code>",
+        ] {
+            assert!(text.contains(row), "{row} {text}");
+        }
+        assert!(text.contains("Aucun autre chemin ne demande moins d’usages."));
+        plan["least_uses"] = json!(2);
+        let text = report(&plan);
+        assert!(text.contains("mais jamais moins de 2."), "{text}");
+        assert!(!text.contains("Aucun autre chemin"), "{text}");
+        // As stored by an earlier version.
+        plan.as_object_mut().unwrap().remove("least_uses");
+        for step in plan["steps"].as_array_mut().unwrap() {
+            step.as_object_mut().unwrap().remove("group");
+        }
+        let text = report(&plan);
+        assert!(text.contains("Un chemin avec moins d’usages peut exister."));
+        assert!(text.contains("| 3 | <code>d</code>"), "{text}");
     }
 
     #[test]

@@ -43,10 +43,11 @@ Un usage est un endroit du code qui passe par un lien, comme un import, un chemi
 |---|---|
 | `status` | `complete` quand une dernière vérification ne trouve plus aucun cycle. `partial` quand `remaining` modules restent dans des cycles qui passent par des fichiers générés, jamais proposés. `too_large` quand le graphe est trop grand pour calculer le chemin : `steps` est alors vide. |
 | `links`, `uses` | Totaux de tout le chemin. |
+| `least_uses` | Aucun chemin ne mène au même résultat avec moins d’usages observés. Quand il est égal à `uses`, ce chemin est l’un des plus légers. |
 | `cycle_modules`, `remaining` | Modules en cycle avant la première étape et après la dernière. |
-| `steps` | Pour chaque lien, `from`, `to`, le fichier (`file`) et la ligne (`line`) de son premier usage, ses `uses` et les `cycle_modules` restants une fois qu’il est coupé. |
+| `steps` | Pour chaque lien, `from`, `to`, le fichier (`file`) et la ligne (`line`) de son premier usage, ses `uses` et les `cycle_modules` restants une fois qu’il est coupé. Les liens qui portent le même numéro `group` vont ensemble. |
 
-Le rapport montre les totaux et les douze premières étapes. À chaque étape, parmi les liens de ce chemin, celui qui libère le plus de modules pour ses usages passe d’abord. Une étape peut ne rien libérer et préparer la suivante. Le chemin ne contient pas de coupe inutile, mais un chemin plus court peut exister. Il porte sur tout le graphe, quels que soient le focus et la politique, et suppose que chaque lien disparaît sans en créer un autre : vérifie d’abord ce qui passe par ce lien.
+Le rapport montre les totaux et les douze premiers liens. Le calcul cherche le moins d’usages, puis le meilleur ordre. Chaque étape coupe un lien, ou tous les liens de ce chemin qui entrent dans un module ou qui en sortent. Celle qui libère le plus de modules pour ses usages passe d’abord. Elle peut ne rien libérer et préparer la suivante. La recherche s’arrête après une quantité fixe de travail : un chemin plus léger peut alors exister, et le rapport le dit. Le chemin porte sur tout le graphe, quels que soient le focus et la politique, et suppose que chaque lien disparaît sans en créer un autre : vérifie d’abord ce qui passe par ce lien.
 
 ## Vérifier une prévision sur une copie
 
