@@ -1,6 +1,7 @@
 //! Recherche sur des transitions déclaratives du graphe, avec espace et preuve explicites.
 mod crossing;
 mod cuts;
+mod fewest;
 mod links;
 mod review;
 mod shared;

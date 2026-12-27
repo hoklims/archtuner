@@ -276,8 +276,9 @@ fn the_report_gives_the_whole_path_to_no_loop() {
         &format!(
             "\n| 1 | <code>{from}</code> → <code>{to}</code> | <code>b00.ts:1</code> | 2 | 28 |\n"
         ),
-        "ne garantit pas que ce chemin soit le plus court. Un usage n’est pas une durée.\n",
-        "\nÉtapes suivantes · 3. Elles figurent dans `decision.json`, sous `recommendations.cut_plan`.\n",
+        "\nAucun autre chemin ne demande moins d’usages.\n",
+        "\nLes liens qui portent le même numéro vont ensemble. L’ordre compte",
+        "\nLiens suivants · 3. Ils figurent dans `decision.json`, sous `recommendations.cut_plan`.\n",
     ] {
         assert!(text.contains(line), "{line}{text}");
     }
@@ -719,13 +720,13 @@ fn every_step_of_a_plan_counts_when_uses_do_not_settle_the_order() {
 fn a_path_too_long_to_compute_is_never_shown_as_complete() {
     let mut c = Config::load(None, None, None).unwrap();
     c.cat.discover = false;
-    let raw = dense(&names("m", 80), "ts");
+    let raw = dense(&names("m", 130), "ts");
     let r = plan::compute(&c, &raw, 10, "maintenance", 1, true).unwrap();
     let plan = &r["recommendations"]["cut_plan"];
     assert_eq!(plan["status"], "too_large");
     assert_eq!(
         (&plan["remaining"], &plan["steps"]),
-        (&json!(80), &json!([]))
+        (&json!(130), &json!([]))
     );
 }
 
