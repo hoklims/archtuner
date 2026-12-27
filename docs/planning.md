@@ -49,7 +49,7 @@ A use is one place in the code that goes through a link, such as an import, a fu
 | `cycle_modules`, `remaining` | Modules in cycles before the first step and after the last one. |
 | `steps` | For each link, `from`, `to`, the `file` and `line` of its first use, its `uses` and the `cycle_modules` left once it is cut. Links with the same `group` number go together. |
 
-The report shows the totals and the first twelve links. The search looks for the fewest uses, then for the best order. Each step cuts one link, or all the links of this path that enter or leave a module. The step that frees the most modules for its uses comes first. It can free nothing yet and prepare the next. The search stops after a fixed amount of work: a lighter path can then exist, and the report says so. The path covers the whole graph, whatever the focus or the policy, and supposes that each link goes away without creating another: check what passes through it first.
+The report shows the totals and the first twelve links. The search looks for the fewest uses, then for the best order. Each step cuts one link, or all the links of this path that enter or leave a module. The step that frees the most modules for its uses comes first. It can free nothing yet and prepare the next. A lighter path can exist when the search reaches its limit of work, or when several groups of generated files keep modules in loops. The report then says so. The path covers the whole graph, whatever the focus or the policy, and supposes that each link goes away without creating another: check what passes through it first.
 
 ## Checking a forecast against a copy
 
