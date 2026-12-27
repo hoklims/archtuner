@@ -184,7 +184,7 @@ fn answer(v: &J, mut rules: Vec<J>) -> J {
             }
             if let Some(rule) = rules.first() {
                 let text = |key: &str| rule[key].as_str().unwrap_or("?");
-                out += &format!("It breaks the rule {} ({})", text("id"), text("reason"));
+                out += &format!("It breaks the rule “{}” ({})", text("id"), text("reason"));
                 if !rule["file"].is_null() {
                     out += &format!(" with the link {}", link(rule));
                 }

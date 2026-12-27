@@ -755,12 +755,12 @@ fn an_agent_is_told_which_link_the_project_forbids() {
     );
     let v = ask(root, "HEAD");
     assert_eq!(v["status"], "regression");
-    let broken = json!({"id":"ui → data","reason":"Screens go through the services.",
+    let broken = json!({"id":"ui must not use data","reason":"Screens go through the services.",
         "file":"ui/a.ts","line":2,"to":"data/b.ts"});
     assert_eq!(v["broken_rules"], json!([broken]));
     assert_eq!(
         v["summary"],
-        "It breaks the rule ui → data (Screens go through the services.) with the link \
+        "It breaks the rule “ui must not use data” (Screens go through the services.) with the link \
          ui/a.ts:2 → data/b.ts. Correct it, then ask again."
     );
     // The agent goes through the service.
@@ -795,8 +795,8 @@ fn an_agent_is_told_which_link_the_project_forbids() {
     let messages = v["doubts"].as_array().unwrap().iter();
     let messages: Vec<_> = messages.map(|d| d["message"].as_str().unwrap()).collect();
     let told = [
-        "ui → data · This change removes or edits this rule",
-        "ui → dta · This rule protects nothing",
+        "ui must not use data · This change removes or edits this rule",
+        "ui must not use dta · This rule protects nothing",
         "different policies",
     ];
     assert_eq!(messages.len(), 3, "{messages:?}");

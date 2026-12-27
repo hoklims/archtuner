@@ -7,7 +7,7 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
-const RULE: &str = "src/ui → src/data";
+const RULE: &str = "src/ui must not use src/data";
 const REASON: &str = "Screens go through the services.";
 const SETTINGS: &str = ".archtuner/policy.json";
 /// A screen that uses a service, and a service that uses the data.
@@ -242,9 +242,11 @@ fn a_rule_that_protects_nothing_is_reported() {
     let v = change(root, &[(SETTINGS, &policy(&rules)), SHORTCUT]);
     assert_eq!(v["status"], "indeterminate");
     assert_eq!(doubts(&v), ["rule_removed", "rule_without_effect"]);
-    let useless = json!([{"rule":"src/ui → src/dta","reason":REASON,"empty":["src/dta"]}]);
+    let useless =
+        json!([{"rule":"src/ui must not use src/dta","reason":REASON,"empty":["src/dta"]}]);
     assert_eq!(v["forbidden_links"]["without_effect"], useless);
-    let warning = "src/ui → src/dta · This rule protects nothing: src/dta matches no file";
+    let warning =
+        "src/ui must not use src/dta · This rule protects nothing: src/dta matches no file";
     let text = text_of(root, &["diff", "HEAD~1", "HEAD"]);
     assert_eq!(text.matches(warning).count(), 1, "{text}");
     // Later changes are not blamed for it, and it stays visible.
@@ -399,7 +401,7 @@ fn scan_and_check_show_every_forbidden_link() {
     );
     let text = text_of(root, &["scan"]);
     assert!(
-        text.contains("Warning: src/iu → src/dta · This rule protects"),
+        text.contains("Warning: src/iu must not use src/dta · This rule protects"),
         "{text}"
     );
 }

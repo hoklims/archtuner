@@ -17,7 +17,7 @@ type Place = (bool, bool);
 impl Boundary {
     /// How the reports name it.
     pub fn name(&self) -> String {
-        format!("{} → {}", self.from, self.to)
+        format!("{} must not use {}", self.from, self.to)
     }
     fn place(&self, path: &str) -> Place {
         let inside = |part: &String| path_excluded(path, from_ref(part));
@@ -204,8 +204,8 @@ mod tests {
         assert_eq!(
             text,
             [
-                "ui → dta · This rule protects nothing: dta matches no file that ArchTuner reads.",
-                "ui → ui/* · This rule protects nothing: both parts hold the same files."
+                "ui must not use dta · This rule protects nothing: dta matches no file that ArchTuner reads.",
+                "ui must not use ui/* · This rule protects nothing: both parts hold the same files."
             ]
         );
     }
