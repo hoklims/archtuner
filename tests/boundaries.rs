@@ -1176,3 +1176,39 @@ fn a_list_of_types_that_was_cut_accuses_no_one() {
         "src/ui/b.ts"
     );
 }
+
+#[test]
+fn a_rule_about_one_file_knows_the_ways_to_import_it() {
+    let mut files = LAYERS.to_vec();
+    files.push(("src/data/shape.d.ts", "export interface S { x: number }\n"));
+    files.push(("src/data/index.mjs", "export const i = 1;\n"));
+    files.push(("src/data/index.cjs", "exports.i = 1;\n"));
+    for (to, name, status) in [
+        ("src/data/shape.d.ts", "../data/shape.js", "indeterminate"),
+        ("src/data/shape.d.ts", "../data/shape", "indeterminate"),
+        ("src/data/index.mjs", "../data", "indeterminate"),
+        ("src/data/db.ts", "../data/shape", "clear"),
+    ] {
+        let dir = repo_with(&[("src/ui", to)], &files);
+        let text = format!("import type {{ S }} from '{name}';\n");
+        let v = change(dir.path(), &[("src/ui/b.ts", &text)]);
+        assert_eq!(v["status"], status, "{to} {name}");
+    }
+}
+
+#[test]
+fn an_old_link_stays_old_when_its_rule_goes_away() {
+    let mut files = LAYERS.to_vec();
+    files[0] = SHORTCUT;
+    files.push(("src/screens/z.ts", "export const z = 1;\n"));
+    let both = [("src/ui", "src/data"), ("src/screens", "src/data")];
+    let dir = repo_with(&both, &files);
+    let root = dir.path();
+    git(root, &["mv", "src/ui/a.ts", "src/screens/a.ts"]);
+    let v = change(root, &[(SETTINGS, &policy(&both[1..]))]);
+    assert_eq!(
+        (v["status"].as_str(), doubts(&v)),
+        (Some("indeterminate"), vec!["rule_removed"])
+    );
+    assert_eq!(v["forbidden_links"]["existing"], 1);
+}

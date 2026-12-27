@@ -8,28 +8,10 @@ use arch_capture::portable::{path_excluded, script};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, slice::from_ref};
 
-/// What an import can leave out of the path of a file.
-const ENDINGS: [&str; 20] = [
-    "",
-    ".ts",
-    ".tsx",
-    ".d.ts",
-    ".mts",
-    ".cts",
-    ".js",
-    ".jsx",
-    ".mjs",
-    ".cjs",
-    ".vue",
-    ".svelte",
-    ".astro",
-    ".mdx",
-    "/index.ts",
-    "/index.tsx",
-    "/index.d.ts",
-    "/index.js",
-    "/index.jsx",
-    "/index.vue",
+/// What an import can leave out of the path of a file, also after `/index`.
+const ENDINGS: [&str; 16] = [
+    "", ".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".vue", ".svelte", ".astro", ".mdx",
 ];
 
 /// Links listed in a scan. Each rule keeps its full count.
@@ -63,9 +45,10 @@ impl Boundary {
             [Some(path), ends.find_map(|end| path.strip_suffix(end))]
         });
         let leads = |p: &str| {
-            ENDINGS
+            let mut paths = ["", "/index"]
                 .iter()
-                .any(|end| crosses(from, self.place(&format!("{p}{end}"))))
+                .flat_map(|i| ENDINGS.map(|e| format!("{p}{i}{e}")));
+            paths.any(|p| crosses(from, self.place(&p)))
         };
         from.0 && paths.any(|p| p.is_some_and(leads))
     }
