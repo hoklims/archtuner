@@ -132,6 +132,14 @@ impl<'a> Project<'a> {
         asset(path) && !self.stems.contains(&name)
     }
 
+    /// The same for an import of types. A name such as `virtual:icons` belongs to a
+    /// tool or to the runtime.
+    pub fn outside_types(&self, file: &str, path: &str, reason: &str) -> bool {
+        let named = reason == "package_or_alias" && !self.based(file, path);
+        self.outside(file, path, reason)
+            || named && (path.contains(':') || self.js.describes(file, path))
+    }
+
     /// The code to which a manifest leads with this path when no source fits: a
     /// test, a file too large to read or one that is never read. A file of a build
     /// folder counts as the source that it comes from.
@@ -238,11 +246,23 @@ struct Item<'a> {
     id: String,
     /// See `asked_id`.
     asked: Option<String>,
+    /// Where a relative import leads, without the ending that it leaves out.
+    toward: Option<String>,
     /// See `JsResolver::borrows`.
     borrowed: bool,
     /// Tests that this import leads to.
     tests: Set<&'a str>,
     guess: Guess,
+}
+
+impl Item<'_> {
+    fn place(&self) -> Value {
+        let mut item = json!({"file":self.file,"line":self.line,"reason":self.reason,"id":self.id});
+        if let Some(toward) = &self.toward {
+            item["toward"] = json!(toward);
+        }
+        item
+    }
 }
 
 /// The first imports that can lead anywhere, and the number of them all.
@@ -293,6 +313,10 @@ impl<'a> Open<'a> {
             reason,
             id: digest(json!([place, sources, tests, settings]).to_string()),
             asked: (!path.is_empty()).then(|| asked_id(&target)),
+            toward: match path.starts_with('.') {
+                true => join(dir(file), path.split('?').next().unwrap_or("")),
+                false => None,
+            },
             borrowed: reason == "package_or_alias"
                 && project.js.borrows(file, path)
                 && !project.based(file, path),
@@ -417,9 +441,7 @@ impl<'a> Open<'a> {
 
     /// The items alone, if there are any.
     pub fn listed(&self) -> Option<Value> {
-        let items = self.items.iter();
-        let items = items.map(|i| json!({"file":i.file,"line":i.line,"reason":i.reason,"id":i.id}));
-        let items: Vec<_> = items.collect();
+        let items: Vec<_> = self.items.iter().map(Item::place).collect();
         (!items.is_empty()).then(|| json!({"truncated":self.count > MAX_UNKNOWN,"items":items}))
     }
 
@@ -431,7 +453,7 @@ impl<'a> Open<'a> {
     ) -> Value {
         let items = self.items.iter();
         let items = items.map(|i| {
-            let mut item = json!({"file":i.file,"line":i.line,"reason":i.reason,"id":i.id});
+            let mut item = i.place();
             if let Some(asked) = &i.asked {
                 item["asked"] = json!(asked);
             }

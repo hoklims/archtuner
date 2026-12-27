@@ -86,28 +86,35 @@ pub fn accepts_referenced_config(path: &str) -> bool {
         && path.rsplit('/').next() != Some("package.json")
 }
 
-/// Whether a file could hold an import, in a language that is read or not.
+/// Whether a file could hold an import, in a language that is read or not. In one
+/// that is not, a test is left out.
 pub fn holds_code(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-    let known = script(&name) == Some(true) || language(&name).is_some();
+    if script(&name) == Some(true) || language(&name).is_some() {
+        return true;
+    }
+    // `PageTest.kt` and `page_test.dart` are tests by their usual names.
+    let stem = path.rsplit_once('.').map_or("", |(stem, _)| stem);
+    if ["Test", "Tests", "Spec", "_test"]
+        .iter()
+        .any(|end| stem.ends_with(end))
+    {
+        return false;
+    }
     let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    known
-        || matches!(
-            ext,
-            "kt" | "kts" | "scala" | "groovy" | "clj" | "cljs" | "cljc" | "swift" | "m" | "mm"
-        )
-        || matches!(
-            ext,
-            "dart" | "lua" | "ex" | "exs" | "erl" | "hs" | "ml" | "mli" | "fs" | "fsx" | "vb"
-        )
-        || matches!(
-            ext,
-            "jl" | "r" | "pl" | "pm" | "zig" | "nim" | "cr" | "d" | "sol" | "elm" | "res" | "purs"
-        )
-        || matches!(
-            ext,
-            "ipynb" | "pyx" | "pxd" | "cshtml" | "razor" | "erb" | "ejs" | "templ"
-        )
+    matches!(
+        ext,
+        "kt" | "kts" | "scala" | "groovy" | "clj" | "cljs" | "cljc" | "swift" | "m" | "mm"
+    ) || matches!(
+        ext,
+        "dart" | "lua" | "ex" | "exs" | "erl" | "hs" | "ml" | "mli" | "fsx" | "vb"
+    ) || matches!(
+        ext,
+        "jl" | "r" | "pl" | "pm" | "zig" | "nim" | "cr" | "sol" | "elm" | "purs"
+    ) || matches!(
+        ext,
+        "ipynb" | "pyx" | "pxd" | "cshtml" | "razor" | "erb" | "ejs" | "templ"
+    )
 }
 
 /// Whether the name or the folder of a file makes it a test.
@@ -797,7 +804,11 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
                 }
                 other => {
                     let reason = other.err().unwrap_or("self_reference");
-                    if other.is_err() && js && !project.outside(file, &import.path, reason) {
+                    let outside = match type_only {
+                        true => project.outside_types(file, &import.path, reason),
+                        false => project.outside(file, &import.path, reason),
+                    };
+                    if other.is_err() && js && !outside {
                         if !type_only {
                             unsettled.insert(&mapping[file]);
                         }

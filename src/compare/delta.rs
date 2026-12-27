@@ -278,11 +278,10 @@ fn rule_doubts<'a>(
             "rule":rule["rule"],"empty":rule["empty"]}),
         );
     }
-    let watching = |path: &str| rules.iter().find(|r| r.watches(path));
     let mut new: Vec<_> = beyond(types, old_types).collect();
     new.sort_by_key(|i| (i["file"].as_str(), i["line"].as_u64()));
     for i in new {
-        if let Some(rule) = i["file"].as_str().and_then(watching) {
+        if let Some(rule) = rules.iter().find(|r| r.reached_by(i)) {
             out.push(
                 json!({"reason":"type_import_in_rule","file":i["file"],"line":i["line"],
                 "rule":rule.name(),"detail":i["reason"]}),
@@ -301,7 +300,7 @@ fn rule_doubts<'a>(
         if status == "D" || read || test || !portable::holds_code(path) {
             continue;
         }
-        if let Some(rule) = watching(path) {
+        if let Some(rule) = rules.iter().find(|r| r.watches(path)) {
             out.push(
                 json!({"reason":"unread_file_in_rule","file":path,"line":null,"rule":rule.name()}),
             );
@@ -375,9 +374,10 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .iter()
         .filter_map(|(_, old, new)| old.as_deref().map(|p| (p, new.as_str())))
         .collect();
-    // Those of the head judge both sides. Other settings before are a doubt.
+    // Each side is judged by its own rules. Other settings before are a doubt.
+    let own = boundaries::recorded(&a.summary);
     let bans = boundaries::recorded(&b.summary);
-    let before = View::new(a, &renames, &bans)?;
+    let before = View::new(a, &renames, &own)?;
     let after = View::new(b, &Map::new(), &bans)?;
     // Keep evidence in its own revision's coordinate system.
     let original: Map<_, _> = renames.iter().map(|(old, new)| (*new, *old)).collect();
@@ -610,7 +610,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         Vec::new()
     };
     // A link that was already forbidden is not the work of this change.
-    let own = boundaries::recorded(&a.summary);
+    let owed: Set<_> = before.forbidden.iter().map(|(_, edge)| edge).collect();
     let mut forbidden = Vec::new();
     let mut newly_visible = Vec::new();
     let mut existing = 0;
@@ -630,9 +630,10 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .collect();
     for (rule, edge) in &after.forbidden {
         let was_there = before.edges.contains_key(edge);
-        // A rule that is new here finds the links that were there.
-        let new_rule = !own.iter().any(|r| r.same(&bans[*rule]));
-        if before.forbidden.contains(&(*rule, edge.clone())) || new_rule && was_there {
+        // The base forbade this link at its old place, or its rules never spoke of it:
+        // a rule that is new finds the links that were there.
+        let known = own.iter().any(|r| r.forbids(&edge.0, &edge.1));
+        if owed.contains(edge) || !known && was_there {
             existing += 1;
             continue;
         }
@@ -667,7 +668,11 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         // An old mistake in a rule is reported without a doubt about this change.
         let useful = &after.rules.useful;
         let lost = (0..bans.len()).filter(|&i| !useful[i]).zip(&useless);
-        let lost = lost.filter(|(i, _)| before.rules.useful[*i] || !same_policy);
+        let was_useful = |i: usize| {
+            let old = own.iter().position(|r| r.same(&bans[i]));
+            old.is_some_and(|i| before.rules.useful[i])
+        };
+        let lost = lost.filter(|(i, _)| was_useful(*i) || !same_policy);
         let types = [&before.types, &after.types];
         rule_doubts(
             pair,

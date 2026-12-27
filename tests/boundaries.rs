@@ -982,3 +982,139 @@ fn too_many_unresolved_imports_of_types_are_a_doubt() {
         assert_eq!(doubts(&v), expected);
     }
 }
+
+#[test]
+fn ordinary_imports_of_types_give_no_doubt() {
+    let mut files = LAYERS.to_vec();
+    files.push((
+        "package.json",
+        r#"{"dependencies":{"react":"19.0.0"},"devDependencies":{"@types/geojson":"1.0.0","@types/babel__core":"7.0.0"}}"#,
+    ));
+    files.push(("src/ui/types.d.ts", "export interface P { x: number }\n"));
+    let dir = repo(&files);
+    let root = dir.path();
+    let from = [
+        "react",
+        "geojson",
+        "@babel/core",
+        "node:fs",
+        "virtual:icons",
+        "astro:content",
+        "./types",
+        "./$types",
+        "./Button.vue",
+        "./q.graphql",
+        "../services/unknown",
+    ];
+    let line = |name: &&str| format!("import type {{ T }} from '{name}';\n");
+    let text: String = from.iter().map(line).collect();
+    let v = change(root, &[("src/ui/b.ts", &text)]);
+    assert_eq!((v["status"].as_str(), doubts(&v)), (Some("clear"), vec![]));
+    let scan = json_of(root, &["scan", "--json"]);
+    assert_eq!(scan["forbidden_links"]["unresolved"]["count"], 0);
+    // Those that can lead to the data, in every form.
+    let from = [
+        "geojson-2",
+        "@data/db",
+        "../data/none",
+        "../data/none.js",
+        "../data",
+        "~/data/db",
+    ];
+    let text: String = from.iter().map(line).collect();
+    let v = change(root, &[("src/ui/b.ts", &text)]);
+    let lines = v["doubts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["line"].as_u64().unwrap());
+    assert_eq!(lines.collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+    assert!(doubts(&v).iter().all(|r| *r == "type_import_in_rule"));
+}
+
+#[test]
+fn a_link_that_was_forbidden_before_stays_an_old_one() {
+    let rules = [("src/ui", "src/data"), ("src/screens", "src/data")];
+    let mut files = LAYERS.to_vec();
+    files[0] = SHORTCUT;
+    files.push(("src/screens/z.ts", "export const z = 1;\n"));
+    let dir = repo_with(&rules, &files);
+    let root = dir.path();
+    git(root, &["mv", "src/ui/a.ts", "src/screens/a.ts"]);
+    let v = change(root, &[]);
+    assert_eq!((v["status"].as_str(), doubts(&v)), (Some("clear"), vec![]));
+    assert_eq!(v["forbidden_links"]["existing"], 1);
+}
+
+#[test]
+fn a_rule_written_differently_does_not_excuse_a_new_link() {
+    // A service becomes a screen while the rule is edited.
+    for (from, reasons) in [("src/ui/", &[][..]), ("src/ui*", &["rule_removed"])] {
+        let dir = repo(&LAYERS);
+        let root = dir.path();
+        git(root, &["mv", "src/services/s.ts", "src/ui/s.ts"]);
+        let settings = policy(&[(from, "src/data")]);
+        let v = change(
+            root,
+            &[(SETTINGS, &settings), ("src/ui/a.ts", "import './s';\n")],
+        );
+        assert_eq!(v["status"], "regression", "{from}");
+        assert_eq!(added(&v), ["src/ui/s.ts:1 → src/data/db.ts"]);
+        assert_eq!(
+            (&v["forbidden_links"]["existing"], doubts(&v)),
+            (&json!(0), reasons.to_vec())
+        );
+    }
+}
+
+#[test]
+fn a_known_link_that_becomes_forbidden_is_certain() {
+    // Its target moves to the data, while another import of types disappears.
+    let mut files = LAYERS.to_vec();
+    files[1].1 = "import type { S } from '../services/shape';\nimport type { X } from '@gen/x';\n";
+    files.push((
+        "src/services/shape.ts",
+        "export interface S { x: number }\n",
+    ));
+    let dir = repo(&files);
+    let root = dir.path();
+    git(root, &["mv", "src/services/shape.ts", "src/data/shape.ts"]);
+    let v = change(
+        root,
+        &[("src/ui/b.ts", "import type { S } from '../data/shape';\n")],
+    );
+    assert_eq!(v["status"], "regression", "{}", v["files"]);
+    assert_eq!(added(&v), ["src/ui/b.ts:1 → src/data/shape.ts"]);
+}
+
+#[test]
+fn a_renamed_file_keeps_the_doubt_of_its_import_of_types() {
+    let mut files = LAYERS;
+    let text =
+        "import type { Db } from '@data/db';\nexport const one = 1;\nexport const two = 2;\n";
+    files[1].1 = text;
+    let dir = repo(&files);
+    let root = dir.path();
+    git(root, &["mv", "src/ui/b.ts", "src/ui/c.ts"]);
+    let alias = r#"{"compilerOptions":{"paths":{"@data/*":["./src/data/*"]}}}"#;
+    let v = change(root, &[("tsconfig.json", alias)]);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(
+        (added(&v).len(), doubts(&v)),
+        (0, vec!["forbidden_link_newly_visible"])
+    );
+}
+
+#[test]
+fn a_test_in_a_language_that_is_not_read_gives_no_doubt() {
+    let dir = repo(&LAYERS);
+    let quiet = [
+        "src/ui/__tests__/Page.vue",
+        "src/ui/Page.spec.vue",
+        "src/ui/PageTest.kt",
+        "src/ui/sky.fs",
+    ];
+    let quiet = quiet.map(|path| (path, "import '../data/db'\n"));
+    let v = change(dir.path(), &quiet);
+    assert_eq!((v["status"].as_str(), doubts(&v)), (Some("clear"), vec![]));
+}

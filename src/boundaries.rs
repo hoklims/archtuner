@@ -8,6 +8,30 @@ use arch_capture::portable::{path_excluded, script};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, slice::from_ref};
 
+/// What an import can leave out of the path of a file.
+const ENDINGS: [&str; 20] = [
+    "",
+    ".ts",
+    ".tsx",
+    ".d.ts",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".vue",
+    ".svelte",
+    ".astro",
+    ".mdx",
+    "/index.ts",
+    "/index.tsx",
+    "/index.d.ts",
+    "/index.js",
+    "/index.jsx",
+    "/index.vue",
+];
+
 /// Links listed in a scan. Each rule keeps its full count.
 const LISTED: usize = 100;
 
@@ -25,7 +49,22 @@ impl Boundary {
     }
     /// Whether it separates the same parts. The reason can change.
     pub fn same(&self, other: &Self) -> bool {
-        (&self.from, &self.to) == (&other.from, &other.to)
+        let parts = |r: &Self| [&r.from, &r.to].map(|p| p.trim().trim_end_matches('/').to_owned());
+        parts(self) == parts(other)
+    }
+    /// Whether an import that is not resolved could break it. Only a relative one
+    /// says where it leads.
+    pub fn reached_by(&self, import: &J) -> bool {
+        let from = self.place(import["file"].as_str().unwrap_or(""));
+        let Some(path) = import["toward"].as_str() else {
+            return from.0;
+        };
+        let stem = [".js", ".jsx", ".mjs", ".cjs"]
+            .iter()
+            .find_map(|end| path.strip_suffix(end));
+        let paths = [Some(path), stem].into_iter().flatten();
+        let mut paths = paths.flat_map(|p| ENDINGS.map(|end| format!("{p}{end}")));
+        from.0 && paths.any(|p| crosses(from, self.place(&p)))
     }
     /// Whether an import of this file could break it.
     pub fn watches(&self, path: &str) -> bool {
@@ -109,11 +148,7 @@ fn unresolved(rules: &[Boundary], raw: &J) -> J {
     };
     let others = list("items", &raw["graph"]["unresolved"]);
     all.extend(others.into_iter().filter(local));
-    all.retain(|i| {
-        i["file"]
-            .as_str()
-            .is_some_and(|f| rules.iter().any(|r| r.watches(f)))
-    });
+    all.retain(|i| rules.iter().any(|r| r.reached_by(i)));
     all.sort_by_key(|i| (i["file"].to_string(), i["line"].as_u64()));
     let first = all.iter().take(5);
     let first = first.map(|i| json!({"file":i["file"],"line":i["line"]}));
