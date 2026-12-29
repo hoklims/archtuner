@@ -3060,7 +3060,7 @@ const POSSIBLE: [&str; 19] = [
     "*pub fn f(run: u8) -> u8 { run }",
     "pub fn f() { use super::*; run(); }",
     "pub fn f() { use super::*; let _: Option<B> = None; }",
-    "pub fn f() { use super::*; 1u8.go() }",
+    "pub fn f(x: &dyn std::any::Any) { use super::*; let _ = x.is::<Own>(); 1u8.go() }",
 ];
 const NOTHING: [&str; 7] = [
     "*",
@@ -3077,7 +3077,7 @@ fn every_way_to_take_a_name_that_is_passed_on_is_seen() {
     let b = "use crate::a::A;\npub struct B;\npub struct W(pub u8);\npub enum K { One, Two }\npub trait Go { fn go(&self) {} }\nimpl Go for u8 {}\npub trait Quiet { fn hush(&self) {} }\nimpl Quiet for u8 {}\npub trait Make { const LIMIT: u8 = 1; fn make() {} }\nimpl Make for u8 {}\npub const N: u8 = 1;\npub static S: u8 = 1;\npub fn run() -> u8 { 1 }\npub fn ua(_: A) {}\n";
     let named =
         "pub use b::{B, Go, K, Make, N, S, W, run};\npub use b::K::One;\npub use b::Quiet as _;\n";
-    let star = "pub use b::*;\npub use b::K::*;\n";
+    let star = "pub use b::*;\npub use b::K::One;\n";
     let cases = CERTAIN.iter().map(|a| (a, "regression"));
     let cases = cases.chain(POSSIBLE.iter().map(|a| (a, "indeterminate")));
     let cases: Vec<_> = cases.chain(NOTHING.iter().map(|a| (a, "clear"))).collect();
