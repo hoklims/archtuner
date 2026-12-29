@@ -56,6 +56,11 @@ fn keys(v: &Table, k: &str) -> Set<String> {
         .collect()
 }
 
+/// Whether a manifest gives the name of its package, if it has one.
+pub fn named(manifest: &Table) -> bool {
+    table(manifest, "package").is_none_or(|p| p.get("name").is_some_and(Value::is_str))
+}
+
 pub fn packages(
     manifests: &Map<String, Table>,
     files: &Map<String, String>,

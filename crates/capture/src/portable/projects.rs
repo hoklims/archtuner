@@ -1,6 +1,7 @@
 //! The Rust of the folders that have a `Cargo.toml`, read by the Rust profile and
 //! joined to the report of the portable one.
 use super::{digest, file_id, path_excluded};
+use crate::graph::limits_imports;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
@@ -40,9 +41,14 @@ pub fn read_with_cargo(folders: &[String], file: &str) -> bool {
 
 impl Projects {
     /// What the scan says about this reading.
-    pub fn coverage(&self, modules: usize) -> Value {
+    pub(super) fn coverage(&self, rust: &Rust) -> Value {
         let from = &self.report["coverage"];
-        let mut coverage = json!({"roots":self.roots,"modules":modules,"manifests":self.manifests,
+        let unresolved = rust.unresolved.iter();
+        let unresolved = |kind: &str| unresolved.clone().filter(|i| i["kind"] == *kind).count();
+        let mut coverage = json!({"roots":self.roots,"modules":rust.modules.len(),
+            "manifests":self.manifests,"imports_complete":rust.complete,
+            "unresolved_imports":unresolved("import"),"unresolved_paths":unresolved("path"),
+            "unknown_calls":rust.calls,
             "unread":self.unread.iter().map(|(folder, why)| json!({"folder":folder,"reason":why}))
                 .collect::<Vec<_>>()});
         for key in KEPT {
@@ -54,19 +60,16 @@ impl Projects {
     }
 }
 
-/// The counters of the Rust profile, which cover excluded files as well.
-const KEPT: [&str; 21] = [
+/// The other counters of the Rust profile, which cover excluded files as well.
+const KEPT: [&str; 18] = [
     "profile",
     "syntax_complete",
-    "imports_complete",
     "imports",
     "confirmed_imports",
     "external_imports",
-    "unresolved_imports",
     "block_imports",
     "unresolved_block_imports",
     "qualified_paths",
-    "unresolved_paths",
     "method_calls",
     "resolved_method_calls",
     "standard_method_calls",
@@ -92,6 +95,12 @@ pub(super) struct Rust {
     pub unresolved: Vec<Value>,
     /// The nearest file of the graph that holds the module of each file.
     pub holders: Map<String, String>,
+    /// Lines that take a name through such a file, by the file that defines it.
+    pub passed: Map<String, Map<String, u64>>,
+    /// Lines of each file with calls that have no known target.
+    pub calls: Map<String, u64>,
+    /// Whether every import is known, outside the files that are left out.
+    pub complete: bool,
 }
 
 impl Rust {
@@ -121,10 +130,20 @@ impl Rust {
                 rust.edges.push((from, to, e));
             }
         }
+        rust.complete = !rust.modules.is_empty();
         for i in list(&graph["unresolved"]["items"]) {
             let file = text(&i["file"]);
-            // Calls and macros without a target are only counted.
-            if i["kind"].is_null() || !rust.modules.contains_key(&file) {
+            if path_excluded(&file, excludes) {
+                continue;
+            }
+            let gap = i["kind"].is_null();
+            let reason = i["reason"].as_str().unwrap_or_default();
+            rust.complete &= !(i["kind"] == "import" || gap && limits_imports(reason));
+            if gap {
+                // Calls and macros without a target are only counted.
+                if reason == "method_dispatch" {
+                    *rust.calls.entry(file).or_default() += 1;
+                }
                 continue;
             }
             let path = text(&i["path"]);
@@ -144,6 +163,16 @@ impl Rust {
             }
             if let Some(holder) = holder {
                 rust.holders.insert(file.clone(), holder.to_owned());
+            }
+        }
+        let passed = projects.report["coverage"]["passed_names"].as_object();
+        for (file, names) in passed.into_iter().flatten() {
+            let names = names.as_object().into_iter().flatten();
+            let names = names.filter(|(to, _)| rust.modules.contains_key(*to));
+            let names = names.map(|(to, line)| (to.clone(), line.as_u64().unwrap_or(1)));
+            let names: Map<_, _> = names.collect();
+            if rust.modules.contains_key(file) && !names.is_empty() {
+                rust.passed.insert(file.clone(), names);
             }
         }
         rust

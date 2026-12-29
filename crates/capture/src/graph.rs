@@ -436,6 +436,58 @@ impl Index {
                 .is_some_and(|v| v.contains_key(&tail[0]))
     }
 
+    /// The file that defines a name, behind the modules that only pass it on.
+    fn definition(&self, name: &Parts, aliases: &Aliases) -> Option<&String> {
+        let mut path = name.clone();
+        // One that turns back on itself must end.
+        for _ in 0..MAX_FOLLOWED {
+            let known = |n: &usize| matches!(aliases.get(&path[..*n]), Some(Some(_)));
+            let Some(n) = (1..=path.len()).rev().find(known) else {
+                break;
+            };
+            let to = aliases[&path[..n]].as_ref()?;
+            path = joined(to, &path[n..]);
+        }
+        (1..=path.len())
+            .rev()
+            .find_map(|n| self.owners.get(&path[..n]))
+    }
+
+    /// The other files that define what a file takes through a module above its own.
+    fn passed_on(
+        &self,
+        parsed: &Parsed,
+        base: &Parts,
+        r: &Reference,
+        target: &str,
+        symbol: &Parts,
+        aliases: &Aliases,
+    ) -> Vec<&String> {
+        let above = &self.files[target].1;
+        if !base.starts_with(above) {
+            return Vec::new();
+        }
+        let mut names = vec![symbol.clone()];
+        if r.is_glob() {
+            let used = parsed.uses.range(r.scope.clone()..);
+            let used = used.take_while(|(local, _)| local.starts_with(&r.scope));
+            let used = used.filter(|(local, _)| local.len() == r.scope.len() + 1);
+            for (local, uses) in used {
+                let name = joined(symbol, &local[r.scope.len()..]);
+                let given = self.symbols.get(&name);
+                if given.is_some_and(|s| uses.iter().any(|&u| s.kind.matches(u)))
+                    && !self.explicit.contains(&joined(base, local))
+                {
+                    names.push(name);
+                }
+            }
+        }
+        let files = names
+            .iter()
+            .filter_map(|name| self.definition(name, aliases));
+        files.filter(|file| *file != target).collect()
+    }
+
     fn proves_glob(
         &self,
         scope: &Parts,
@@ -3360,6 +3412,14 @@ impl<'a> Dispatch<'a> {
     }
 }
 
+/// Whether this gap can hide an import.
+pub(super) fn limits_imports(gap: &str) -> bool {
+    !matches!(
+        gap,
+        "method_dispatch" | "opaque_macro" | "data_include" | "nested_cfg"
+    )
+}
+
 pub(super) fn project(
     facts: &Facts,
     packages: &Map<String, Package>,
@@ -3402,6 +3462,7 @@ pub(super) fn project(
             syntax_ok = false
         }
     }
+    let mut passed = Map::<&String, Map<&String, usize>>::new();
     let mut edges: Map<(String, String), Edge> = Map::new();
     // The exported module graph deliberately samples five lines per edge.
     // Keep complete relocation facts separately for source-backed planning.
@@ -3535,6 +3596,14 @@ pub(super) fn project(
                                 }
                             }
                             continue;
+                        }
+                        for definition in
+                            index.passed_on(facts[file], base, r, target, &symbol, &aliases)
+                        {
+                            if definition != file {
+                                let names = passed.entry(file).or_default();
+                                names.entry(definition).or_insert(r.line);
+                            }
                         }
                         let k = (mapping[file].clone(), mapping[target].clone());
                         let source = index.outside(base, r, &symbol, p, &aliases);
@@ -3768,15 +3837,9 @@ pub(super) fn project(
     let mut api_scope = true;
     for (file, line, why) in index.gaps.union(&block_gaps) {
         limits.insert(*why);
-        if !matches!(
-            *why,
-            "method_dispatch" | "opaque_macro" | "data_include" | "block_import" | "nested_cfg"
-        ) {
+        if limits_imports(why) {
             import_limits.insert(*why);
-            api_scope = false;
-        }
-        if *why == "block_import" {
-            import_limits.insert(*why);
+            api_scope &= *why == "block_import";
         }
         unresolved.push(json!({"file":file,"line":line,"reason":why}));
         if *why == "method_dispatch" {
@@ -3844,7 +3907,7 @@ pub(super) fn project(
             "qualified_paths":qualified_paths,"unresolved_paths":unresolved_paths,
             "block_imports":block_imports,"unresolved_block_imports":unresolved_block_imports,
             "imports":imports,"public_signatures":signatures.len(),"production_files":mapping.len(),
-            "module_holders":holders,
+            "module_holders":holders,"passed_names":passed,
             "excluded_files":excluded,"inactive_regions":inactive,"test_files":test_files,
             "test_regions":test_regions,"limitations":limits,"packages":profiles
         }

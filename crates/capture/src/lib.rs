@@ -29,7 +29,7 @@ pub struct CaptureCache {
 }
 
 #[derive(Default)]
-struct Inventory {
+struct Inventory<'a> {
     files: Map<String, String>,
     rust: Map<String, Vec<u8>>,
     manifests: Map<String, toml::Table>,
@@ -37,17 +37,20 @@ struct Inventory {
     /// What can still be read when the project is a folder of a mixed repository. Its
     /// links are then skipped and the manifests of its tests left aside, as in the
     /// rest of it.
-    room: Option<Room>,
+    room: Option<Room<'a>>,
 }
 
 /// The limits of the portable profile, for all the projects of a repository.
 #[derive(Clone, Copy)]
-struct Room {
+struct Room<'a> {
     files: usize,
     bytes: u64,
+    /// Paths that the settings exclude. They are read, as the others can use them, but
+    /// they cannot prevent the reading.
+    excludes: &'a [String],
 }
 
-impl Room {
+impl Room<'_> {
     const FULL: &'static str = "Trop de fichiers ou de texte";
 
     fn take(&mut self, bytes: u64) -> Result<(), String> {
@@ -57,7 +60,7 @@ impl Room {
     }
 }
 
-impl Inventory {
+impl Inventory<'_> {
     fn walk(&mut self, root: &Path, dir: &Path) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|_| "Répertoire inaccessible")? {
             let item = entry.map_err(|_| "Entrée inaccessible")?;
@@ -128,8 +131,13 @@ impl Inventory {
                 let table = std::str::from_utf8(&bytes)
                     .ok()
                     .and_then(|v| v.parse::<toml::Table>().ok())
-                    .ok_or_else(|| format!("Manifeste invalide {rel}"))?;
-                self.manifests.insert(rel, table);
+                    .filter(cargo::named);
+                let excluded = |room: &Room| portable::path_excluded(&rel, room.excludes);
+                match table {
+                    Some(table) => drop(self.manifests.insert(rel, table)),
+                    None if self.room.as_ref().is_some_and(excluded) => (),
+                    None => return Err(format!("Manifeste invalide {rel}")),
+                }
             } else if name.ends_with(".rs") {
                 self.rust.insert(rel, bytes);
             }

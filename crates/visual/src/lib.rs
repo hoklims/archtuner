@@ -19,15 +19,17 @@ pub fn validate(graph: &Value) -> Result<(), String> {
 
 /// All cyclic strongly connected components, before the display limits.
 pub fn cyclic_components(raw: &Value) -> Result<Vec<Vec<String>>, String> {
-    cyclic_components_without(raw, |_, _| false)
-}
-
-/// The same in a graph that loses the links that `skip` picks by identifiers.
-pub fn cyclic_components_without(
-    raw: &Value,
-    skip: impl Fn(&str, &str) -> bool,
-) -> Result<Vec<Vec<String>>, String> {
-    Ok(Graph::parse(raw)?.cyclic_groups(skip))
+    let g = Graph::parse(raw)?;
+    let mut groups = BTreeMap::<usize, Vec<String>>::new();
+    for id in &g.cycles {
+        groups
+            .entry(g.component[g.ids[id]])
+            .or_default()
+            .push(id.clone());
+    }
+    let mut result: Vec<_> = groups.into_values().collect();
+    result.sort();
+    Ok(result)
 }
 
 /// Fournit l'architecture observée et le rapport, éventuellement comparatif.

@@ -278,7 +278,7 @@ pub(crate) struct Inventory {
     json_configs: Map<String, String>,
     /// Settings files found but not read, such as links or very large files.
     unread_configs: Set<String>,
-    excludes: Vec<String>,
+    pub(crate) excludes: Vec<String>,
     tests: Set<String>,
     /// Text of the JavaScript and TypeScript tests.
     test_sources: Map<String, (Lang, String)>,
@@ -715,7 +715,11 @@ impl Inventory {
     }
 }
 
-fn report(mut inv: Inventory, projects: &Projects, rust: projects::Rust) -> Result<Value, String> {
+fn report(
+    mut inv: Inventory,
+    projects: &Projects,
+    mut rust: projects::Rust,
+) -> Result<Value, String> {
     if inv.sources.is_empty() && rust.modules.is_empty() {
         return Err("PORTABLE_NO_SUPPORTED_SOURCE".into());
     }
@@ -932,7 +936,6 @@ fn report(mut inv: Inventory, projects: &Projects, rust: projects::Rust) -> Resu
         modules.push(json!({"id":id,"label":file,"path":file,"files":1,"loc":loc,
             "fanIn":ins,"fanOut":outs,"instability":instability,"entry":[file]}));
     }
-    let count = |key: &str| projects.report["coverage"][key].as_u64().unwrap_or(0) as usize;
     let truncated = unknown_reasons.values().sum::<usize>() > MAX_UNKNOWN;
     // The Rust profile lists them all.
     for item in &rust.unresolved {
@@ -942,10 +945,11 @@ fn report(mut inv: Inventory, projects: &Projects, rust: projects::Rust) -> Resu
         }
     }
     unknown.extend(rust.unresolved.iter().cloned());
-    resolved += count("confirmed_imports");
+    let imports = rust.edges.iter().map(|(_, _, e)| &e["kinds"]["import"]);
+    resolved += imports.filter_map(Value::as_u64).sum::<u64>() as usize;
     let unresolved = unknown_reasons.values().sum::<usize>();
     let mut files = inv.files;
-    files.extend(rust.files);
+    files.append(&mut rust.files);
     let revision = digest(serde_json::to_vec(&files).map_err(|_| "PORTABLE_DIGEST")?);
     let mut excluded_roles = vec![
         "tests",
@@ -995,8 +999,9 @@ fn report(mut inv: Inventory, projects: &Projects, rust: projects::Rust) -> Resu
             "limitations":limitations,"open_imports":open_imports}
     });
     if !projects.roots.is_empty() || !projects.unread.is_empty() {
-        report["coverage"]["rust"] = projects.coverage(rust.modules.len());
+        report["coverage"]["rust"] = projects.coverage(&rust);
         report["coverage"]["module_holders"] = json!(rust.holders);
+        report["coverage"]["passed_names"] = json!(rust.passed);
     }
     if !described.is_empty() {
         report["declarations"] = json!({"modules":described,"unsettled":unsettled});

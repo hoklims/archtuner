@@ -2948,3 +2948,184 @@ fn a_rust_project_that_cannot_be_followed_is_announced() {
     let notes = String::from_utf8(output.stderr).unwrap();
     assert_eq!(notes.matches(note).count(), 1, "{notes}");
 }
+
+#[test]
+fn a_folder_that_loses_its_manifest_does_not_borrow_the_trust_of_another() {
+    let mut base = MIXED.to_vec();
+    base.extend([("tools/Cargo.toml", ENGINE), ("tools/src/lib.rs", LEAF)]);
+    let loose = [
+        ("tools/gen/main.rs", "mod p;\nmod q;\n"),
+        ("tools/gen/p.rs", "pub fn go() { crate::q::stop(1) }\n"),
+        (
+            "tools/gen/q.rs",
+            "pub fn stop(n: u8) { if n > 1 { crate::p::go() } }\n",
+        ),
+    ];
+    let doubts = ["main", "p", "q"]
+        .map(|name| format!("language_without_open_imports tools/gen/{name}.rs:null"));
+    let doubts = doubts.each_ref().map(String::as_str);
+    for manifest in ["", "[package\n"] {
+        let mut head = loose.to_vec();
+        head.extend([("tools/Cargo.toml", manifest), ("tools/src/lib.rs", "")]);
+        commits(&base, &head, "indeterminate", &doubts);
+    }
+}
+
+#[test]
+fn a_rust_path_without_a_target_can_hide_a_cycle() {
+    let mut base = MIXED.to_vec();
+    // It takes a name of the standard library through `b`, which nothing tells.
+    base[4].1 = "pub struct A;\npub fn f() { crate::b::HashMap::<u8, u8>::new(); }\n";
+    base[5].1 = "pub use std::collections::*;\n";
+    let head = "pub use std::collections::*;\nuse crate::a::A;\npub fn t(_: A) {}\n";
+    let doubt = ["new_link_reaches_open_import engine/src/a.rs:2"];
+    verdict(&base, &[("engine/src/b.rs", head)], "indeterminate", &doubt);
+}
+
+#[test]
+fn a_name_that_a_module_passes_on_is_a_use_of_its_file() {
+    let facade = "mod orders;\nmod users;\npub use orders::Order;\npub use users::User;\n";
+    let base = [
+        ("web/a.ts", EMPTY),
+        ("engine/Cargo.toml", ENGINE),
+        ("engine/src/lib.rs", "pub mod svc;\n"),
+        ("engine/src/svc/mod.rs", facade),
+        (
+            "engine/src/svc/orders.rs",
+            "use super::User;\npub struct Order(pub Option<Box<User>>);\n",
+        ),
+        ("engine/src/svc/users.rs", "pub struct User;\n"),
+    ];
+    let both = json!([["engine/src/svc/orders.rs", "engine/src/svc/users.rs"]]);
+    for path in ["super::orders::Order", "super::Order", "crate::svc::Order"] {
+        let user = format!("use {path};\npub struct User(pub Option<Box<Order>>);\n");
+        let head = [("engine/src/svc/users.rs", user.as_str())];
+        for v in verdict(&base, &head, "regression", &[]) {
+            assert_eq!(v["cycles"]["added"], both, "{path}");
+            assert_eq!(
+                v["cycles"]["witnesses"][0],
+                json!([
+                    {"from":"engine/src/svc/users.rs","to":"engine/src/svc/orders.rs","file":"engine/src/svc/users.rs","line":1},
+                    {"from":"engine/src/svc/orders.rs","to":"engine/src/svc/users.rs","file":"engine/src/svc/orders.rs","line":1}
+                ]),
+                "{path}"
+            );
+        }
+    }
+    // By a wildcard, with the names that the module imports for itself.
+    let mut base = base;
+    base[3].1 = "mod orders;\nmod users;\nuse orders::Order;\nuse users::User;\npub fn f(_: Order, _: User) {}\n";
+    base[4].1 = "use super::*;\npub struct Order(pub Option<Box<User>>);\n";
+    let user = "use super::*;\npub struct User(pub Option<Box<Order>>);\n";
+    for v in verdict(
+        &base,
+        &[("engine/src/svc/users.rs", user)],
+        "regression",
+        &[],
+    ) {
+        assert_eq!(v["cycles"]["added"], both);
+    }
+    // What the module defines itself is not passed on.
+    base[3].1 =
+        "mod orders;\nmod users;\npub struct Id;\npub fn f(_: orders::Order, _: users::User) {}\n";
+    base[4].1 = "use super::*;\npub struct Order(pub Id);\n";
+    let user = "use super::*;\npub struct User(pub Id);\n";
+    verdict(&base, &[("engine/src/svc/users.rs", user)], "clear", &[]);
+}
+
+#[test]
+fn a_link_that_closes_only_an_inner_loop_does_not_change_an_outer_one() {
+    let base = [
+        ("web/a.ts", EMPTY),
+        ("engine/Cargo.toml", ENGINE),
+        ("engine/src/lib.rs", "pub mod a;\npub mod x;\n"),
+        (
+            "engine/src/a.rs",
+            "pub mod part;\npub struct A;\npub fn f() { crate::x::go() }\n",
+        ),
+        (
+            "engine/src/a/part.rs",
+            "pub fn go(_: super::A) {}\npub fn own() {}\n",
+        ),
+        ("engine/src/x.rs", "pub fn go() { crate::a::part::own() }\n"),
+    ];
+    let down = "pub mod part;\npub struct A;\npub fn f() { crate::x::go(); part::own() }\n";
+    for v in verdict(&base, &[("engine/src/a.rs", down)], "clear", &[]) {
+        assert_eq!(v["edges"]["added"].as_array().unwrap().len(), 1);
+        assert_eq!(v["cycles"]["unchanged"].as_array().unwrap().len(), 1);
+        // The path shown goes through the other part.
+        let path = v["cycles"]["evidence"]["head"][0]["path"]
+            .as_array()
+            .unwrap();
+        assert_eq!(path.len(), 3);
+    }
+    // The part is in a cycle with `x`, which its holder does not join.
+    let mut base = base;
+    base[3].1 = "pub mod part;\npub struct A;\npub fn f() { part::go() }\n";
+    base[4].1 = "pub fn go() { crate::x::go() }\npub fn own() {}\n";
+    let up = "pub fn go() { crate::x::go() }\npub fn own() { let _ = super::A; }\n";
+    for v in verdict(&base, &[("engine/src/a/part.rs", up)], "clear", &[]) {
+        assert_eq!(
+            v["cycles"]["unchanged"],
+            json!([["engine/src/a/part.rs", "engine/src/x.rs"]])
+        );
+        assert_eq!(
+            v["cycles"]["inside_rust_modules"],
+            json!({"base":0,"head":1})
+        );
+    }
+}
+
+#[test]
+fn a_call_that_finds_its_target_later_is_not_a_new_link() {
+    let base = [
+        ("web/a.ts", EMPTY),
+        ("engine/Cargo.toml", ENGINE),
+        ("engine/src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+        (
+            "engine/src/a.rs",
+            "pub struct A;\npub fn f() { crate::c::make().go(A) }\n",
+        ),
+        (
+            "engine/src/b.rs",
+            "use crate::a::A;\npub struct B;\nimpl B { pub fn go(&self, _: A) {} }\n",
+        ),
+        (
+            "engine/src/c.rs",
+            "use crate::b::B;\npub fn make() -> impl std::ops::Deref<Target = B> { Box::new(B) }\n",
+        ),
+    ];
+    let known = "use crate::b::B;\npub fn make() -> B { B }\n";
+    let [v, ..] = web(&base, &[("engine/src/c.rs", known)]);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(v["cycles"]["added"], json!([]));
+    assert_eq!(v["cycles"]["newly_observed"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_excluded_manifest_does_not_change_the_reading_of_the_others() {
+    let policy = include_str!("../examples/default-policy.json");
+    let mut policy: Value = serde_json::from_str(policy).unwrap();
+    policy["exclude_paths"] = json!(["engine/old"]);
+    let policy = policy.to_string();
+    let mut base = MIXED.to_vec();
+    base.extend([
+        (".archtuner/policy.json", policy.as_str()),
+        ("engine/old/Cargo.toml", ENGINE),
+        ("engine/old/src/lib.rs", "use crate::nowhere::Lost;\n"),
+    ]);
+    // Its unresolved import does not count either.
+    verdict(
+        &base,
+        &[("engine/src/b.rs", "pub struct B;\n")],
+        "clear",
+        &[],
+    );
+    let v = commits(
+        &base,
+        &[("engine/old/Cargo.toml", "{{template}}\n"), CLOSES],
+        "regression",
+        &[],
+    );
+    assert!(!v.to_string().contains("engine/old"), "{v:#}");
+}

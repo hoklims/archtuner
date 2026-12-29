@@ -1,6 +1,6 @@
 use super::{
     input::{Pair, Scan},
-    nesting,
+    nesting::Links,
 };
 use arch_capture::{cargo_folders, portable, read_with_cargo};
 use arch_engine::{
@@ -40,10 +40,17 @@ struct View {
     edges: Map<Edge, u64>,
     /// Links that can close a cycle, unlike type-only ones.
     runtime: Set<Edge>,
-    /// Those whose cycles are compared, unlike the ones inside a Rust module.
+    /// Uses of a name that a module above only passes on, from the file that defines it.
+    /// The graph shows two links instead, through that module.
+    passed: Map<Edge, u64>,
+    /// The runtime links and those above, without the cycles inside a Rust module.
     closing: Set<Edge>,
+    links: Links,
     /// Modules that are only in cycles inside a Rust module.
     nested: usize,
+    /// Links made only of method calls, and calls without a known target by file.
+    called: Set<Edge>,
+    unknown_calls: Map<String, u64>,
     issues: Map<Key, Vec<J>>,
     /// Files with a wildcard import that leads nowhere known. It can hide any link.
     wildcards: Set<String>,
@@ -62,16 +69,7 @@ impl View {
     fn new(scan: &Scan, renames: &Map<&str, &str>, rules: &[Boundary]) -> R<Self> {
         let rename = |p: &str| renames.get(p).copied().unwrap_or(p).to_owned();
         let raw = &scan.graph;
-        let all = arch_visual::cyclic_components(raw)?;
-        let inner = inner(scan, &all)?;
-        let groups = if inner.is_empty() {
-            all.clone()
-        } else {
-            let known = |a: &str, b: &str| inner.contains(&(a.to_owned(), b.to_owned()));
-            arch_visual::cyclic_components_without(raw, known)?
-        };
-        let count = |groups: &[Group]| groups.iter().map(Vec::len).sum::<usize>();
-        let nested = count(&all) - count(&groups);
+        let groups = arch_visual::cyclic_components(raw)?;
         let mut paths = Map::new();
         for m in raw["modules"].as_array().unwrap() {
             paths.insert(
@@ -82,6 +80,27 @@ impl View {
         if paths.values().collect::<Set<_>>().len() != paths.len() {
             return Err("ambiguous module paths after rename".into());
         }
+        let mut edges = Map::new();
+        let mut runtime = Set::new();
+        let mut called = Set::new();
+        for e in raw["edges"].as_array().unwrap() {
+            let from = paths[e["from"].as_str().unwrap()].clone();
+            let to = paths[e["to"].as_str().unwrap()].clone();
+            if !type_only(e) {
+                runtime.insert((from.clone(), to.clone()));
+            }
+            let kinds = e["kinds"].as_object().into_iter().flatten();
+            if kinds.clone().next().is_some()
+                && kinds
+                    .into_iter()
+                    .all(|(kind, _)| matches!(kind.as_str(), "method" | "factory"))
+            {
+                called.insert((from.clone(), to.clone()));
+            }
+            edges
+                .entry((from, to))
+                .or_insert(site(e)["line"].as_u64().unwrap());
+        }
         let mut groups: Vec<Group> = groups
             .iter()
             .map(|g| {
@@ -91,26 +110,42 @@ impl View {
             })
             .collect();
         groups.sort();
+        let facts = |key: &str| scan.coverage[key].as_object().into_iter().flatten();
+        let holders = facts("module_holders");
+        let holders =
+            holders.filter_map(|(file, above)| Some((rename(file), rename(above.as_str()?))));
+        let holders: Map<_, _> = holders.collect();
+        let mut passed = Map::new();
+        for (from, names) in facts("passed_names") {
+            for (to, line) in names.as_object().into_iter().flatten() {
+                let link = (rename(from), rename(to));
+                if !runtime.contains(&link) {
+                    passed.insert(link, line.as_u64().unwrap_or(1));
+                }
+            }
+        }
+        let mut links = Links::new(runtime.iter().chain(passed.keys()), &holders);
+        let mut closing = runtime.clone();
+        let mut nested = 0;
+        if !holders.is_empty() {
+            closing.extend(passed.keys().cloned());
+            for link in links.leave_out_inner() {
+                closing.remove(&link);
+            }
+            let outer = links.groups();
+            let kept: Set<_> = outer.iter().flatten().collect();
+            nested = groups
+                .iter()
+                .flatten()
+                .filter(|file| !kept.contains(file))
+                .count();
+            groups = outer;
+        }
         let mut component = Map::new();
         for (i, g) in groups.iter().enumerate() {
             for p in g {
                 component.insert(p.clone(), i);
             }
-        }
-        let mut edges = Map::new();
-        let mut runtime = Set::new();
-        let inner = inner.iter();
-        let inner = inner.map(|(a, b)| [a, b].map(|id| paths[id.as_str()].clone()).into());
-        let inner: Set<Edge> = inner.collect();
-        for e in raw["edges"].as_array().unwrap() {
-            let from = paths[e["from"].as_str().unwrap()].clone();
-            let to = paths[e["to"].as_str().unwrap()].clone();
-            if !type_only(e) {
-                runtime.insert((from.clone(), to.clone()));
-            }
-            edges
-                .entry((from, to))
-                .or_insert(site(e)["line"].as_u64().unwrap());
         }
         let mut issues = Map::<Key, Vec<J>>::new();
         let mut wildcards = Set::new();
@@ -135,12 +170,19 @@ impl View {
         let list = &scan.coverage["open_imports"];
         let listed = list["items"].is_array() && list["truncated"] == false;
         let open = listed.then(|| imports(&list["items"])).transpose()?;
+        let calls = scan.coverage["rust"]["unknown_calls"].as_object();
+        let calls = calls.into_iter().flatten();
+        let calls = calls.map(|(file, n)| (rename(file), n.as_u64().unwrap_or(0)));
         let rules = boundaries::read(rules, raw);
         let broken = rules.links.keys();
         let forbidden = broken.map(|(rule, from, to)| (*rule, (rename(from), rename(to))));
         Ok(Self {
-            closing: runtime.difference(&inner).cloned().collect(),
+            unknown_calls: calls.collect(),
+            passed,
+            closing,
+            links,
             nested,
+            called,
             wildcards,
             types: imports(&list["types"]["items"])?,
             forbidden: forbidden.collect(),
@@ -152,6 +194,10 @@ impl View {
             runtime,
             issues,
         })
+    }
+
+    fn line(&self, link: &Edge) -> u64 {
+        *self.edges.get(link).unwrap_or_else(|| &self.passed[link])
     }
 
     fn new_issues(&self, other: &Self) -> Vec<&J> {
@@ -171,30 +217,6 @@ impl View {
             })
             .collect()
     }
-}
-
-/// The links of cycles that stay inside a Rust module, by identifiers.
-fn inner(scan: &Scan, groups: &[Group]) -> R<Set<Edge>> {
-    let id = |file: &str| scan.graph["fileModules"][file].as_str().map(str::to_owned);
-    let holders = scan.coverage["module_holders"].as_object();
-    let holders = holders.into_iter().flatten();
-    let holders = holders.filter_map(|(file, above)| Some((id(file)?, id(above.as_str()?)?)));
-    let holders: Map<_, _> = holders.collect();
-    if holders.is_empty() || groups.is_empty() {
-        return Ok(Set::new());
-    }
-    let numbers = groups.iter().enumerate();
-    let numbers = numbers.flat_map(|(i, group)| group.iter().map(move |id| (id.as_str(), i)));
-    let component: Map<_, _> = numbers.collect();
-    let mut links = Set::new();
-    for e in scan.graph["edges"].as_array().into_iter().flatten() {
-        if !type_only(e) {
-            let end = |key: &str| e[key].as_str().map(str::to_owned).ok_or("invalid link");
-            links.insert((end("from")?, end("to")?));
-        }
-    }
-    let group = |id: &str| component.get(id).copied();
-    Ok(nesting::inner(&links, group, &holders))
 }
 
 /// Why this change could close a cycle that the graph does not show. A hidden
@@ -218,11 +240,20 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
     for (from, to) in &after.runtime {
         previous.entry(to).or_default().push(from);
     }
-    // The nearest open import that each file leads to.
+    // Every import of the Rust projects leads to a known place, so that they hide no new
+    // cycle, whatever the base could not resolve.
+    let [old_rust, rust] = [&pair.base, &pair.head].map(|scan| &scan.coverage["rust"]);
+    let whole = rust["imports_complete"] == true;
+    // The nearest open import that each file leads to, or a path of Rust without a
+    // known target, which could lead anywhere as well.
     let mut reached = Map::<&str, &J>::new();
+    let paths = after.issues.values().flatten();
+    let paths = paths.filter(|i| whole && i["kind"] == "path");
     let mut queue: VecDeque<_> = items
         .iter()
-        .map(|&i| (i["file"].as_str().unwrap(), i))
+        .copied()
+        .chain(paths)
+        .map(|i| (i["file"].as_str().unwrap(), i))
         .collect();
     while let Some((file, item)) = queue.pop_front() {
         if reached.contains_key(file) {
@@ -260,19 +291,19 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
         }
     }
     let folders = [&pair.base, &pair.head].map(|scan| cargo_folders(&scan.coverage));
-    let [old_rust, rust] = [&pair.base, &pair.head].map(|scan| &scan.coverage["rust"]);
-    // Every import of the Rust projects leads to a known place, so that no new cycle is
-    // hidden, whatever the base could not resolve.
-    let whole = rust["imports_complete"] == true;
-    let cargo = |path: &str| folders.iter().any(|list| read_with_cargo(list, path));
     for (status, _, path) in &pair.files {
-        if cargo(path) && whole {
-            continue;
-        }
+        // Without its `Cargo.toml`, a file that remains is read like other languages.
+        let cargo = |path: &str| {
+            read_with_cargo(&folders[1], path)
+                || status == "D" && read_with_cargo(&folders[0], path)
+        };
         // A new version of a package changes nothing there.
         let manifest = path.strip_suffix("Cargo.toml").is_some_and(|folder| {
-            cargo(&format!("{folder}a.rs")) && !whole && old_rust["manifests"] != rust["manifests"]
+            cargo(&format!("{folder}a.rs")) && old_rust["manifests"] != rust["manifests"]
         });
+        if whole && (manifest || cargo(path)) {
+            continue;
+        }
         if manifest || cargo(path) {
             out.push(
                 json!({"reason":"language_without_open_imports","file":path,"line":null,
@@ -388,10 +419,6 @@ fn edge_json((from, to): &Edge, line: u64) -> J {
 // Prefer a changed edge, then fall back to a stable starting point for
 // existing debt. Each cyclic component is traversed once per revision.
 fn witnesses(head: &View, preferred: &[&Edge], name: impl Fn(&String) -> String) -> Vec<J> {
-    let mut next = Map::<&str, Vec<&Edge>>::new();
-    for edge in &head.closing {
-        next.entry(&edge.0).or_default().push(edge);
-    }
     let mut seen = Set::new();
     let mut result = Vec::new();
     for (edge, changed) in preferred
@@ -403,35 +430,21 @@ fn witnesses(head: &View, preferred: &[&Edge], name: impl Fn(&String) -> String)
         let Some(group) = head.component.get(&edge.0) else {
             continue;
         };
-        if head.component.get(&edge.1) != Some(group) || !seen.insert(*group) {
+        if head.component.get(&edge.1) != Some(group) || seen.contains(group) {
             continue;
         }
-        let step_json = |e: &Edge| edge_json(&(name(&e.0), name(&e.1)), head.edges[e]);
-        let mut chain = vec![step_json(edge)];
-        let mut parent = Map::new();
-        let mut queue = VecDeque::from([edge.1.as_str()]);
-        while let Some(node) = queue.pop_front() {
-            if node == edge.0 {
-                break;
-            }
-            for &step in next.get(node).into_iter().flatten() {
-                if step.1 != edge.1
-                    && head.component.get(&step.1) == Some(group)
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        parent.entry(step.1.as_str())
-                {
-                    slot.insert(step);
-                    queue.push_back(step.1.as_str());
-                }
-            }
-        }
-        let mut cursor = edge.0.as_str();
-        while cursor != edge.1 {
-            let step = parent[cursor];
-            chain.push(step_json(step));
-            cursor = &step.0;
-        }
-        chain[1..].reverse();
+        let Some(files) = head.links.around(edge) else {
+            continue;
+        };
+        seen.insert(*group);
+        let mut chain = vec![edge.clone()];
+        chain.extend(
+            files
+                .windows(2)
+                .map(|step| (step[0].to_owned(), step[1].to_owned())),
+        );
+        let step = |e: &Edge| edge_json(&(name(&e.0), name(&e.1)), head.line(e));
+        let chain: Vec<_> = chain.iter().map(step).collect();
         let mut modules: Group = head.groups[*group].iter().map(&name).collect();
         modules.sort();
         result.push(json!({"modules":modules,"path":chain,"changed_edge":changed}));
@@ -602,19 +615,31 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     let mut obscured = Set::new();
     let mut revealed = Set::new();
     let mut new_internal = Set::new();
+    let digest = |scan: &Scan, path: &String| scan.files.get(path).cloned();
+    // A name that is now passed on is a new use of its file, without a new link.
+    let known = |e: &&Edge| before.edges.contains_key(*e) || before.passed.contains_key(*e);
+    let passed: Vec<_> = after.passed.keys().filter(|e| !known(e)).collect();
+    new_edges.extend(passed.iter().copied());
     for &edge @ (from, to) in &new_edges {
         let group = after
             .component
             .get(from)
-            .filter(|i| after.component.get(to) == Some(*i) && after.closing.contains(edge));
+            .filter(|i| after.component.get(to) == Some(*i) && after.closing.contains(edge))
+            .filter(|_| after.links.matters(edge));
         if let Some(i) = group {
             new_internal.insert(*i);
         }
         // The list of what the Rust profile cannot resolve is never cut.
         let unlisted = a.graph["unresolved"]["truncated"] == true
             && !read_with_cargo(&folders[0], &old_name(from));
-        if formerly_opaque.contains(from) || unlisted {
-            if !added_files.contains(from)
+        // A call of a file that did not change was there, without a known target.
+        let calls = |view: &View| view.unknown_calls.get(from).copied().unwrap_or(0);
+        let called = after.called.contains(edge)
+            && calls(&before) > calls(&after)
+            && digest(a, &old_name(from)) == digest(b, from);
+        if formerly_opaque.contains(from) || unlisted || called {
+            if after.edges.contains_key(edge)
+                && !added_files.contains(from)
                 && !added_files.contains(to)
                 && !before.edges.contains_key(edge)
             {

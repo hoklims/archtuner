@@ -234,36 +234,6 @@ impl Graph {
         })
     }
 
-    /// Groups of modules in the same cycle, without the links that `skip` picks.
-    pub fn cyclic_groups(&self, skip: impl Fn(&str, &str) -> bool) -> Vec<Vec<String>> {
-        let id = |i: usize| self.doc.modules[i].id.as_str();
-        let n = self.ids.len();
-        let (mut forward, mut backward) = (vec![vec![]; n], vec![vec![]; n]);
-        let mut cyclic = BTreeSet::new();
-        let links = self.runtime.iter().filter(|(u, v)| !skip(id(*u), id(*v)));
-        for &(u, v) in links.clone() {
-            forward[u].push(v);
-            backward[v].push(u);
-        }
-        let component = components(&forward, &backward);
-        for &(u, v) in links {
-            if component[u] == component[v] {
-                cyclic.extend([u, v]);
-            }
-        }
-        let mut groups = BTreeMap::<usize, Vec<String>>::new();
-        for i in cyclic {
-            groups
-                .entry(component[i])
-                .or_default()
-                .push(id(i).to_owned());
-        }
-        let mut result: Vec<_> = groups.into_values().collect();
-        result.iter_mut().for_each(|group| group.sort());
-        result.sort();
-        result
-    }
-
     /// Whether this link takes part in a cycle.
     pub fn in_cycle(&self, (from, to): &Pair) -> bool {
         let (u, v) = (self.ids[from], self.ids[to]);

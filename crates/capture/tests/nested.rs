@@ -178,6 +178,7 @@ fn excluded_rust_leaves_no_trace() {
         ]
     );
     assert_eq!(links(&v).len(), 1);
+    assert_eq!(v["coverage"]["observed_imports"], 1);
     assert!(!v.to_string().contains("engine/src/b.rs"), "{v:#}");
     let v = tree.without(&["engine"]);
     assert_eq!(files(&v), ["web/page.ts", "web/part.ts"]);
@@ -231,6 +232,7 @@ fn rust_that_no_project_uses_is_left_out_only_there() {
     tree.put("scripts/part.rs", "pub fn part() {}\n");
     let before = tree.read();
     assert!(!files(&before).contains(&"engine/src/old.rs"));
+    assert_eq!(before["coverage"]["skipped_entries"], 1);
     let link = ("scripts/main.rs".to_owned(), "scripts/part.rs".to_owned());
     assert!(links(&before).contains_key(&link));
     // Its content still counts as an input.
@@ -260,6 +262,40 @@ fn a_folder_that_is_too_deep_does_not_prevent_a_report() {
     assert_eq!(v["coverage"]["rust"]["roots"], json!([]));
     assert_eq!(v["coverage"]["rust"]["unread"][0]["folder"], "engine");
     assert_eq!(files(&v).len(), 5);
+}
+
+#[test]
+fn a_module_of_the_program_is_not_a_test_by_its_name() {
+    let mut rust = RUST;
+    rust[1].1 = "pub mod a;\npub mod b;\npub mod tests;\n";
+    let tree = mixed("engine", &rust);
+    tree.put("engine/src/tests.rs", "pub fn run() {}\n");
+    tree.put("engine/tests/all.rs", "fn all() {}\n");
+    let v = tree.read();
+    assert!(files(&v).contains(&"engine/src/tests.rs"));
+    assert_eq!(v["coverage"]["test_files"], json!(["engine/tests/all.rs"]));
+    assert_eq!(v["graph"]["excluded"]["files"], 1);
+}
+
+#[test]
+fn names_that_a_module_passes_on_lead_to_their_file() {
+    let mut rust = RUST.to_vec();
+    rust[1].1 =
+        "pub mod a;\npub mod b;\npub use a::A as Short;\nuse b::B;\npub struct Own(pub B);\n";
+    rust[2].1 = "use super::*;\npub struct A;\npub fn run(_: B, _: Own) {}\n";
+    rust[3].1 =
+        "\nuse crate::Short;\nuse crate::Own;\npub struct B(pub Short);\npub fn f(_: Own) {}\n";
+    let tree = mixed("engine", &rust);
+    let v = tree.read();
+    assert_eq!(
+        v["coverage"]["passed_names"],
+        json!({
+            "engine/src/a.rs":{"engine/src/b.rs":1},
+            "engine/src/b.rs":{"engine/src/a.rs":2}
+        })
+    );
+    let v = tree.without(&["engine/src/b.rs"]);
+    assert_eq!(v["coverage"]["passed_names"], json!({}));
 }
 
 #[test]

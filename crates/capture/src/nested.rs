@@ -26,7 +26,7 @@ fn roots(files: &Map<String, String>) -> Vec<String> {
 }
 
 /// The files of these folders, read one by one with what is left of `room`.
-fn gather(root: &Path, folders: Vec<String>, mut room: Room) -> (Inventory, Projects) {
+fn gather<'a>(root: &Path, folders: Vec<String>, mut room: Room<'a>) -> (Inventory<'a>, Projects) {
     let mut found = Projects::default();
     let mut all = Inventory::default();
     for folder in folders {
@@ -61,6 +61,7 @@ pub(crate) fn read(
     let room = Room {
         files: portable::MAX_FILES,
         bytes: portable::MAX_INPUT,
+        excludes: &portable.excludes,
     };
     let (all, mut found) = gather(root, roots(&portable.files), room);
     // Together, as one project can use the package of another.
@@ -101,7 +102,15 @@ mod tests {
         let size = (MANIFEST.len() + 11) as u64;
         let read = |files, bytes| {
             let folders = vec!["one".to_owned(), "two".to_owned()];
-            let (all, found) = gather(&root, folders, Room { files, bytes });
+            let (all, found) = gather(
+                &root,
+                folders,
+                Room {
+                    files,
+                    bytes,
+                    excludes: &[],
+                },
+            );
             assert_eq!(all.files.len(), 2 * found.roots.len());
             let unread = found.unread.into_iter().map(|(folder, why)| {
                 assert_eq!(why, Room::FULL);
