@@ -507,18 +507,22 @@ fn witnesses(
 
 /// The cycles that this change makes, extends or changes, if words that suggest a name
 /// passed on do use it. The certain links alone do not show them.
-fn possible_groups(before: &View, after: &View, cycles: &Cycles) -> Vec<Group> {
+fn possible_groups(
+    before: &View,
+    after: &View,
+    cycles: &Cycles,
+    new_edges: &[&Edge],
+) -> Vec<Group> {
     let old = before.possible.as_ref().unwrap_or(&before.cycles);
-    let mut depends = Set::new();
-    let mut fresh = Set::new();
-    for (edge, way) in &after.passed {
-        if let Some(group) = cycles.group(edge).filter(|_| !way.sure) {
-            depends.insert(group);
-            if !before.edges.contains_key(edge) && !before.passed.contains_key(edge) {
-                fresh.insert(group);
-            }
-        }
-    }
+    let words = after.passed.iter().filter(|(_, way)| !way.sure);
+    let words: Vec<_> = words.map(|(edge, _)| edge).collect();
+    let group = |edge: &&Edge| cycles.group(edge);
+    let depends: Set<_> = words.iter().filter_map(group).collect();
+    let fresh = words
+        .iter()
+        .chain(new_edges)
+        .filter(|edge| !before.edges.contains_key(**edge) && !before.passed.contains_key(**edge));
+    let fresh: Set<_> = fresh.filter_map(group).collect();
     let groups = cycles.groups.iter().enumerate();
     let groups = groups.filter(|(i, group)| {
         let known: Set<_> = group.iter().map(|file| old.component.get(file)).collect();
@@ -792,7 +796,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .collect();
     let mut possible = Vec::new();
     if let Some(cycles) = after.possible.as_ref().filter(|_| same_profile) {
-        possible = possible_groups(&before, &after, cycles);
+        possible = possible_groups(&before, &after, cycles, &new_edges);
         possible.retain(|group| !group.iter().any(|file| told.contains(file)));
     }
     newly_observed.extend(&possible);

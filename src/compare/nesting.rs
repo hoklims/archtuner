@@ -269,6 +269,8 @@ mod tests {
         // The module above, or another part of it, only meets that loop.
         let beside = ["a > a/b", "a/b > a", "a/b > x", "x > a/b"];
         assert_eq!(kept(&list(&beside)), one("a/b x", 2));
+        let twice = ["a > a/b", "a/b > a", "a > x", "x > a"];
+        assert_eq!(kept(&list(&twice)), one("a x", 2));
         let sides = ["a > a/b", "a/b > a/c", "a/c > a", "a > x", "x > a/c"];
         assert_eq!(kept(&list(&sides)), one("a a/c x", 2));
     }
@@ -340,6 +342,12 @@ mod tests {
                 }
                 let whole = |g: &Vec<String>| cycle.iter().all(|f| g.iter().any(|x| x == f));
                 assert!(groups.iter().any(whole), "{cycle:?} {list:?}");
+            }
+            // Nothing is left that only closes inner loops.
+            for link in list.difference(&out) {
+                let whole = |g: &Vec<String>| g.contains(&link.0) && g.contains(&link.1);
+                let inner = groups.iter().any(whole) && found.around(link).is_none();
+                assert!(!inner, "{link:?} {list:?}");
             }
             let members: Set<_> = outer
                 .iter()

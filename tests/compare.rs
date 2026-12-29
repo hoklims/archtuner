@@ -3174,7 +3174,19 @@ fn a_cycle_that_only_a_word_suggests_is_never_certain() {
         v["cycles"]["newly_observed"][0].as_array().unwrap().len(),
         3
     );
+    // The three files are in that cycle, and two of them now use each other as well.
+    let mut old = base.clone();
+    old[5].1 = "pub fn run() { crate::c::go() }\n";
+    old[6].1 = "pub struct C;\npub fn go() {}\npub fn g(_: crate::a::A) {}\n";
+    let direct = "pub fn run() { crate::c::go() }\npub fn g(_: crate::a::A) {}\n";
+    let [v, ..] = verdict(&old, &[("engine/src/b.rs", direct)], "indeterminate", &[]);
+    assert_eq!(
+        v["cycles"]["newly_observed"][0].as_array().unwrap().len(),
+        3
+    );
     // Now it does.
+    let mut old = base.clone();
+    old[5] = back;
     let sure = "use super::*;\npub struct A;\npub fn f(_: Own) { run() }\n";
     let [v, ..] = verdict(&old, &[("engine/src/a.rs", sure)], "indeterminate", &[]);
     assert_eq!(v["cycles"]["newly_observed"], group);
@@ -3194,6 +3206,7 @@ fn a_cycle_that_only_a_word_suggests_is_never_certain() {
         v["cycles"]["added"],
         json!([["engine/src/a.rs", "engine/src/c.rs"]])
     );
+    assert_eq!(v["cycles"]["newly_observed"], json!([]));
 }
 
 #[test]
@@ -3286,6 +3299,27 @@ fn a_call_that_finds_its_target_later_is_not_a_new_link() {
     assert_eq!(v["status"], "indeterminate");
     assert_eq!(v["cycles"]["added"], json!([]));
     assert_eq!(v["cycles"]["newly_observed"].as_array().unwrap().len(), 1);
+    // In a file that changes, the call is new as well.
+    let base = [
+        base[0],
+        base[1],
+        base[2],
+        (
+            "engine/src/a.rs",
+            "pub struct A;\npub fn f(x: &dyn std::fmt::Debug) { x.other() }\n",
+        ),
+        (
+            "engine/src/b.rs",
+            "impl crate::c::C {\n    pub fn go(&self, _: crate::a::A) {}\n}\n",
+        ),
+        ("engine/src/c.rs", "pub struct C;\n"),
+    ];
+    let new = "pub struct A;\npub fn f(x: crate::c::C) { x.go(A) }\n";
+    let [v, ..] = verdict(&base, &[("engine/src/a.rs", new)], "regression", &[]);
+    assert_eq!(
+        v["cycles"]["added"],
+        json!([["engine/src/a.rs", "engine/src/b.rs"]])
+    );
 }
 
 #[test]
