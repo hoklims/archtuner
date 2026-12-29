@@ -290,8 +290,8 @@ fn names_that_a_module_passes_on_lead_to_their_file() {
     assert_eq!(
         v["coverage"]["passed_names"],
         json!({
-            "engine/src/a.rs":{"engine/src/b.rs":1},
-            "engine/src/b.rs":{"engine/src/a.rs":2}
+            "engine/src/a.rs":{"engine/src/b.rs":{"line":1,"through":"engine/src/lib.rs","sure":true}},
+            "engine/src/b.rs":{"engine/src/a.rs":{"line":2,"through":"engine/src/lib.rs","sure":true}}
         })
     );
     let v = tree.without(&["engine/src/b.rs"]);

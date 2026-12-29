@@ -127,25 +127,34 @@ impl Links {
         None
     }
 
-    /// Leave out the links from a module up to one that holds it, when every cycle
-    /// through them stays inside that one. A cycle that also goes through another part
-    /// of the project keeps all its links.
+    /// Leave out the links that are only in cycles that stay inside a module. A cycle
+    /// that also goes through another part of the project keeps all its links.
     pub(super) fn leave_out_inner(&mut self) -> Set<Edge> {
-        let mut upward = Vec::new();
+        let mut inside = Vec::new();
         for (from, list) in self.next.iter().enumerate() {
             for &to in list {
-                if from != to && self.group[from] == self.group[to] && self.holds(to, from) {
-                    upward.push((self.above(to).count(), to, from));
+                if from != to && self.group[from] == self.group[to] {
+                    // From the top down, then the others: it takes fewer rounds.
+                    let upward = self.holds(to, from).then(|| self.above(to).count());
+                    inside.push((upward.is_none(), upward, from, to));
                 }
             }
         }
-        // From the top down: a link left out can free those below, never the reverse.
-        upward.sort_unstable();
+        inside.sort_unstable();
         let mut found = Set::new();
-        for (_, top, user) in upward {
-            if self.way([top, user], Some(top), &[]).is_none() {
-                self.next[user].retain(|&to| to != top);
-                found.insert((self.files[user].clone(), self.files[top].clone()));
+        loop {
+            let known = inside.len();
+            inside.retain(|&(_, _, from, to)| {
+                let kept = self.cycle(from, to).is_some();
+                if !kept {
+                    self.next[from].retain(|&file| file != to);
+                    found.insert((self.files[from].clone(), self.files[to].clone()));
+                }
+                kept
+            });
+            // One link less can close the way out of another.
+            if inside.len() == known {
+                break;
             }
         }
         self.group = self.components();
@@ -164,30 +173,31 @@ impl Links {
     }
 
     /// The files of a cycle that starts with this link, from its end back to its start.
-    /// Nothing when all of them stay inside a module.
-    pub(super) fn around(&self, (from, to): &Edge) -> Option<Vec<&str>> {
-        let [from, to] = [from, to].map(|file| self.places[file]);
+    /// Nothing when one of them would hold all the others.
+    fn cycle(&self, from: usize, to: usize) -> Option<Vec<usize>> {
         let top = if self.holds(to, from) {
             Some(to)
         } else {
             self.holds(from, to).then_some(from)
         };
-        // A module above both could hold the whole cycle.
+        // The modules above both, from the nearest. The highest one in the cycle must
+        // not hold it all, so the cycle leaves it, without those above.
         let shared = |file: &usize| self.above(to).any(|above| above == *file);
         let shared: Vec<_> = self.above(from).filter(shared).collect();
-        let way = self.way([to, from], top, &shared);
-        let way = way.or_else(|| self.way([to, from], top, &[]))?;
+        let highest = std::iter::once(top).chain(shared.iter().copied().map(Some));
+        highest
+            .enumerate()
+            .find_map(|(i, top)| self.way([to, from], top, &shared[i..]))
+    }
+
+    pub(super) fn around(&self, (from, to): &Edge) -> Option<Vec<&str>> {
+        let files = self.cycle(self.places[from], self.places[to])?;
         Some(
-            way.into_iter()
+            files
+                .into_iter()
                 .map(|file| self.files[file].as_str())
                 .collect(),
         )
-    }
-
-    /// Whether some cycle through this link does not stay inside a module.
-    pub(super) fn matters(&self, link: &Edge) -> bool {
-        let [from, to] = [&link.0, &link.1].map(|file| self.places[file]);
-        !(self.holds(from, to) || self.holds(to, from)) || self.around(link).is_some()
     }
 }
 
@@ -214,61 +224,66 @@ mod tests {
         Links::new(list.iter(), &holders.collect())
     }
 
-    /// The links that are left out.
-    fn left_out(list: &[&str]) -> Vec<String> {
-        let list = list.iter().map(|link| {
+    fn list(links: &[&str]) -> Set<Edge> {
+        let links = links.iter().map(|link| {
             let (from, to) = link.split_once(" > ").unwrap();
             (from.to_owned(), to.to_owned())
         });
-        let found = links(&list.collect()).leave_out_inner();
-        found.iter().map(|(a, b)| format!("{a} > {b}")).collect()
+        links.collect()
+    }
+
+    /// The files of each cycle that is kept, and the number of links left out.
+    fn kept(list: &Set<Edge>) -> (Vec<String>, usize) {
+        let mut links = links(list);
+        let out = links.leave_out_inner().len();
+        (
+            links.groups().iter().map(|files| files.join(" ")).collect(),
+            out,
+        )
     }
 
     #[test]
     fn a_loop_inside_a_module_is_left_out() {
-        assert_eq!(left_out(&["a > a/b", "a/b > a"]), ["a/b > a"]);
-        assert_eq!(left_out(&["a > a/b", "a/b > a/c", "a/c > a"]), ["a/c > a"]);
-        assert_eq!(
-            left_out(&["lib > a", "a > a/b", "a/b > lib"]),
-            ["a/b > lib"]
-        );
-        let deep = ["a > a/b", "a/b > a/b/d", "a/b/d > a"];
-        assert_eq!(left_out(&deep), ["a/b/d > a"]);
-        // Its file is also in another loop, which does not need this link.
+        for links in [
+            &["a > a/b", "a/b > a"][..],
+            &["a > a/b", "a/b > a/c", "a/c > a"],
+            &["lib > a", "a > a/b", "a/b > lib"],
+            &["a > a/b", "a/b > a/b/d", "a/b/d > a"],
+            // The way out of `a` goes back through the crate, which holds them all.
+            &["a > a/b", "a/b > a", "a/b > lib", "lib > x", "x > a/b"],
+        ] {
+            assert_eq!(kept(&list(links)), (vec![], links.len()), "{links:?}");
+        }
+    }
+
+    #[test]
+    fn a_loop_through_another_part_is_kept_without_those_beside() {
+        let one = |files: &str, out| (vec![files.to_owned()], out);
+        let outer = ["a > x", "x > a/b", "a/b > a"];
+        assert_eq!(kept(&list(&outer)), one("a a/b x", 0));
+        // Two modules side by side.
+        assert_eq!(kept(&list(&["a/b > a/c", "a/c > a/b"])), one("a/b a/c", 0));
+        // A link that closes both kinds of loops, and one that closes only the inner one.
+        let both = ["a > x", "x > a/b", "a/b > a", "a > a/b"];
+        assert_eq!(kept(&list(&both)), one("a a/b x", 1));
+        // The module above, or another part of it, only meets that loop.
         let beside = ["a > a/b", "a/b > a", "a/b > x", "x > a/b"];
-        assert_eq!(left_out(&beside), ["a/b > a"]);
+        assert_eq!(kept(&list(&beside)), one("a/b x", 2));
+        let sides = ["a > a/b", "a/b > a/c", "a/c > a", "a > x", "x > a/c"];
+        assert_eq!(kept(&list(&sides)), one("a a/c x", 2));
     }
 
     #[test]
-    fn a_loop_through_another_part_keeps_its_links() {
-        assert!(left_out(&["a > x", "x > a/b", "a/b > a"]).is_empty());
-        // Two modules side by side have no link upward.
-        assert!(left_out(&["a/b > a/c", "a/c > a/b"]).is_empty());
-        // The same link closes both kinds of loops.
-        assert!(left_out(&["a > a/b", "a > x", "x > a/b", "a/b > a"]).is_empty());
-    }
-
-    #[test]
-    fn a_link_that_is_left_out_can_free_another() {
-        // The only way out of `a` goes back through the crate, which holds them all.
-        let links = ["a > a/b", "a/b > a", "a/b > lib", "lib > x", "x > a/b"];
-        assert_eq!(left_out(&links), ["a/b > a", "a/b > lib"]);
-    }
-
-    #[test]
-    fn a_new_link_matters_only_in_a_loop_through_another_part() {
-        let list = ["a > x", "x > a/b", "a/b > a", "a > a/b"].map(|link| {
-            let (from, to) = link.split_once(" > ").unwrap();
-            (from.to_owned(), to.to_owned())
-        });
-        let mut found = links(&list.clone().into());
-        assert!(found.leave_out_inner().is_empty());
-        let [out, back, up, down] = &list;
-        assert!([out, back, up].iter().all(|link| found.matters(link)));
-        assert!(!found.matters(down));
-        // The way shown is the loop that matters, not the shortest one.
-        assert_eq!(found.around(up).unwrap(), ["a", "x", "a/b"]);
-        assert_eq!(found.around(down), None);
+    fn the_way_shown_is_the_loop_that_matters() {
+        let list = list(&["a > x", "x > a/b", "a/b > a", "a > a/b"]);
+        let around = |from: &str, to: &str| {
+            let links = links(&list);
+            let files = links.around(&(from.to_owned(), to.to_owned()));
+            files.map(|files| files.join(" "))
+        };
+        // Not the shortest one, which stays inside `a`.
+        assert_eq!(around("a/b", "a").unwrap(), "a x a/b");
+        assert_eq!(around("a", "a/b"), None);
     }
 
     /// Every simple cycle that starts at its first file.
@@ -320,7 +335,8 @@ mod tests {
                 for (from, to) in cycle.iter().zip(cycle.iter().cycle().skip(1)) {
                     let link = ((*from).to_owned(), (*to).to_owned());
                     assert!(!out.contains(&link), "{link:?} is lost from {list:?}");
-                    assert!(found.matters(&link), "{link:?} {list:?}");
+                    let way = found.around(&link).unwrap();
+                    assert!(!inside(&way), "{link:?} {way:?} {list:?}");
                 }
                 let whole = |g: &Vec<String>| cycle.iter().all(|f| g.iter().any(|x| x == f));
                 assert!(groups.iter().any(whole), "{cycle:?} {list:?}");

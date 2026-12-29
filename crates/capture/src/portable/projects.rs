@@ -95,8 +95,8 @@ pub(super) struct Rust {
     pub unresolved: Vec<Value>,
     /// The nearest file of the graph that holds the module of each file.
     pub holders: Map<String, String>,
-    /// Lines that take a name through such a file, by the file that defines it.
-    pub passed: Map<String, Map<String, u64>>,
+    /// Names taken through such a file, by the file that defines them.
+    pub passed: Map<String, Map<String, Value>>,
     /// Lines of each file with calls that have no known target.
     pub calls: Map<String, u64>,
     /// Whether every import is known, outside the files that are left out.
@@ -168,9 +168,10 @@ impl Rust {
         let passed = projects.report["coverage"]["passed_names"].as_object();
         for (file, names) in passed.into_iter().flatten() {
             let names = names.as_object().into_iter().flatten();
-            let names = names.filter(|(to, _)| rust.modules.contains_key(*to));
-            let names = names.map(|(to, line)| (to.clone(), line.as_u64().unwrap_or(1)));
-            let names: Map<_, _> = names.collect();
+            let known = |file: &str| rust.modules.contains_key(file);
+            let names =
+                names.filter(|(to, way)| known(to) && way["through"].as_str().is_some_and(known));
+            let names: Map<_, _> = names.map(|(to, way)| (to.clone(), way.clone())).collect();
             if rust.modules.contains_key(file) && !names.is_empty() {
                 rust.passed.insert(file.clone(), names);
             }

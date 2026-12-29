@@ -2816,14 +2816,9 @@ fn a_new_link_inside_a_module_leaves_the_cycle_of_its_files_as_it_was() {
             "pub fn go() { let _ = crate::a::A; }\n",
         ),
     ]);
-    // `one` is already in the cycle through `b`, and now also uses the module above.
+    // `one` only meets the cycle through `b`, and now also uses the module above.
     let head = "use super::A;\npub fn go() { crate::a::two::go(); let _ = A; }\n";
-    let all = json!([[
-        "engine/src/a.rs",
-        "engine/src/a/one.rs",
-        "engine/src/a/two.rs",
-        "engine/src/b.rs"
-    ]]);
+    let all = json!([["engine/src/a.rs", "engine/src/a/two.rs", "engine/src/b.rs"]]);
     for v in verdict(&base, &[("engine/src/a/one.rs", head)], "clear", &[]) {
         assert_eq!(v["edges"]["added"].as_array().unwrap().len(), 1);
         assert_eq!(v["cycles"]["unchanged"], all);
@@ -3002,14 +2997,16 @@ fn a_name_that_a_module_passes_on_is_a_use_of_its_file() {
         let head = [("engine/src/svc/users.rs", user.as_str())];
         for v in verdict(&base, &head, "regression", &[]) {
             assert_eq!(v["cycles"]["added"], both, "{path}");
-            assert_eq!(
-                v["cycles"]["witnesses"][0],
-                json!([
-                    {"from":"engine/src/svc/users.rs","to":"engine/src/svc/orders.rs","file":"engine/src/svc/users.rs","line":1},
-                    {"from":"engine/src/svc/orders.rs","to":"engine/src/svc/users.rs","file":"engine/src/svc/orders.rs","line":1}
-                ]),
-                "{path}"
-            );
+            // The path shows the links of the graph, through the module.
+            let steps = v["cycles"]["witnesses"][0].as_array().unwrap().iter();
+            let steps = steps.map(|s| format!("{}:{}", s["file"].as_str().unwrap(), s["line"]));
+            let steps: Vec<_> = steps.map(|s| s.replace("engine/src/svc/", "")).collect();
+            let back = ["orders.rs:1", "mod.rs:4"];
+            let start = match path {
+                "super::orders::Order" => &["users.rs:1"][..],
+                _ => &["users.rs:1", "mod.rs:3"],
+            };
+            assert_eq!(steps, [start, &back].concat(), "{path}");
         }
     }
     // By a wildcard, with the names that the module imports for itself.
@@ -3031,6 +3028,127 @@ fn a_name_that_a_module_passes_on_is_a_use_of_its_file() {
     base[4].1 = "use super::*;\npub struct Order(pub Id);\n";
     let user = "use super::*;\npub struct User(pub Id);\n";
     verdict(&base, &[("engine/src/svc/users.rs", user)], "clear", &[]);
+}
+
+/// `a` starts to use `b` through the crate, which passes its names on. `b` uses `a`.
+#[test]
+fn every_way_to_take_a_name_that_is_passed_on_is_seen() {
+    let b = "use crate::a::A;\npub struct B;\npub struct W(pub u8);\npub enum K { One, Two }\npub trait Go { fn go(&self) {} }\nimpl Go for u8 {}\npub const N: u8 = 1;\npub static S: u8 = 1;\npub fn run() -> u8 { 1 }\npub fn ua(_: A) {}\n";
+    let named = "pub use b::{B, Go, K, N, S, W, run};\npub use b::K::One;\n";
+    let star = "pub use b::*;\n";
+    // What the change adds to `a`, after a wildcard that another name explains or not.
+    let certain = "regression";
+    let possible = "indeterminate";
+    let cases = [
+        ("pub fn f() { crate::run(); }", certain),
+        ("pub fn f() -> u8 { crate::N + crate::S }", certain),
+        ("use crate::run;\npub fn f() { run(); }", certain),
+        ("use super::*;\npub fn f() { run(); }", certain),
+        ("use super::*;\npub fn f(_: B) {}", certain),
+        (
+            "use super::*;\npub fn f(_: Own) {}\nimpl Go for A {}",
+            possible,
+        ),
+        (
+            "use super::*;\npub fn f(_: Own) { println!(\"{}\", run()) }",
+            possible,
+        ),
+        (
+            "use super::*;\npub fn f(_: Own) { println!(\"{N}\") }",
+            possible,
+        ),
+        (
+            "use super::*;\npub fn f(_: Own, x: u8) { if let N = x {} }",
+            possible,
+        ),
+        (
+            "use super::*;\npub fn f(_: Own, w: [W; 0]) { for W(_) in w {} }",
+            certain,
+        ),
+        ("use super::*;\npub fn f(_: Own) { 1u8.go() }", possible),
+        ("pub fn f() { use super::*; run(); }", possible),
+        (
+            "pub fn f() { use super::*; let _: Option<B> = None; }",
+            possible,
+        ),
+        // Names that only look like those of the crate.
+        (
+            "use super::*;\nstruct B;\npub fn f(_: Own) { let _ = B; }",
+            "clear",
+        ),
+        ("use super::*;\npub fn f(x: Own) { x.run() }", "clear"),
+        (
+            "use super::*;\npub fn f(_: Own) { other::run() }\nmod other { pub fn run() {} }",
+            "clear",
+        ),
+        (
+            "use super::*;\n/// Like `run` and `B`.\npub fn f(_: Own) {}",
+            "clear",
+        ),
+        (
+            "use super::*;\npub fn f(_: Own) {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { run(); }\n}",
+            "clear",
+        ),
+    ];
+    for names in [named, star] {
+        let lib = format!(
+            "pub mod a;\npub mod b;\n{names}pub struct Own;\nimpl Own {{ fn run(&self) {{}} }}\n"
+        );
+        let mut base = MIXED.to_vec();
+        base[3].1 = &lib;
+        base[5].1 = b;
+        let scan = |a: Option<&str>| {
+            let dir = tempdir().unwrap();
+            for (path, text) in &base {
+                let path = dir.path().join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            if let Some(a) = a {
+                let a = format!("pub struct A;\n{a}\n");
+                fs::write(dir.path().join("engine/src/a.rs"), a).unwrap();
+            }
+            let out = dir.path().join("out");
+            export(dir.path(), &out);
+            (dir, out)
+        };
+        let (_before, before) = scan(None);
+        for (a, expected) in cases {
+            let (_after, after) = scan(Some(a));
+            let v = archived(&before, &after);
+            // Only the cycles matter here, not the other doubts.
+            let found = match &v["cycles"] {
+                c if c["added"] != json!([]) => certain,
+                c if c["newly_observed"] != json!([]) => possible,
+                _ => "clear",
+            };
+            assert_eq!(found, expected, "{names}{a}");
+            assert_eq!(v["status"] == certain, expected == certain, "{names}{a}");
+        }
+    }
+}
+
+#[test]
+fn taking_a_name_from_its_file_instead_of_the_module_above_is_not_a_new_link() {
+    let lib = "pub mod a;\npub mod b;\npub use b::B;\n";
+    let ways = [
+        "use crate::B;\npub struct A;\npub fn f(_: B) {}\n",
+        "use super::*;\npub struct A;\npub fn f(_: B) {}\n",
+        "use crate::b::B;\npub struct A;\npub fn f(_: B) {}\n",
+    ];
+    for (i, old) in ways.into_iter().enumerate() {
+        let mut base = MIXED.to_vec();
+        base[3].1 = lib;
+        base[4].1 = old;
+        let new = ways[(i + 1) % 3];
+        for v in verdict(&base, &[("engine/src/a.rs", new)], "clear", &[]) {
+            assert_eq!(
+                v["cycles"]["unchanged"].as_array().unwrap().len(),
+                1,
+                "{old}"
+            );
+        }
+    }
 }
 
 #[test]

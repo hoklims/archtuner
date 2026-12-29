@@ -198,6 +198,9 @@ pub struct Parsed {
     /// modules that call one.
     pub macro_declares: Map<String, Set<String>>,
     pub macro_words: Set<String>,
+    /// Every word of the code outside tests, when a wildcard could give it a meaning.
+    /// Those that follow `.` or `::` keep a dot in front.
+    pub written: Set<String>,
     pub macro_calls: Set<(Parts, String)>,
     pub exported_macros: Vec<(String, Line)>,
     pub macro_definitions: Vec<String>,
@@ -435,6 +438,74 @@ fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<Strin
             }
         }
     }
+}
+
+/// Words of a source, outside these lines, with the names in its format strings.
+fn written(source: &str, tests: &[(Line, Line, String)]) -> Set<String> {
+    use proc_macro2::TokenTree;
+    let mut out = Set::new();
+    // A first line for the shell is not Rust.
+    let shell = source.starts_with("#!") && !source.starts_with("#![");
+    let source = if shell { "//" } else { "" }.to_owned() + source.trim_start_matches('\u{feff}');
+    let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
+        return out;
+    };
+    let mut open = vec![tokens.into_iter()];
+    // Marks just before the token, such as `.`, `..` or `::`, or a word that names a new
+    // element rather than using one.
+    let mut marks = String::new();
+    while let Some(tokens) = open.last_mut() {
+        let Some(token) = tokens.next() else {
+            open.pop();
+            continue;
+        };
+        let before = std::mem::take(&mut marks);
+        let line = token.span().start().line;
+        if tests
+            .iter()
+            .any(|(from, to, _)| (*from..=*to).contains(&line))
+        {
+            continue;
+        }
+        match token {
+            TokenTree::Ident(id) => {
+                let id = name(&id);
+                let member = before.ends_with('.') && !before.ends_with("..");
+                if member || before.ends_with("::") {
+                    out.insert(format!(".{id}"));
+                } else if matches!(
+                    id.as_str(),
+                    "fn" | "struct"
+                        | "enum"
+                        | "union"
+                        | "trait"
+                        | "type"
+                        | "const"
+                        | "static"
+                        | "mod"
+                ) {
+                    marks = "new".into();
+                } else if before != "new" {
+                    out.insert(id);
+                }
+            }
+            TokenTree::Punct(p) if matches!(p.as_char(), '.' | ':') => {
+                marks = before;
+                marks.push(p.as_char());
+            }
+            TokenTree::Punct(_) => (),
+            TokenTree::Literal(text) => {
+                let text = text.to_string();
+                let word = |rest: &str| -> String {
+                    let part = |c: &char| c.is_alphanumeric() || *c == '_';
+                    rest.chars().take_while(part).collect()
+                };
+                out.extend(text.split('{').skip(1).map(word));
+            }
+            TokenTree::Group(g) => open.push(g.stream().into_iter()),
+        }
+    }
+    out
 }
 
 fn conditional(attrs: &[Attribute], features: Profile<'_>) -> bool {
@@ -2400,5 +2471,8 @@ pub fn parse(
             .push((e.span().start().line.max(1), "parse_error")),
     }
     c.finish_globs();
+    if c.facts.refs.iter().any(Reference::is_glob) {
+        c.facts.written = written(source, &c.facts.tests);
+    }
     c.facts
 }

@@ -34,6 +34,13 @@ fn beyond<'a>(imports: &'a Imports, other: &'a Imports) -> impl Iterator<Item = 
     new.flat_map(move |(k, list)| list.iter().skip(known(k)))
 }
 
+/// How a file takes a name that a module above only passes on.
+struct Passed {
+    through: String,
+    /// Whether the name is certain. If not, the cycle may not be there.
+    sure: bool,
+}
+
 struct View {
     groups: Vec<Group>,
     component: Map<String, usize>,
@@ -42,7 +49,7 @@ struct View {
     runtime: Set<Edge>,
     /// Uses of a name that a module above only passes on, from the file that defines it.
     /// The graph shows two links instead, through that module.
-    passed: Map<Edge, u64>,
+    passed: Map<Edge, Passed>,
     /// The runtime links and those above, without the cycles inside a Rust module.
     closing: Set<Edge>,
     links: Links,
@@ -117,10 +124,12 @@ impl View {
         let holders: Map<_, _> = holders.collect();
         let mut passed = Map::new();
         for (from, names) in facts("passed_names") {
-            for (to, line) in names.as_object().into_iter().flatten() {
+            for (to, way) in names.as_object().into_iter().flatten() {
                 let link = (rename(from), rename(to));
                 if !runtime.contains(&link) {
-                    passed.insert(link, line.as_u64().unwrap_or(1));
+                    let through = rename(way["through"].as_str().unwrap_or(from));
+                    let sure = way["sure"] == true;
+                    passed.insert(link, Passed { through, sure });
                 }
             }
         }
@@ -196,8 +205,31 @@ impl View {
         })
     }
 
-    fn line(&self, link: &Edge) -> u64 {
-        *self.edges.get(link).unwrap_or_else(|| &self.passed[link])
+    /// The links of the graph behind this one, which can be a name passed on.
+    fn steps(&self, link: &Edge) -> Vec<Edge> {
+        let Some(way) = self.passed.get(link) else {
+            return vec![link.clone()];
+        };
+        let mut before = Map::<&str, &Edge>::new();
+        let mut queue = VecDeque::from([way.through.as_str()]);
+        while let Some(file) = queue.pop_front().filter(|file| *file != link.1) {
+            for step in self.runtime.range((file.to_owned(), String::new())..) {
+                if step.0 != file {
+                    break;
+                }
+                if step.1 != way.through && !before.contains_key(step.1.as_str()) {
+                    before.insert(&step.1, step);
+                    queue.push_back(&step.1);
+                }
+            }
+        }
+        let back = std::iter::successors(before.get(link.1.as_str()), |step| {
+            before.get(step.0.as_str())
+        });
+        let mut steps: Vec<_> = back.map(|step| (*step).clone()).collect();
+        steps.push((link.0.clone(), way.through.clone()));
+        steps.reverse();
+        steps
     }
 
     fn new_issues(&self, other: &Self) -> Vec<&J> {
@@ -443,8 +475,9 @@ fn witnesses(head: &View, preferred: &[&Edge], name: impl Fn(&String) -> String)
                 .windows(2)
                 .map(|step| (step[0].to_owned(), step[1].to_owned())),
         );
-        let step = |e: &Edge| edge_json(&(name(&e.0), name(&e.1)), head.line(e));
-        let chain: Vec<_> = chain.iter().map(step).collect();
+        let chain = chain.iter().flat_map(|link| head.steps(link));
+        let chain = chain.map(|e| edge_json(&(name(&e.0), name(&e.1)), head.edges[&e]));
+        let chain: Vec<_> = chain.collect();
         let mut modules: Group = head.groups[*group].iter().map(&name).collect();
         modules.sort();
         result.push(json!({"modules":modules,"path":chain,"changed_edge":changed}));
@@ -617,7 +650,10 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     let mut new_internal = Set::new();
     let digest = |scan: &Scan, path: &String| scan.files.get(path).cloned();
     // A name that is now passed on is a new use of its file, without a new link.
-    let known = |e: &&Edge| before.edges.contains_key(*e) || before.passed.contains_key(*e);
+    let known = |e: &&Edge| {
+        let passed = before.passed.get(*e);
+        before.edges.contains_key(*e) || passed.is_some_and(|w| w.sure || !after.passed[*e].sure)
+    };
     let passed: Vec<_> = after.passed.keys().filter(|e| !known(e)).collect();
     new_edges.extend(passed.iter().copied());
     for &edge @ (from, to) in &new_edges {
@@ -625,7 +661,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
             .component
             .get(from)
             .filter(|i| after.component.get(to) == Some(*i) && after.closing.contains(edge))
-            .filter(|_| after.links.matters(edge));
+            .filter(|_| !before.passed.get(edge).is_some_and(|way| way.sure));
         if let Some(i) = group {
             new_internal.insert(*i);
         }
@@ -637,7 +673,9 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         let called = after.called.contains(edge)
             && calls(&before) > calls(&after)
             && digest(a, &old_name(from)) == digest(b, from);
-        if formerly_opaque.contains(from) || unlisted || called {
+        let unsure = |view: &View| view.passed.get(edge).is_some_and(|way| !way.sure);
+        let unsure = unsure(&before) || unsure(&after);
+        if formerly_opaque.contains(from) || unlisted || called || unsure {
             if after.edges.contains_key(edge)
                 && !added_files.contains(from)
                 && !added_files.contains(to)
