@@ -149,9 +149,12 @@ impl Inventory<'_> {
             }
             let limit = self.room.map_or(u64::MAX, |_| portable::MAX_FILE);
             let mut bytes = Vec::new();
-            fs::File::open(&path)
-                .and_then(|file| file.take(limit).read_to_end(&mut bytes))
-                .map_err(|_| format!("Lecture impossible de {rel}"))?;
+            let read = fs::File::open(&path);
+            let read = read.and_then(|file| file.take(limit).read_to_end(&mut bytes));
+            if read.is_err() && excluded {
+                continue;
+            }
+            read.map_err(|_| format!("Lecture impossible de {rel}"))?;
             self.files.insert(rel.clone(), digest(&bytes));
             if name == "Cargo.toml" {
                 if self.room.is_some() && portable::test_file(&rel) {

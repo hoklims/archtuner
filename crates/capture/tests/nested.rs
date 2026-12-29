@@ -328,6 +328,7 @@ fn unresolved_rust_is_all_listed_without_its_text() {
     let v = tree.read();
     let unresolved = &v["graph"]["unresolved"];
     assert_eq!(unresolved["truncated"], false);
+    assert_eq!(v["coverage"]["rust"]["unresolved_truncated"], false);
     let items = unresolved["items"].as_array().unwrap();
     assert_eq!(items.len(), 1201);
     assert_eq!(v["coverage"]["unresolved_imports"], 1201);
@@ -337,6 +338,25 @@ fn unresolved_rust_is_all_listed_without_its_text() {
     assert!(!v.to_string().contains("Missing7"));
     assert_eq!(v["coverage"]["rust"]["unresolved_method_calls"], 1);
     assert!(!v.to_string().contains("mystery"));
+}
+
+#[test]
+fn a_list_of_unresolved_rust_has_a_limit() {
+    let tree = mixed("engine", &RUST);
+    let many: String = (0..20_010)
+        .map(|i| format!("use crate::a::Missing{i};\n"))
+        .collect();
+    tree.put("engine/src/b.rs", &many);
+    let v = tree.read();
+    let unresolved = &v["graph"]["unresolved"];
+    assert_eq!(unresolved["truncated"], true);
+    assert_eq!(v["coverage"]["rust"]["unresolved_truncated"], true);
+    assert_eq!(unresolved["items"].as_array().unwrap().len(), 20_000);
+    // They are all counted: these, and the use of `B` by the other file.
+    let paths = v["coverage"]["rust"]["unresolved_paths"].as_u64().unwrap();
+    assert_eq!(v["coverage"]["rust"]["unresolved_imports"], 20_010);
+    assert_eq!(v["coverage"]["unresolved_imports"], 20_010);
+    assert_eq!(paths, 1);
 }
 
 #[test]

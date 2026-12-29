@@ -936,13 +936,9 @@ fn report(
         modules.push(json!({"id":id,"label":file,"path":file,"files":1,"loc":loc,
             "fanIn":ins,"fanOut":outs,"instability":instability,"entry":[file]}));
     }
-    let truncated = unknown_reasons.values().sum::<usize>() > MAX_UNKNOWN;
-    // The Rust profile lists them all.
-    for item in &rust.unresolved {
-        if item["kind"] == "import" {
-            let reason = item["reason"].as_str().unwrap_or_default();
-            *unknown_reasons.entry(reason).or_default() += 1;
-        }
+    let truncated = unknown_reasons.values().sum::<usize>() > MAX_UNKNOWN || rust.unlisted;
+    for (reason, count) in &rust.reasons {
+        *unknown_reasons.entry(reason).or_default() += count;
     }
     unknown.extend(rust.unresolved.iter().cloned());
     let imports = rust.edges.iter().map(|(_, _, e)| &e["kinds"]["import"]);

@@ -78,6 +78,7 @@ pub(crate) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::spend;
     use std::fs;
 
     #[test]
@@ -154,6 +155,55 @@ mod tests {
         }
         // Nothing else is lost.
         assert_eq!(cut, whole);
+        // The words of the files count too.
+        let words: String = (0..20_000).map(|i| format!("fn w{i}() {{}}\n")).collect();
+        put(
+            "src/m0.rs",
+            format!("use super::*;\npub struct M(T0);\n{words}"),
+        );
+        assert!(read(Some(20_000))["coverage"]["passed_names"].is_null());
+        assert!(!read(Some(50_000))["coverage"]["passed_names"].is_null());
+        // Once it is reached, the work stops.
+        let mut left = 3;
+        let steps: Vec<_> = (0..4).map(|_| spend(&mut left, 1).is_some()).collect();
+        assert_eq!(steps, [true, true, false, false]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_excluded_file_that_cannot_be_read_does_not_prevent_the_rest() {
+        let name = format!("arch-nested-closed-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("one/src")).unwrap();
+        let put = |file: &str, text: &str| fs::write(root.join("one").join(file), text).unwrap();
+        put("Cargo.toml", "package.name = 'x'\n");
+        put("src/lib.rs", "pub mod a;\n");
+        put("src/a.rs", "pub struct A;\n");
+        put("src/closed.rs", "pub struct Closed;\n");
+        let closed = root.join("one/src/closed.rs");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0)).unwrap();
+        }
+        #[cfg(windows)]
+        let open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut options = fs::OpenOptions::new();
+            options.read(true).share_mode(0).open(&closed).unwrap()
+        };
+        // An administrator can read everything.
+        if fs::File::open(&closed).is_err() {
+            let read = |excludes: &[String]| {
+                let folders = Set::from(["one".to_owned()]);
+                let (all, found) = gather(&root, folders, Room::new(9, 1000, excludes));
+                (found.roots.len(), all.rust.len())
+            };
+            assert_eq!(read(&["one/src/closed.rs".to_owned()]), (1, 2));
+            assert_eq!(read(&[]).0, 0);
+        }
+        #[cfg(windows)]
+        drop(open);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -1045,7 +1045,7 @@ const MAX_PASSING: usize = 1024;
 pub(super) const MAX_COMPARED: usize = 20_000_000;
 
 /// Count some work, and give nothing when too much was done.
-fn spend(left: &mut usize, steps: usize) -> Option<()> {
+pub(super) fn spend(left: &mut usize, steps: usize) -> Option<()> {
     *left = left.saturating_sub(steps);
     (*left > 0).then_some(())
 }

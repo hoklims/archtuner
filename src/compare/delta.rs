@@ -744,9 +744,10 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         if let Some(i) = group {
             new_internal.insert(i);
         }
-        // The list of what the Rust profile cannot resolve is never cut.
+        // The list of what the Rust profile cannot resolve has its own limit.
         let unlisted = a.graph["unresolved"]["truncated"] == true
-            && !read_with_cargo(&folders[0], &old_name(from));
+            && (a.coverage["rust"]["unresolved_truncated"] == true
+                || !read_with_cargo(&folders[0], &old_name(from)));
         // A call of a file that did not change was there. It may be one of those without
         // a known target.
         let called = after.called.contains(edge)
@@ -1009,61 +1010,73 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
 mod tests {
     use super::*;
     use crate::{cli::Args, compare::input::inputs};
-    use std::{fs, path::Path, process::Command};
+    use std::{fs, process::Command};
 
-    fn commit(root: &Path) {
-        for args in [&["add", "-A"][..], &["commit", "-qm", "change"]] {
+    /// A project in this folder of a repository, with one commit for each text of `src/a.rs`.
+    struct Repo(tempfile::TempDir);
+
+    impl Repo {
+        fn new(folder: &str, files: &[(&str, &str)], versions: &[&str]) -> Self {
+            let repo = Self(tempfile::tempdir().unwrap());
+            repo.git(&["init", "--template=", "-q"]);
+            let put = |file: &str, text: &str| {
+                let file = repo.0.path().join(format!("{folder}{file}"));
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            };
+            put("Cargo.toml", "package.name = 'x'\n");
+            for (file, text) in files {
+                put(file, text);
+            }
+            for text in versions {
+                put("src/a.rs", text);
+                repo.git(&["add", "-A"]);
+                repo.git(&["commit", "-qm", "change"]);
+            }
+            repo
+        }
+
+        fn git(&self, args: &[&str]) {
             let mut git = Command::new("git");
-            git.current_dir(root).args(["-c", "user.name=tests"]);
+            git.current_dir(self.0.path())
+                .args(["-c", "user.name=tests"]);
             git.args(["-c", "user.email=tests@example.invalid"]);
             git.args(["-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"]);
-            git.args(args);
-            assert!(git.status().unwrap().success(), "{args:?}");
+            assert!(git.args(args).status().unwrap().success(), "{args:?}");
+        }
+
+        fn pair(&self, base: &str, head: &str) -> Pair {
+            let root = self.0.path().to_str().unwrap();
+            let flags = [("--root", root), ("--base", base), ("--head", head)];
+            let flags = flags.map(|(k, v)| (k.to_owned(), v.to_owned()));
+            inputs("diff", &Args(flags.into()), None).unwrap()
         }
     }
 
     #[test]
     fn too_many_names_leave_every_cycle_and_a_doubt() {
         for folder in ["", "engine/"] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            let put = |file: &str, text: &str| {
-                let file = root.join(format!("{folder}{file}"));
-                fs::create_dir_all(file.parent().unwrap()).unwrap();
-                fs::write(file, text).unwrap();
-            };
-            let git = ["init", "--template=", "-q"];
-            let init = Command::new("git").current_dir(root).args(git).status();
-            assert!(init.unwrap().success());
-            put("Cargo.toml", "package.name = 'x'\n");
-            put("src/lib.rs", "mod a;\npub use a::run;\npub struct Own;\n");
-            put("src/a.rs", "pub fn run() {}\n");
-            commit(root);
-            put("src/a.rs", "pub fn run() { let _ = 1; }\n");
-            commit(root);
-            put("src/a.rs", "pub fn run(_: super::Own) {}\n");
-            commit(root);
-            let read = |base: &str, head: &str| {
-                let flags = [("--base", base), ("--head", head)].map(|(k, v)| (k.into(), v.into()));
-                let mut args = Args(flags.into());
-                let place = root.to_str().unwrap().to_owned();
-                args.0.insert("--root".into(), place);
-                inputs("diff", &args, None).unwrap()
-            };
+            let lib = ("src/lib.rs", "mod a;\npub use a::run;\npub struct Own;\n");
+            let versions = [
+                "pub fn run() {}\n",
+                "pub fn run() { let _ = 1; }\n",
+                "pub fn run(_: super::Own) {}\n",
+            ];
+            let repo = Repo::new(folder, &[lib], &versions);
             let cycle = json!([[format!("{folder}src/a.rs"), format!("{folder}src/lib.rs")]]);
             let doubt = json!("too many Rust names to follow");
-            for (base, head, known, cut, added) in [
-                ("HEAD~2", "HEAD~1", "clear", "indeterminate", &json!([])),
-                ("HEAD~1", "HEAD", "clear", "regression", &cycle),
+            for (base, head, cut, added) in [
+                ("HEAD~2", "HEAD~1", "indeterminate", &json!([])),
+                ("HEAD~1", "HEAD", "regression", &cycle),
             ] {
-                let v = compare(&read(base, head)).unwrap();
-                assert_eq!(v["status"], known, "{folder} {head}");
+                let v = compare(&repo.pair(base, head)).unwrap();
+                assert_eq!(v["status"], "clear", "{folder} {head}");
                 assert_eq!(v["cycles"]["added"], json!([]));
                 let reasons = v["score"]["reasons"].as_array().unwrap();
                 assert!(!reasons.contains(&doubt));
                 // One side is enough, or an old cycle would look like a new one.
                 for side in 0..2 {
-                    let mut pair = read(base, head);
+                    let mut pair = repo.pair(base, head);
                     let scan = [&mut pair.base, &mut pair.head].into_iter().nth(side);
                     let coverage = &mut scan.unwrap().coverage;
                     coverage["module_holders"] = J::Null;
@@ -1075,6 +1088,32 @@ mod tests {
                     assert!(reasons.contains(&doubt));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_list_of_rust_imports_that_is_cut_could_hide_the_link() {
+        let files = [
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            (
+                "src/b.rs",
+                "pub struct B;\npub fn go() { crate::a::run() }\n",
+            ),
+        ];
+        let versions = ["pub fn run() {}\n", "pub fn run(_: crate::b::B) {}\n"];
+        let repo = Repo::new("engine/", &files, &versions);
+        let cycle = json!([["engine/src/a.rs", "engine/src/b.rs"]]);
+        let mut pair = repo.pair("HEAD~1", "HEAD");
+        // The list of the other languages says nothing about Rust.
+        for (cut, status, kind) in [
+            (false, "regression", "added"),
+            (true, "indeterminate", "newly_observed"),
+        ] {
+            pair.base.graph["unresolved"]["truncated"] = json!(true);
+            pair.base.coverage["rust"]["unresolved_truncated"] = json!(cut);
+            let v = compare(&pair).unwrap();
+            assert_eq!(v["status"], status);
+            assert_eq!(v["cycles"][kind], cycle);
         }
     }
 }

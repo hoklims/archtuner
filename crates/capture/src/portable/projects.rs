@@ -41,11 +41,10 @@ impl Projects {
     /// What the scan says about this reading.
     pub(super) fn coverage(&self, rust: &Rust) -> Value {
         let from = &self.report["coverage"];
-        let unresolved = rust.unresolved.iter();
-        let unresolved = |kind: &str| unresolved.clone().filter(|i| i["kind"] == *kind).count();
         let mut coverage = json!({"roots":self.roots,"modules":rust.modules.len(),
             "manifests":self.manifests,"imports_complete":rust.complete,
-            "unresolved_imports":unresolved("import"),"unresolved_paths":unresolved("path"),
+            "unresolved_imports":rust.reasons.values().sum::<usize>(),"unresolved_paths":rust.paths,
+            "unresolved_truncated":rust.unlisted,
             "unknown_calls":rust.calls,
             "unread":self.unread.iter().map(|(folder, why)| json!({"folder":folder,"reason":why}))
                 .collect::<Vec<_>>()});
@@ -80,6 +79,9 @@ const KEPT: [&str; 18] = [
     "import_limitations",
 ];
 
+/// Imports and paths without a target in the report, many times those of a large project.
+pub(super) const MAX_UNRESOLVED: usize = 20_000;
+
 /// The part of a report of the Rust profile that joins this one.
 #[derive(Default)]
 pub(super) struct Rust {
@@ -89,8 +91,12 @@ pub(super) struct Rust {
     pub modules: Map<String, (String, u64)>,
     /// Links between identifiers, with their files.
     pub edges: Vec<(String, String, Value)>,
-    /// Imports and qualified paths without a target.
+    /// Imports and qualified paths without a target, up to a limit.
     pub unresolved: Vec<Value>,
+    pub unlisted: bool,
+    /// Number of these imports by reason, and of these paths.
+    pub reasons: Map<String, usize>,
+    pub paths: usize,
     /// The nearest file of the graph that holds the module of each file.
     pub holders: Map<String, String>,
     /// Names taken through such a file, by the file that defines them.
@@ -131,7 +137,8 @@ impl Rust {
             }
         }
         rust.complete = !rust.modules.is_empty();
-        for i in list(&graph["unresolved"]["items"]) {
+        let items = graph["unresolved"]["items"].as_array();
+        for i in items.into_iter().flatten() {
             let file = text(&i["file"]);
             if path_excluded(&file, excludes) {
                 continue;
@@ -144,6 +151,15 @@ impl Rust {
                 if reason == "method_dispatch" {
                     *rust.calls.entry(file).or_default() += 1;
                 }
+                continue;
+            }
+            if i["kind"] == "import" {
+                *rust.reasons.entry(reason.to_owned()).or_default() += 1;
+            } else {
+                rust.paths += 1;
+            }
+            if rust.unresolved.len() == MAX_UNRESOLVED {
+                rust.unlisted = true;
                 continue;
             }
             let path = text(&i["path"]);
