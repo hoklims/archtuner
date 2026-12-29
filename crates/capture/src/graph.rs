@@ -487,13 +487,24 @@ impl Index {
             .find_map(|n| self.owners.get(&path[..n]))
     }
 
+    fn kind(&self, name: &Parts) -> Option<Kind> {
+        self.symbols.get(name).map(|symbol| symbol.kind)
+    }
+
+    /// What a name is when its module defines it or imports it by name.
+    fn own_kind(&self, name: &Parts, aliases: &Aliases) -> Option<Kind> {
+        let named = self.explicit.contains(name) || !aliases.contains_key(name);
+        let kind = self.kind(name).filter(|_| named);
+        kind.filter(|_| !self.given.contains_key(name))
+    }
+
     /// The names that `use module::*` can bring in without their definition being
     /// there, with that definition. A private import counts, as the modules inside see it.
     fn passing(&self, module: &Parts, aliases: &Aliases) -> Map<String, Parts> {
         let mut found = Map::new();
         let mut seen = Set::from([module.clone()]);
         let mut open = vec![module.clone()];
-        while let Some(from) = open.pop().filter(|_| seen.len() <= MAX_FOLLOWED) {
+        while let Some(from) = open.pop().filter(|_| seen.len() <= MAX_PASSING) {
             let direct = |key: &&Parts| key.len() == from.len() + 1;
             let imported = aliases.range(from.clone()..).map(|(key, _)| key);
             let given = self.given.range(from.clone()..).map(|(key, _)| key);
@@ -510,6 +521,12 @@ impl Index {
             );
             for key in keys.chain(own.filter(|_| from != *module)) {
                 let name = key[from.len()].clone();
+                // What the module defines or imports by name comes before its wildcards.
+                let first = joined(module, std::slice::from_ref(&name));
+                let first = self.own_kind(&first, aliases).filter(|_| from != *module);
+                if first.is_some_and(|kind| !apart(Some(kind), self.kind(key))) {
+                    continue;
+                }
                 found
                     .entry(name)
                     .or_insert_with(|| self.definition(key, aliases));
@@ -556,17 +573,10 @@ impl Index {
                 let name = std::slice::from_ref(name);
                 let local = joined(&scope, name);
                 let kind = self.symbols.get(&joined(symbol, name)).map(|s| s.kind);
-                // A name of the file comes before the wildcard, unless one is a function
-                // and the other a type or a module.
-                let own = self.symbols.get(&local).map(|s| s.kind);
-                let own = own.filter(|_| {
-                    !self.given.contains_key(&local)
-                        && (self.explicit.contains(&local) || !aliases.contains_key(&local))
-                });
-                let value = |kind| matches!(kind, Some(Kind::Value));
-                let place = |kind| matches!(kind, Some(Kind::Type | Kind::Module));
-                let apart = value(own) && place(kind) || place(own) && value(kind);
+                // A name of the file comes before the wildcard.
+                let own = self.own_kind(&local, aliases);
                 let hidden = own.is_some() || self.explicit.contains(&local);
+                let apart = apart(own, kind);
                 // Inside a function, a wildcard comes before the names of the file.
                 if r.block == 0 && hidden && !apart {
                     continue;
@@ -999,6 +1009,16 @@ fn inside<'a>(path: &'a [String], name: &str) -> Option<&'a [String]> {
 
 /// Modules, or macros, followed to compare the names of one module.
 const MAX_FOLLOWED: usize = 64;
+
+/// Modules whose wildcards are followed to know the names that one passes on.
+const MAX_PASSING: usize = 1024;
+
+/// Whether two names can live side by side: a function, and a type or a module.
+fn apart(a: Option<Kind>, b: Option<Kind>) -> bool {
+    let value = |kind| matches!(kind, Some(Kind::Value));
+    let place = |kind| matches!(kind, Some(Kind::Type | Kind::Module));
+    value(a) && place(b) || place(a) && value(b)
+}
 
 /// Longest path to an outside element that is reported.
 const MAX_SOURCE: usize = 256;

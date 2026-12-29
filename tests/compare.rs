@@ -3127,6 +3127,33 @@ fn every_way_to_take_a_name_that_is_passed_on_is_seen() {
     }
 }
 
+/// The crate has `b::*`, and an element of its own with a name of `b`.
+#[test]
+fn a_name_of_the_module_above_comes_before_its_wildcards() {
+    let b =
+        "use crate::a::A;\npub struct B;\npub struct Other;\npub fn run() {}\npub fn g(_: A) {}\n";
+    let case = |own: &str, a: &str, status: &str| {
+        let mut base = MIXED.to_vec();
+        let lib = format!("pub mod a;\npub mod b;\npub use b::*;\n{own}\n");
+        base[3].1 = &lib;
+        base[5].1 = b;
+        let a = format!("use super::*;\npub struct A;\n{a}\n");
+        let [v, ..] = web(&base, &[("engine/src/a.rs", &a)]);
+        assert_eq!(v["status"], status, "{own} {a}");
+    };
+    case("", "pub fn f(_: B) {}", "regression");
+    case("pub struct B;", "pub fn f(_: B) {}", "clear");
+    let outside = "pub use std::fmt::Error as B;\npub struct Own;";
+    case(outside, "pub fn f(_: Own, _: B) {}", "clear");
+    case("pub struct B;", "pub fn f(_: Other) {}", "regression");
+    // A module and a function can have the same name.
+    case(
+        "pub mod run {}\npub struct Own;",
+        "pub fn f(_: Own) { run() }",
+        "indeterminate",
+    );
+}
+
 /// A parameter of `a` has the name of a function that the crate passes on.
 #[test]
 fn a_cycle_that_only_a_word_suggests_is_never_certain() {

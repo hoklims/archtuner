@@ -60,10 +60,11 @@ impl<'a> Room<'a> {
     }
 
     fn take(&mut self, excluded: bool, size: u64) -> Result<(), String> {
-        let (files, bytes) = &mut self.left[usize::from(excluded)];
-        *files = files.checked_sub(1).ok_or(Self::FULL)?;
-        *bytes = bytes.checked_sub(size).ok_or(Self::FULL)?;
-        Ok(())
+        let left = &mut self.left[usize::from(excluded)];
+        let less = (left.0.checked_sub(1)).zip(left.1.checked_sub(size));
+        // Once a file does not fit, nothing else does.
+        *left = less.unwrap_or_default();
+        less.map(|_| ()).ok_or_else(|| Self::FULL.into())
     }
 }
 
@@ -107,8 +108,12 @@ impl Inventory<'_> {
                 if self.room.is_some() && depth > portable::MAX_DEPTH {
                     return Err(Room::FULL.into());
                 }
+                let excluded = self.excluded(root, &path);
+                if excluded && self.room.is_some_and(|room| room.left[1] == (0, 0)) {
+                    continue;
+                }
                 let read = self.walk(root, &path);
-                if read.is_err() && self.excluded(root, &path) {
+                if read.is_err() && excluded {
                     continue;
                 }
                 read?;
@@ -132,19 +137,19 @@ impl Inventory<'_> {
             if self.room.is_some() && meta.len() > portable::MAX_FILE {
                 continue;
             }
-            let limit = self.room.map_or(u64::MAX, |_| portable::MAX_FILE);
-            let mut bytes = Vec::new();
-            fs::File::open(&path)
-                .and_then(|file| file.take(limit).read_to_end(&mut bytes))
-                .map_err(|_| format!("Lecture impossible de {rel}"))?;
             let excluded = self.excluded(root, &path);
             if let Some(room) = &mut self.room {
-                let read = room.take(excluded, bytes.len() as u64);
+                let read = room.take(excluded, meta.len());
                 if read.is_err() && excluded {
                     continue;
                 }
                 read?;
             }
+            let limit = self.room.map_or(u64::MAX, |_| portable::MAX_FILE);
+            let mut bytes = Vec::new();
+            fs::File::open(&path)
+                .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+                .map_err(|_| format!("Lecture impossible de {rel}"))?;
             self.files.insert(rel.clone(), digest(&bytes));
             if name == "Cargo.toml" {
                 if self.room.is_some() && portable::test_file(&rel) {
