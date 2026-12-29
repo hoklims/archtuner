@@ -19,7 +19,7 @@ Dans `scan` et `check`, le chemin `src/a.rs:1 → src/b.rs:2 → src/a.rs` indiq
 
 **Plus la dérive est basse, mieux c’est.** Par défaut les cycles pèsent 45 %, la propagation des changements 35 % et le nombre maximal de dépendances sortantes 20 %. Une valeur de 4 527 en JSON correspond à 45,27 sur 100. Le score porte sur les liens observés. Consulte aussi les imports non résolus.
 
-Le profil Cargo exploite la syntaxe Rust. Le [profil portable](../../crates/capture/PORTABLE.md) reconnaît des motifs locaux dans 11 langages et reste consultatif. Ajoute `--portable` sur un dépôt mixte qui contient un Cargo.toml à la racine.
+Le profil Cargo exploite la syntaxe Rust, à la racine ou [dans les dossiers](rust.md#projets-dans-un-dossier) d’un dépôt mixte. Le [profil portable](../../crates/capture/PORTABLE.md) reconnaît des motifs locaux dans 11 langages et reste consultatif. Ajoute `--portable` sur un dépôt mixte qui contient un Cargo.toml à la racine.
 
 ## Séparer deux parties du projet
 

@@ -24,7 +24,7 @@ archtuner pr --base "$BASE_SHA" --head "$HEAD_SHA" --policy "$POLICY_PATH" --mar
 
 By default both commands exit 0 for a successfully generated report. With `--fail-on-regression`, both `regression` and `indeterminate` exit 1 after the report is written. With the portable profile, a change to a source other than TypeScript or JavaScript is `indeterminate` unless a regression is found, so this option blocks most pull requests in those languages. To fail only on regressions, test `status` in `comparison.json`, as in the [README example](../README.md#review-pull-requests-in-ci). Invalid input also exits nonzero. Read `status` in the JSON to distinguish a completed review from a command error.
 
-- **regression** · A new or expanded cyclic component, a new internal dependency closing another cycle, a new link that the project [forbids](checks.md#keeping-two-parts-apart), or a newly failing hard rule under equivalent settings. The score alone never triggers this status.
+- **regression** · A new or expanded cyclic component other than one [inside a Rust module](#rust), a new internal dependency closing another cycle, a new link that the project [forbids](checks.md#keeping-two-parts-apart), or a newly failing hard rule under equivalent settings. The score alone never triggers this status.
 - **indeterminate** · An incompatible profile, changed settings, incomplete evidence or an unknown hard rule prevents a conclusion. A newly visible cycle whose added link was previously obscured is flagged for review. With the portable profile, this applies only when an unresolved import of the same file disappeared, so an external package that is still imported does not hide a new cycle. In TypeScript and JavaScript, neither does a declared package that is no longer imported. Missing dependencies are kept uncertain when coverage deteriorates.
 - **clear** · No new structural regression was observed. It means no new cycle or forbidden link, not a confirmed fix: existing ones can remain, and one that vanished from a portable capture stays in `cycles.uncertain`. Identical analyzed inputs can be clear even when the score is withheld. Check how many changed paths are in the module graph, especially on mixed projects.
 
@@ -37,7 +37,7 @@ ArchTuner cannot resolve every import, for example `import(name)` or an alias se
 | `open_import_changed` | The change adds, moves or alters such an import, its settings, or a file with a computed import. |
 | `new_link_reaches_open_import` | A new link, or a link of a moved file, leads to such an import. `link` gives it. |
 | `unread_file_changed` | A changed file is not read, such as a `.vue` file, a generated file, one that is too large or one of an unknown kind that an import names, and `open` gives an import that could lead to it. A test counts only when it leads back to the program and an import leads to it, could name it, or leads to a file that is not read. |
-| `language_without_open_imports` | The change touches another language or `go.mod`. |
+| `language_without_open_imports` | The change touches another language, `go.mod`, or what a `Cargo.toml` says of the links. Rust gives no such doubt when [all its imports are resolved](#rust). Otherwise `detail` is `unresolved_rust_imports`. |
 | `hard_rule_not_decided` | A hard rule of the policy cannot be decided. |
 | `open_imports_not_listed` | A scan does not list these imports, or has more than 1,000. |
 | `forbidden_link_newly_visible` | A link that the project forbids is new, or was already there and could not be seen. `to` and `rule` give it. |
@@ -59,6 +59,12 @@ The last five come from [your own rules](checks.md#keeping-two-parts-apart), in 
 - A `package.json` in a folder that is not read, such as `vendor/x/package.json`, can change where it leads. Fields that only some tools use, such as `svelte` or `source`, are not followed.
 - Very rare forms can be missed, such as `require` written with an escape sequence, a platform file like `b.ios.ts` that is too large to read, or two conditions of a `package.json` that only change places.
 - Code can load files through a loader that it builds itself or finds indirectly, for example with the `Module` class of Node.js or a list of names computed for AMD `define`.
+
+### Rust
+
+A Rust module and the modules that it holds often use each other: `mod part;` with a call to `part::run()` on one side, `use super::*` on the other. A cycle that stays inside the module at its top is not reported, neither as new nor as part of a cycle that grows. The top can also be the root of the crate, `lib.rs` or `main.rs`, that its modules use with `crate::`. A cycle that goes through another module, such as `a.rs` → `x.rs` → `a/part.rs` → `a.rs` where nothing in the cycle holds `x.rs`, is reported with all its links. `cycles.inside_rust_modules` counts, on each side, the modules that are only in cycles left out this way. The score, `cycle_modules` and the map still count them.
+
+In a repository without a `Cargo.toml` at its root, the Rust of each folder with one is [read like a project at the root](rust.md#projects-in-a-folder), and the rest with the portable profile. A change to that Rust can be `clear` when all its imports are resolved on both sides. When only one side could read a file with its `Cargo.toml`, the comparison stays `indeterminate` with `different readings of Rust`, so that links seen for the first time do not count as new.
 
 When files classified as additions after rename matching expand a cycle, the report flags the regression even if an old import becomes visible at the same time. `edges.newly_observed` lists the subset of `edges.added` that may have existed between older files. Incomplete import coverage still prevents a score comparison.
 

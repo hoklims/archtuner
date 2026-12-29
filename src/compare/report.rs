@@ -61,6 +61,10 @@ pub(super) fn doubt(d: &J, code: impl Fn(&str) -> String) -> String {
             at(d),
             at(&d["open"])
         ),
+        "language_without_open_imports" if d["detail"] == "unresolved_rust_imports" => format!(
+            "{} · Some Rust imports of this repository cannot be resolved. A cycle could be hidden.",
+            at(d)
+        ),
         "language_without_open_imports" => format!(
             "{} · Unresolved imports are followed only in TypeScript and JavaScript.",
             at(d)
@@ -206,6 +210,11 @@ pub(super) fn summary(v: &J) -> String {
         ("unresolved_imports", "Unresolved imports"),
     ] {
         writeln!(out, "| {name} | {} | {} |", a[key], b[key]).unwrap();
+        let inside = &c["inside_rust_modules"];
+        if key == "cycle_modules" && (inside["base"] != 0 || inside["head"] != 0) {
+            let name = "Of which only inside a Rust module, not reported";
+            writeln!(out, "| {name} | {} | {} |", inside["base"], inside["head"]).unwrap();
+        }
     }
     let groups = [
         ("added", "new"),

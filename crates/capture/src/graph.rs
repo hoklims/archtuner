@@ -3791,6 +3791,15 @@ pub(super) fn project(
                 .unwrap_or_default(),
         );
     }
+    // The nearest file that holds the module of each file, such as `a.rs` for `a/b.rs`.
+    let holders: Map<_, _> = index
+        .files
+        .iter()
+        .filter_map(|(file, (_, scope))| {
+            let mut above = (1..scope.len()).rev().map(|n| &index.owners[&scope[..n]]);
+            Some((file, above.find(|owner| *owner != file)?))
+        })
+        .collect();
     let excluded: Vec<_> = facts.keys().filter(|s| !mapping.contains_key(*s)).collect();
     let test_files: Vec<_> = excluded
         .iter()
@@ -3835,6 +3844,7 @@ pub(super) fn project(
             "qualified_paths":qualified_paths,"unresolved_paths":unresolved_paths,
             "block_imports":block_imports,"unresolved_block_imports":unresolved_block_imports,
             "imports":imports,"public_signatures":signatures.len(),"production_files":mapping.len(),
+            "module_holders":holders,
             "excluded_files":excluded,"inactive_regions":inactive,"test_files":test_files,
             "test_regions":test_regions,"limitations":limits,"packages":profiles
         }

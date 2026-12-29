@@ -5,6 +5,7 @@ mod cargo;
 mod fingerprint;
 mod graph;
 mod macro_args;
+mod nested;
 pub mod portable;
 mod receivers;
 mod standard;
@@ -12,10 +13,12 @@ mod syntax;
 
 use fingerprint::digest;
 pub use graph::rust_module_id;
+pub use portable::{cargo_folders, read_with_cargo};
 use serde_json::Value;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
-use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{fs, thread};
 use syntax::Parsed;
 
 #[derive(Default)]
@@ -31,6 +34,9 @@ struct Inventory {
     rust: Map<String, Vec<u8>>,
     manifests: Map<String, toml::Table>,
     paths: Set<String>,
+    /// Whether the project is a folder of a mixed repository. Its links are then
+    /// skipped and the manifests of its tests left aside, as in the rest of it.
+    nested: bool,
 }
 
 impl Inventory {
@@ -48,10 +54,16 @@ impl Inventory {
             {
                 use std::os::windows::fs::MetadataExt;
                 if meta.file_attributes() & 0x400 != 0 {
+                    if self.nested {
+                        continue;
+                    }
                     return Err("Lien ou jonction non pris en charge".into());
                 }
             }
             if meta.is_symlink() {
+                if self.nested {
+                    continue;
+                }
                 return Err("Lien symbolique non pris en charge".into());
             }
             if meta.is_dir() {
@@ -75,6 +87,9 @@ impl Inventory {
             let bytes = fs::read(&path).map_err(|_| format!("Lecture impossible de {rel}"))?;
             self.files.insert(rel.clone(), digest(&bytes));
             if name == "Cargo.toml" {
+                if self.nested && portable::test_file(&rel) {
+                    continue;
+                }
                 let table = std::str::from_utf8(&bytes)
                     .ok()
                     .and_then(|v| v.parse::<toml::Table>().ok())
@@ -134,7 +149,9 @@ impl CaptureCache {
         {
             self.parsed_files = 0;
             self.reused_files = 0;
-            return portable::capture_with_excludes(root, exclude_paths);
+            let inventory = portable::Inventory::read(root, exclude_paths)?;
+            let rust = nested::read(self, root, &inventory, target_os);
+            return inventory.report(rust);
         }
         let mut inv = Inventory::default();
         inv.walk(root, root)?;
@@ -142,10 +159,20 @@ impl CaptureCache {
             return Err("Cargo.toml manquant à la racine".into());
         }
         let packages = cargo::packages(&inv.manifests, &inv.files)?;
+        self.project(inv, &packages, target_os)
+    }
+
+    fn project(
+        &mut self,
+        inv: Inventory,
+        packages: &Map<String, cargo::Package>,
+        target_os: Option<&str>,
+    ) -> Result<Value, String> {
         self.reused_files = 0;
         self.parsed_files = 0;
         self.parsed.retain(|file, _| inv.rust.contains_key(file));
         let mut reused = Set::new();
+        let mut unknown = Vec::new();
         for (file, bytes) in &inv.rust {
             let f = packages
                 .iter()
@@ -161,17 +188,19 @@ impl CaptureCache {
                 self.reused_files += 1;
                 reused.insert(file.clone());
             } else {
-                let parsed = match std::str::from_utf8(bytes) {
-                    Ok(src) => syntax::parse(src, &f, None, target_os),
-                    Err(_) => Parsed {
-                        gaps: vec![(1, "parse_error")],
-                        ..Parsed::default()
-                    },
-                };
-                self.parsed
-                    .insert(file.clone(), (inv.files[file].clone(), f, parsed));
-                self.parsed_files += 1;
+                unknown.push(Source {
+                    file: file.clone(),
+                    text: std::str::from_utf8(bytes).ok(),
+                    features: f,
+                    policy: None,
+                });
             }
+        }
+        self.parsed_files += unknown.len();
+        for (source, parsed) in parse(unknown, target_os) {
+            let hash = inv.files[&source.file].clone();
+            self.parsed
+                .insert(source.file, (hash, source.features, parsed));
         }
         // A parent can introduce a macro that masks the prelude without
         // changing any bytes in the file that contains the invocation.
@@ -181,25 +210,92 @@ impl CaptureCache {
                 .iter()
                 .map(|(f, (_, _, v))| (f.clone(), v))
                 .collect(),
-            &packages,
+            packages,
         );
+        let mut masked = Vec::new();
         for (file, policy) in masks {
-            let (_, features, parsed) = self.parsed.get_mut(&file).unwrap();
+            let (_, features, parsed) = &self.parsed[&file];
             if parsed.macro_policy.as_ref() != Some(&policy) {
-                let src =
-                    std::str::from_utf8(&inv.rust[&file]).map_err(|_| "Invalid Rust input")?;
-                *parsed = syntax::parse(src, features, Some(policy), target_os);
-                if reused.contains(&file) {
-                    self.reused_files -= 1;
-                    self.parsed_files += 1;
-                }
+                let text = std::str::from_utf8(&inv.rust[&file]);
+                masked.push(Source {
+                    text: Some(text.map_err(|_| "Invalid Rust input")?),
+                    features: features.clone(),
+                    policy: Some(policy),
+                    file,
+                });
             }
+        }
+        for (source, parsed) in parse(masked, target_os) {
+            if reused.contains(&source.file) {
+                self.reused_files -= 1;
+                self.parsed_files += 1;
+            }
+            self.parsed.get_mut(&source.file).unwrap().2 = parsed;
         }
         let facts = self
             .parsed
             .iter()
             .map(|(f, (_, _, v))| (f.clone(), v))
             .collect();
-        graph::project(&facts, &packages, inv.files)
+        graph::project(&facts, packages, inv.files)
     }
+}
+
+/// A Rust file to parse, or one that is not text.
+struct Source<'a> {
+    file: String,
+    text: Option<&'a str>,
+    /// Those of its package.
+    features: Set<String>,
+    policy: Option<macro_args::Policy>,
+}
+
+impl Source<'_> {
+    fn parse(&self, target_os: Option<&str>) -> Parsed {
+        match self.text {
+            Some(text) => syntax::parse(text, &self.features, self.policy.clone(), target_os),
+            None => Parsed {
+                gaps: vec![(1, "parse_error")],
+                ..Parsed::default()
+            },
+        }
+    }
+}
+
+/// Parse these files on all the cores.
+fn parse<'a>(sources: Vec<Source<'a>>, target_os: Option<&str>) -> Vec<(Source<'a>, Parsed)> {
+    // Deeply nested code needs more room than a thread usually has.
+    const STACK: usize = 12 * 1024 * 1024;
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(source) = sources.get(i) else {
+                return done;
+            };
+            done.push((i, source.parse(target_os)));
+        }
+    };
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    let mut done = thread::scope(|scope| {
+        let helper = |_| {
+            let helper = thread::Builder::new().stack_size(STACK);
+            helper.spawn_scoped(scope, work).ok()
+        };
+        // This thread works too, and alone when no other can start.
+        let helpers = 1..cores.min(sources.len());
+        let helpers: Vec<_> = helpers.map_while(helper).collect();
+        let mut done = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(more) => done.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_by_key(|(i, _)| *i);
+    let parsed = done.into_iter().map(|(_, parsed)| parsed);
+    sources.into_iter().zip(parsed).collect()
 }

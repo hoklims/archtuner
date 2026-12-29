@@ -4,7 +4,11 @@ use crate::{
     J,
     model::{Boundary, site},
 };
-use arch_capture::portable::{path_excluded, script};
+use arch_capture::{
+    cargo_folders,
+    portable::{path_excluded, script},
+    read_with_cargo,
+};
 use serde_json::json;
 use std::{collections::BTreeMap as Map, slice::from_ref};
 
@@ -125,8 +129,13 @@ fn unresolved(rules: &[Boundary], raw: &J) -> J {
     let list = |v: &'static str, from: &J| from[v].as_array().cloned().unwrap_or_default();
     let mut all = list("items", open);
     all.extend(list("items", &open["types"]));
-    // For the other languages of this profile, an unknown name is often a package.
+    // For the other languages of this profile, an unknown name is often a package. The
+    // manifest of a Rust project tells its own.
+    let folders = cargo_folders(&raw["coverage"]);
     let local = |i: &J| {
+        if read_with_cargo(&folders, i["file"].as_str().unwrap_or("")) {
+            return true;
+        }
         let ambiguous = i["reason"]
             .as_str()
             .is_some_and(|r| r.starts_with("ambiguous"));

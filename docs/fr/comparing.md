@@ -33,7 +33,7 @@ ArchTuner ne peut pas résoudre tous les imports, par exemple `import(name)` ou 
 | `open_import_changed` | Le changement ajoute, déplace ou modifie un tel import, ses réglages, ou un fichier qui contient un import calculé. |
 | `new_link_reaches_open_import` | Un nouveau lien, ou un lien d’un fichier déplacé, mène à un tel import. `link` le donne. |
 | `unread_file_changed` | Un fichier modifié n’est pas lu, par exemple un fichier `.vue`, généré, trop gros ou d’un type inconnu qu’un import nomme, et `open` donne un import qui pourrait y mener. Un test ne compte que s’il ramène au programme et qu’un import y mène, peut le nommer ou mène à un fichier non lu. |
-| `language_without_open_imports` | Le changement touche un autre langage ou `go.mod`. |
+| `language_without_open_imports` | Le changement touche un autre langage, `go.mod`, ou ce qu’un `Cargo.toml` dit des liens. Rust ne crée pas ce doute quand [tous ses imports sont résolus](#rust). Sinon, `detail` vaut `unresolved_rust_imports`. |
 | `hard_rule_not_decided` | Une règle obligatoire de la politique ne peut pas être vérifiée. |
 | `open_imports_not_listed` | Une capture ne liste pas ces imports, ou en compte plus de 1 000. |
 | `forbidden_link_newly_visible` | Un lien que le projet interdit est nouveau, ou existait déjà sans pouvoir être vu. `to` et `rule` le donnent. |
@@ -55,6 +55,12 @@ Les cinq dernières viennent de [tes propres règles](checks.md#séparer-deux-pa
 - Le `package.json` d’un dossier non lu, comme `vendor/x/package.json`, peut changer ce vers quoi il mène. Les champs que seuls certains outils utilisent, comme `svelte` ou `source`, ne sont pas suivis.
 - Des formes très rares peuvent échapper, comme `require` écrit avec une séquence d’échappement, un fichier de plateforme tel que `b.ios.ts` trop gros pour être lu, ou deux conditions d’un `package.json` qui échangent seulement leur place.
 - Du code peut charger des fichiers avec un chargeur qu’il construit lui-même ou obtient indirectement, par exemple avec la classe `Module` de Node.js ou une liste de noms calculée pour `define` d’AMD.
+
+### Rust
+
+Un module Rust et les modules qu’il contient s’utilisent souvent l’un l’autre : `mod part;` et un appel à `part::run()` d’un côté, `use super::*` de l’autre. Un cycle qui reste à l’intérieur du module situé à son sommet n’est pas signalé, ni comme nouveau, ni comme agrandissement d’un autre. Ce sommet peut aussi être la racine de la crate, `lib.rs` ou `main.rs`, que ses modules utilisent avec `crate::`. Un cycle qui passe par un autre module, comme `a.rs` → `x.rs` → `a/part.rs` → `a.rs` quand rien dans le cycle ne contient `x.rs`, est signalé avec tous ses liens. `cycles.inside_rust_modules` compte, de chaque côté, les modules pris seulement dans des cycles écartés ainsi. Le score, `cycle_modules` et la carte les comptent toujours.
+
+Dans un dépôt sans `Cargo.toml` à la racine, le Rust de chaque dossier qui en contient un est [lu comme un projet à la racine](rust.md#projets-dans-un-dossier), et le reste avec le profil portable. Une modification de ce Rust peut donner `clear` si tous ses imports sont résolus des deux côtés. Quand un seul côté a pu lire un fichier avec son `Cargo.toml`, la comparaison reste `indeterminate` avec `different readings of Rust` : des liens vus pour la première fois ne passent pas pour nouveaux.
 
 Si des fichiers ajoutés après détection des renommages agrandissent un groupe cyclique, le rapport signale la régression même si un ancien import devient visible en même temps. Le champ `edges.newly_observed` isole les liens de `edges.added` qui pourraient déjà exister entre anciens fichiers. L’écart de score reste indisponible si la couverture est incomplète.
 

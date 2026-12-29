@@ -4,7 +4,7 @@ use crate::{
     git_input::{self, Change, Materialized},
     pull, quickstart,
 };
-use arch_capture::portable;
+use arch_capture::{CaptureCache, portable};
 use arch_engine::{J, R, hash, now, read};
 use serde_json::json;
 use std::{
@@ -26,7 +26,9 @@ pub(super) struct Scan {
 impl Scan {
     /// `excludes` imposes the perimeter of the other side. The paths of a policy in
     /// `args` start at `start`.
+    #[allow(clippy::too_many_arguments)]
     fn revision(
+        cache: &mut CaptureCache,
         materialized: &Materialized,
         sha: Option<String>,
         folder: &str,
@@ -50,8 +52,10 @@ impl Scan {
         let given = flags.0.contains_key("--policy");
         let start = spelled(&root, if given { start } else { folder });
         quickstart::settings(&root.join(folder), false, &mut flags)?;
-        let (mut raw, mut summary) = quickstart::capture(&flags, 100, time, excludes, &start)
-            .map_err(|e| format!("{}: {e}", sha.as_ref().map_or("working tree", |s| &s[..12])))?;
+        let (mut raw, mut summary) =
+            quickstart::capture(cache, &flags, 100, time, excludes, &start).map_err(|e| {
+                format!("{}: {e}", sha.as_ref().map_or("working tree", |s| &s[..12]))
+            })?;
         if excludes.is_none() {
             note_unused(&flags.options()?.config()?, &raw);
         }
@@ -313,9 +317,11 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
     let time = now();
     // The head decides what is excluded. Reading the base with other limits
     // would turn an excluded area into added or removed modules.
-    let head = Scan::revision(&after, head, &folder, args, time, None, &start)?;
+    let mut cache = CaptureCache::default();
+    let head = Scan::revision(&mut cache, &after, head, &folder, args, time, None, &start)?;
     let excludes = head.excludes();
     let base = match Scan::revision(
+        &mut cache,
         &before,
         Some(base.clone()),
         &folder,
@@ -327,7 +333,8 @@ pub(super) fn inputs(cmd: &str, args: &Args, number: Option<&str>) -> R<Pair> {
         // Everything the base had is excluded now. Its own limits make a report
         // possible, and the comparison says that the two sides differ.
         Err(e) if !excludes.is_empty() && e.contains("PORTABLE_NO_SUPPORTED_SOURCE") => {
-            Scan::revision(&before, Some(base), &folder, args, time, None, &start)?
+            let base = Some(base);
+            Scan::revision(&mut cache, &before, base, &folder, args, time, None, &start)?
         }
         other => other?,
     };

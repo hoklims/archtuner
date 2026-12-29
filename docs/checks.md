@@ -33,7 +33,7 @@ For a cycle such as `src/a.rs:1 → src/b.rs:2 → src/a.rs`, each line identifi
 
 | Project | Automatic profile | Limits |
 | --- | --- | --- |
-| Root `Cargo.toml` | Rust syntax via `syn`, local dependencies, API declarations, default features | No compiler expansion or guarantee of runtime behavior. [Rust capture](../crates/capture/README.md) |
+| `Cargo.toml`, at the root or [in folders](rust.md#projects-in-a-folder) of a mixed repository | Rust syntax via `syn`, local dependencies, API declarations, default features | No compiler expansion or guarantee of runtime behavior. [Rust capture](../crates/capture/README.md) |
 | JavaScript, TypeScript, Python, Go, Ruby, Java, PHP, C#, C, C++, standalone Rust | Static local import patterns, one node per production file | Advisory only. Ambiguous links stay unresolved. [Language matrix and limits](../crates/capture/PORTABLE.md) |
 | Other tools and languages | `archtuner simulate --graph graph.json --out simulation` | Supply a [module graph v1](contrats/module-graph.schema.json). Imported graphs cannot authorize execution. |
 

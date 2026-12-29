@@ -4,6 +4,14 @@
 
 Capture reads Rust syntax without compiling the project. It records a dependency when the source proves it, and reports what it cannot resolve. After upgrading ArchTuner, regenerate forecasts with `archtuner optimize`.
 
+## Projects in a folder
+
+A repository can hold Rust next to other languages, with no `Cargo.toml` at its root. Each folder with a `Cargo.toml` is then read as described here, with the workspace and the packages below it, and the [portable profile](../crates/capture/PORTABLE.md) reads everything else. Projects side by side can use each other through path dependencies. `exclude_paths` applies to all of it. The report stays that of the portable profile, and `scan` shows how many modules were read this way. `coverage.rust` has the counters of this page.
+
+A `Cargo.toml` among tests or fixtures does not make a project, and files that no target uses are left out. When a manifest cannot be read, a note says so and the folder keeps the portable profile, which misses many links. Advice on how to break cycles has more facts about Rust when you run `archtuner optimize --root FOLDER` on the folder itself.
+
+With a `Cargo.toml` at the root, only Rust is read. `--portable` reads all the languages, and all the Rust without any manifest.
+
 ## Imports and qualified paths
 
 Capture reads each package’s edition, including workspace inheritance. Rust 2015 bare imports start at the target root. In newer editions a child module can shadow an external dependency, while `::` selects the external crate. Capture tracks declared `extern crate` aliases and maps explicitly imported `#[macro_export]` macros to their defining file within the target. User-defined macro calls remain opaque. A direct, unshadowed unit variant in a match arm can establish use of a local enum glob in the same block.

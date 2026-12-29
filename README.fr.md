@@ -122,7 +122,7 @@ L’option `--fail-on-regression`, plus stricte, échoue aussi sur `indeterminat
 
 | Projet | Prise en charge |
 |---|---|
-| **Rust** avec un `Cargo.toml` à la racine | Imports, chemins qualifiés, de nombreux appels de méthodes et macros standard. Lecture de la syntaxe, sans compilation. [Détails](docs/fr/rust.md) |
+| **Rust** avec un `Cargo.toml`, à la racine ou dans des dossiers à côté d’autres langages | Imports, chemins qualifiés, de nombreux appels de méthodes et macros standard. Lecture de la syntaxe, sans compilation. [Détails](docs/fr/rust.md) |
 | **TypeScript, JavaScript** | Imports statiques, workspaces, `exports`, imports `#`, `paths` de `tsconfig` et `extends` relatifs. [Détails](docs/fr/typescript.md) |
 | **Python, Go, Ruby, Java, PHP, C#, C, C++** | Imports statiques courants entre fichiers locaux. [Détails, en anglais](crates/capture/PORTABLE.md) |
 | **Tout le reste** | Fournis un [graphe de modules](docs/contrats/module-graph.schema.json) en JSON. |

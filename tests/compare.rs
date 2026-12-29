@@ -2622,3 +2622,296 @@ fn a_file_moved_to_a_folder_that_is_not_read_raises_a_doubt() {
     let base = [("main.ts", EMPTY), base[1]];
     commits(&base, &head, "clear", &[]);
 }
+
+const ENGINE: &str = "[package]\nname='engine'\nversion='1.0.0'\nedition='2021'\n";
+/// Two modules of a Rust project in a folder, next to other languages.
+const MIXED: [(&str, &str); 6] = [
+    ("web/a.ts", EMPTY),
+    ("web/b.ts", EMPTY),
+    ("engine/Cargo.toml", ENGINE),
+    ("engine/src/lib.rs", "pub mod a; pub mod b;\n"),
+    ("engine/src/a.rs", LEAF),
+    ("engine/src/b.rs", FROM_A),
+];
+/// Closes a cycle with `b.rs`, by a path that only the Rust profile follows.
+const CLOSES: (&str, &str) = (
+    "engine/src/a.rs",
+    "pub struct A;\npub fn run(_: crate::b::B) {}\n",
+);
+/// Leaves Rust incomplete.
+const LOST: &str = "use crate::b::Missing;\npub struct A;\n";
+
+#[test]
+fn a_rust_cycle_in_a_folder_is_a_regression() {
+    for v in verdict(&MIXED, &[CLOSES], "regression", &[]) {
+        assert_eq!(
+            v["cycles"]["added"],
+            json!([["engine/src/a.rs", "engine/src/b.rs"]])
+        );
+        assert_eq!(
+            v["cycles"]["witnesses"][0],
+            json!([
+                {"from":"engine/src/a.rs","to":"engine/src/b.rs","file":"engine/src/a.rs","line":2},
+                {"from":"engine/src/b.rs","to":"engine/src/a.rs","file":"engine/src/b.rs","line":1}
+            ])
+        );
+    }
+}
+
+/// The same Rust project at the root and in a folder.
+#[test]
+fn a_rust_project_has_the_same_verdict_in_a_folder() {
+    let holder = "pub mod part;\npub struct A;\npub fn run() { part::go() }\n";
+    let changes: [(&str, &[(&str, &str)]); 7] = [
+        ("regression", &[CLOSES]),
+        (
+            "clear",
+            &[("engine/src/a.rs", "pub struct A;\npub struct C;\n")],
+        ),
+        // A module and one that it holds.
+        (
+            "clear",
+            &[
+                ("engine/src/a.rs", holder),
+                (
+                    "engine/src/a/part.rs",
+                    "use super::A;\npub fn go() { let _ = A; }\n",
+                ),
+            ],
+        ),
+        // The same through another part.
+        (
+            "regression",
+            &[
+                ("engine/src/a.rs", holder),
+                ("engine/src/a/part.rs", "pub fn go(_: crate::b::B) {}\n"),
+            ],
+        ),
+        ("indeterminate", &[("engine/src/a.rs", LOST)]),
+        (
+            "indeterminate",
+            &[(
+                "engine/src/a.rs",
+                "pub struct A;\npub fn f() { crate::b::C::new() }\n",
+            )],
+        ),
+        (
+            "clear",
+            &[(
+                "engine/Cargo.toml",
+                "[package]\nname='engine'\nversion='2.0.0'\nedition='2021'\n",
+            )],
+        ),
+    ];
+    for (status, change) in changes {
+        let [mixed, ..] = web(&MIXED, change);
+        let alone = |files: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
+            let files = files.iter();
+            files
+                .filter_map(|(f, t)| Some((f.strip_prefix("engine/")?, *t)))
+                .collect()
+        };
+        let base = alone(&MIXED);
+        let change: Vec<_> = change
+            .iter()
+            .map(|(f, t)| (f.strip_prefix("engine/").unwrap(), *t))
+            .collect();
+        let [alone, ..] = web(&base, &change);
+        assert_eq!(mixed["status"], status, "{change:?} {:?}", mixed["doubts"]);
+        assert_eq!(alone["status"], status, "{change:?}");
+        for kind in [
+            "added",
+            "grown",
+            "changed",
+            "unchanged",
+            "inside_rust_modules",
+        ] {
+            let there = mixed["cycles"][kind].to_string().replace("engine/", "");
+            assert_eq!(
+                there,
+                alone["cycles"][kind].to_string(),
+                "{change:?} {kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cycle_inside_a_rust_module_is_counted_but_not_reported() {
+    let change = [
+        (
+            "engine/src/a.rs",
+            "pub mod part;\npub struct A;\npub fn run() { part::go() }\n",
+        ),
+        (
+            "engine/src/a/part.rs",
+            "use super::A;\npub fn go() { let _ = A; }\n",
+        ),
+    ];
+    for v in verdict(&MIXED, &change, "clear", &[]) {
+        assert_eq!(
+            v["cycles"]["inside_rust_modules"],
+            json!({"base":0,"head":2})
+        );
+        assert_eq!(v["cycles"]["added"], json!([]));
+        assert_eq!(v["cycles"]["evidence"]["head"], json!([]));
+        assert_eq!(v["head"]["cycle_modules"], 2);
+    }
+    let (dir, base) = repo("pub mod part;\npub struct A;\npub fn run() { part::go() }\n");
+    let root = dir.path();
+    fs::create_dir(root.join("src/a")).unwrap();
+    fs::write(root.join("src/a/part.rs"), change[1].1).unwrap();
+    let head = commit(root, "a part uses the module that holds it");
+    let text = run(root, "diff", &base, &head, &["--markdown"]).stdout;
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("| Modules in cycles | 0 | 2 |\n| Of which only inside a Rust module, not reported | 0 | 2 |\n"), "{text}");
+    assert!(text.contains("No cycle observed."), "{text}");
+}
+
+#[test]
+fn a_part_that_joins_its_holder_does_not_make_an_older_cycle_grow() {
+    let mut base = MIXED.to_vec();
+    base[4] = CLOSES;
+    let part = (
+        "engine/src/a/part.rs",
+        "use super::A;\npub fn go() { let _ = A; }\n",
+    );
+    let joined = "pub mod part;\npub struct A;\npub fn run(_: crate::b::B) { part::go() }\n";
+    for v in verdict(&base, &[("engine/src/a.rs", joined), part], "clear", &[]) {
+        assert_eq!(
+            v["cycles"]["unchanged"],
+            json!([["engine/src/a.rs", "engine/src/b.rs"]])
+        );
+        assert_eq!(v["cycles"]["grown"], json!([]));
+        assert_eq!(
+            v["cycles"]["inside_rust_modules"],
+            json!({"base":0,"head":1})
+        );
+    }
+    // The other part of the cycle now uses it as well.
+    let user = (
+        "engine/src/b.rs",
+        "use crate::a::{A, part::go};\npub struct B;\npub fn f(_: A) { go() }\n",
+    );
+    let head = [("engine/src/a.rs", joined), part, user];
+    for v in verdict(&base, &head, "regression", &[]) {
+        let all = json!([["engine/src/a.rs", "engine/src/a/part.rs", "engine/src/b.rs"]]);
+        assert_eq!(v["cycles"]["grown"], all);
+    }
+}
+
+#[test]
+fn a_change_of_reading_does_not_make_old_rust_cycles_new() {
+    let mut base = MIXED.to_vec();
+    base[2].1 = "[package\n";
+    base[4] = CLOSES;
+    let head = [("engine/Cargo.toml", ENGINE)];
+    for v in verdict(&base, &head, "indeterminate", &[]) {
+        let reasons = v["score"]["reasons"].as_array().unwrap();
+        assert!(reasons.contains(&json!("different readings of Rust")));
+        assert_eq!(v["cycles"]["added"], json!([]));
+    }
+    // A project that is new as a whole is read once.
+    let new = [MIXED[2], MIXED[3], CLOSES, MIXED[5]];
+    verdict(&MIXED[..2], &new, "regression", &[]);
+}
+
+#[test]
+fn rust_that_is_not_all_resolved_keeps_the_verdict_open_only_when_it_changes() {
+    let mut base = MIXED.to_vec();
+    base[4].1 = LOST;
+    let change = [("engine/src/b.rs", "pub struct B;\n")];
+    let doubt = ["language_without_open_imports engine/src/b.rs:null"];
+    for v in verdict(&base, &change, "indeterminate", &doubt) {
+        assert_eq!(v["doubts"][0]["detail"], "unresolved_rust_imports");
+    }
+    verdict(&base, &[("web/a.ts", "import './b';\n")], "clear", &[]);
+    // A manifest can decide where an import leads, but not by its version.
+    let version = ENGINE.replace("1.0.0", "2.0.0");
+    verdict(&base, &[("engine/Cargo.toml", &version)], "clear", &[]);
+    let package = format!("{ENGINE}[dependencies]\nserde='1'\n");
+    let doubt = ["language_without_open_imports engine/Cargo.toml:null"];
+    verdict(
+        &base,
+        &[("engine/Cargo.toml", &package)],
+        "indeterminate",
+        &doubt,
+    );
+}
+
+#[test]
+fn unresolved_imports_hide_a_rust_cycle_only_when_they_can() {
+    let closes = |start: &str| format!("{start}pub struct A;\npub fn run(_: crate::b::B) {{}}\n");
+    let case = |start: &str, after: &str, status: &str| {
+        let mut base = MIXED.to_vec();
+        let old = format!("{start}pub struct A;\n");
+        base[4].1 = &old;
+        let new = closes(after);
+        for v in web(&base, &[("engine/src/a.rs", &new)]) {
+            assert_eq!(v["status"], status, "{start} {after}");
+            let seen = v["cycles"]["newly_observed"].as_array().unwrap().len();
+            assert_eq!(
+                seen,
+                usize::from(status == "indeterminate"),
+                "{start} {after}"
+            );
+        }
+    };
+    let one = "use crate::b::Missing;\n";
+    case(one, one, "regression");
+    case(one, "", "indeterminate");
+    // A wildcard gives names that nothing lists.
+    let all = "use crate::nowhere::*;\n";
+    case(all, all, "indeterminate");
+}
+
+#[test]
+fn many_unresolved_imports_elsewhere_do_not_hide_a_rust_cycle() {
+    let many: String = (0..1100).map(|i| format!("import missing{i}\n")).collect();
+    let mut base = MIXED.to_vec();
+    base.extend([
+        ("tool.py", many.as_str()),
+        ("one.py", "import two\n"),
+        ("two.py", "two = 2\n"),
+    ]);
+    let [v, ..] = web(&base, &[CLOSES]);
+    assert_eq!(v["status"], "regression");
+    let [v, ..] = web(&base, &[("two.py", "import one\n")]);
+    assert_eq!(v["status"], "indeterminate");
+    assert_eq!(v["cycles"]["newly_observed"], json!([["one.py", "two.py"]]));
+}
+
+#[test]
+fn a_rust_project_that_cannot_be_followed_is_announced() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "--template=", "-q", "-b", "main"]);
+    for (path, text) in MIXED {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let scan = || {
+        let mut scan = Command::new(env!("CARGO_BIN_EXE_archtuner"));
+        let output = scan.arg("scan").arg(root).output().unwrap();
+        [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap())
+    };
+    let [text, notes] = scan();
+    let line = "Rust · 3 modules read with the Cargo.toml of engine · 0 unresolved imports";
+    assert!(text.contains(line), "{text}");
+    assert_eq!(notes, "");
+    let base = commit(root, "base");
+    fs::write(root.join("engine/Cargo.toml"), "[package\n").unwrap();
+    let note =
+        "note: many Rust links are missing in engine, as its Cargo.toml cannot be followed: ";
+    let [text, notes] = scan();
+    assert!(
+        notes.contains(note) && notes.contains("engine/Cargo.toml"),
+        "{notes}"
+    );
+    assert!(!text.contains("Rust ·"), "{text}");
+    let head = commit(root, "broken");
+    let output = run(root, "diff", &base, &head, &[]);
+    let notes = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(notes.matches(note).count(), 1, "{notes}");
+}

@@ -1,5 +1,8 @@
-use super::input::{Pair, Scan};
-use arch_capture::portable;
+use super::{
+    input::{Pair, Scan},
+    nesting,
+};
+use arch_capture::{cargo_folders, portable, read_with_cargo};
 use arch_engine::{
     J, R, boundaries,
     model::{Boundary, site, type_only},
@@ -37,7 +40,13 @@ struct View {
     edges: Map<Edge, u64>,
     /// Links that can close a cycle, unlike type-only ones.
     runtime: Set<Edge>,
+    /// Those whose cycles are compared, unlike the ones inside a Rust module.
+    closing: Set<Edge>,
+    /// Modules that are only in cycles inside a Rust module.
+    nested: usize,
     issues: Map<Key, Vec<J>>,
+    /// Files with a wildcard import that leads nowhere known. It can hide any link.
+    wildcards: Set<String>,
     /// Imports that can lead anywhere, by file and identity, without following
     /// renames. Absent when the scan does not list them all.
     open: Option<Imports>,
@@ -53,7 +62,16 @@ impl View {
     fn new(scan: &Scan, renames: &Map<&str, &str>, rules: &[Boundary]) -> R<Self> {
         let rename = |p: &str| renames.get(p).copied().unwrap_or(p).to_owned();
         let raw = &scan.graph;
-        let groups = arch_visual::cyclic_components(raw)?;
+        let all = arch_visual::cyclic_components(raw)?;
+        let inner = inner(scan, &all)?;
+        let groups = if inner.is_empty() {
+            all.clone()
+        } else {
+            let known = |a: &str, b: &str| inner.contains(&(a.to_owned(), b.to_owned()));
+            arch_visual::cyclic_components_without(raw, known)?
+        };
+        let count = |groups: &[Group]| groups.iter().map(Vec::len).sum::<usize>();
+        let nested = count(&all) - count(&groups);
         let mut paths = Map::new();
         for m in raw["modules"].as_array().unwrap() {
             paths.insert(
@@ -81,6 +99,9 @@ impl View {
         }
         let mut edges = Map::new();
         let mut runtime = Set::new();
+        let inner = inner.iter();
+        let inner = inner.map(|(a, b)| [a, b].map(|id| paths[id.as_str()].clone()).into());
+        let inner: Set<Edge> = inner.collect();
         for e in raw["edges"].as_array().unwrap() {
             let from = paths[e["from"].as_str().unwrap()].clone();
             let to = paths[e["to"].as_str().unwrap()].clone();
@@ -92,12 +113,16 @@ impl View {
                 .or_insert(site(e)["line"].as_u64().unwrap());
         }
         let mut issues = Map::<Key, Vec<J>>::new();
+        let mut wildcards = Set::new();
         for i in raw["unresolved"]["items"].as_array().into_iter().flatten() {
             if i["kind"] != "import" && i["kind"] != "path" && raw["unresolved"]["advisory"] != true
             {
                 continue;
             }
             let file = rename(i["file"].as_str().ok_or("missing diagnostic file")?);
+            if i["wildcard"] == true {
+                wildcards.insert(file.clone());
+            }
             // Ignore line shifts and keep multiplicity. Portable capture omits import text.
             let key = (
                 file,
@@ -114,6 +139,9 @@ impl View {
         let broken = rules.links.keys();
         let forbidden = broken.map(|(rule, from, to)| (*rule, (rename(from), rename(to))));
         Ok(Self {
+            closing: runtime.difference(&inner).cloned().collect(),
+            nested,
+            wildcards,
             types: imports(&list["types"]["items"])?,
             forbidden: forbidden.collect(),
             rules,
@@ -143,6 +171,30 @@ impl View {
             })
             .collect()
     }
+}
+
+/// The links of cycles that stay inside a Rust module, by identifiers.
+fn inner(scan: &Scan, groups: &[Group]) -> R<Set<Edge>> {
+    let id = |file: &str| scan.graph["fileModules"][file].as_str().map(str::to_owned);
+    let holders = scan.coverage["module_holders"].as_object();
+    let holders = holders.into_iter().flatten();
+    let holders = holders.filter_map(|(file, above)| Some((id(file)?, id(above.as_str()?)?)));
+    let holders: Map<_, _> = holders.collect();
+    if holders.is_empty() || groups.is_empty() {
+        return Ok(Set::new());
+    }
+    let numbers = groups.iter().enumerate();
+    let numbers = numbers.flat_map(|(i, group)| group.iter().map(move |id| (id.as_str(), i)));
+    let component: Map<_, _> = numbers.collect();
+    let mut links = Set::new();
+    for e in scan.graph["edges"].as_array().into_iter().flatten() {
+        if !type_only(e) {
+            let end = |key: &str| e[key].as_str().map(str::to_owned).ok_or("invalid link");
+            links.insert((end("from")?, end("to")?));
+        }
+    }
+    let group = |id: &str| component.get(id).copied();
+    Ok(nesting::inner(&links, group, &holders))
 }
 
 /// Why this change could close a cycle that the graph does not show. A hidden
@@ -207,7 +259,27 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
             names.entry(asked).or_insert(*i);
         }
     }
+    let folders = [&pair.base, &pair.head].map(|scan| cargo_folders(&scan.coverage));
+    let [old_rust, rust] = [&pair.base, &pair.head].map(|scan| &scan.coverage["rust"]);
+    // Every import of the Rust projects leads to a known place.
+    let whole = rust["imports_complete"] == true
+        && (old_rust["imports_complete"] == true || folders[0].is_empty());
+    let cargo = |path: &str| folders.iter().any(|list| read_with_cargo(list, path));
     for (status, _, path) in &pair.files {
+        if cargo(path) && whole {
+            continue;
+        }
+        // A new version of a package changes nothing there.
+        let manifest = path.strip_suffix("Cargo.toml").is_some_and(|folder| {
+            cargo(&format!("{folder}a.rs")) && !whole && old_rust["manifests"] != rust["manifests"]
+        });
+        if manifest || cargo(path) {
+            out.push(
+                json!({"reason":"language_without_open_imports","file":path,"line":null,
+                "detail":"unresolved_rust_imports"}),
+            );
+            continue;
+        }
         let asked = portable::asked_id(path);
         let named = asked.and_then(|id| names.get(id.as_str()));
         let (reason, open) = match portable::script(path) {
@@ -317,16 +389,16 @@ fn edge_json((from, to): &Edge, line: u64) -> J {
 // existing debt. Each cyclic component is traversed once per revision.
 fn witnesses(head: &View, preferred: &[&Edge], name: impl Fn(&String) -> String) -> Vec<J> {
     let mut next = Map::<&str, Vec<&Edge>>::new();
-    for edge in &head.runtime {
+    for edge in &head.closing {
         next.entry(&edge.0).or_default().push(edge);
     }
     let mut seen = Set::new();
     let mut result = Vec::new();
     for (edge, changed) in preferred
         .iter()
-        .filter(|e| head.runtime.contains(**e))
+        .filter(|e| head.closing.contains(**e))
         .map(|&e| (e, true))
-        .chain(head.runtime.iter().map(|e| (e, false)))
+        .chain(head.closing.iter().map(|e| (e, false)))
     {
         let Some(group) = head.component.get(&edge.0) else {
             continue;
@@ -430,6 +502,16 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     if left["exclude_paths"] != right["exclude_paths"] {
         warnings.push("different excluded paths")
     }
+    // The same file read with its `Cargo.toml` on one side only has other links.
+    let folders = [a, b].map(|scan| cargo_folders(&scan.coverage));
+    let reread = b.files.keys().any(|path| {
+        let old = old_name(path);
+        a.files.contains_key(&old)
+            && read_with_cargo(&folders[0], &old) != read_with_cargo(&folders[1], path)
+    });
+    if reread {
+        warnings.push("different readings of Rust")
+    }
     let same_profile = warnings.is_empty();
     if left["policy_id"] != right["policy_id"] {
         warnings.push("different policies")
@@ -506,6 +588,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .filter(|(k, list)| !identified || after.issues.get(k).map_or(0, Vec::len) < list.len())
         .filter(|(_, list)| !list.iter().all(outside))
         .map(|(k, _)| &k.0)
+        .chain(&before.wildcards)
         .collect();
     // A module outside a base cycle may still have existed. Only file
     // additions, after rename matching, establish a new endpoint.
@@ -523,11 +606,14 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         let group = after
             .component
             .get(from)
-            .filter(|i| after.component.get(to) == Some(*i) && after.runtime.contains(edge));
+            .filter(|i| after.component.get(to) == Some(*i) && after.closing.contains(edge));
         if let Some(i) = group {
             new_internal.insert(*i);
         }
-        if formerly_opaque.contains(from) || a.graph["unresolved"]["truncated"] == true {
+        // The list of what the Rust profile cannot resolve is never cut.
+        let unlisted = a.graph["unresolved"]["truncated"] == true
+            && !read_with_cargo(&folders[0], &old_name(from));
+        if formerly_opaque.contains(from) || unlisted {
             if !added_files.contains(from)
                 && !added_files.contains(to)
                 && !before.edges.contains_key(edge)
@@ -737,6 +823,7 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         "score":{"comparable":comparable,"delta_bp":delta,"reasons":warnings},
         "cycles":{"added":added,"grown":grown,"removed":removed,"shrunk":shrunk,"changed":changed,
             "unchanged":unchanged,"uncertain":uncertain,"newly_observed":newly_observed,"witnesses":evidence,
+            "inside_rust_modules":{"base":before.nested,"head":after.nested},
             "evidence":{"base":base_evidence,"head":head_evidence}},
         "edges":{"added":additions,"newly_observed":obscured_edges,"removed":if can_confirm {&losses[..]} else {&[]},
             "uncertain":if can_confirm {&[]} else {&losses[..]}},

@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use toml::{Table, Value};
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Package {
     pub name: String,
     pub edition: String,
