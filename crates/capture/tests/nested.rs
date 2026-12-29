@@ -123,6 +123,8 @@ fn rust_in_a_folder_has_the_links_of_a_project_at_the_root() {
         json!({"rust":3,"typescript":2})
     );
     assert_eq!(v["coverage"]["observed_import_edges"], 3);
+    // One is a path, not an import.
+    assert_eq!(v["coverage"]["observed_imports"], 2);
     // Asking for the portable profile keeps it for everything.
     let lexical = portable::capture(&tree.0).unwrap();
     assert!(lexical["coverage"]["rust"].is_null());
