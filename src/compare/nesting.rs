@@ -129,6 +129,83 @@ mod tests {
         assert_eq!(left_out(&links), ["a/b > a", "a/b > lib"]);
     }
 
+    /// Every simple cycle that starts at its smallest file.
+    fn cycles<'a>(links: &'a Set<Edge>, path: &mut Vec<&'a str>, found: &mut Vec<Vec<&'a str>>) {
+        for (from, to) in links {
+            if from != path[path.len() - 1] || to.as_str() < path[0] {
+                continue;
+            }
+            if to == path[0] {
+                found.push(path.clone());
+            } else if !path.contains(&to.as_str()) {
+                path.push(to);
+                cycles(links, path, found);
+                path.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn only_cycles_under_one_of_their_modules_disappear() {
+        const FILES: [&str; 7] = ["lib", "a", "a/b", "a/c", "a/b/d", "x", "x/y"];
+        fn holder(file: &str) -> Option<&str> {
+            let above = file.rsplit_once('/').map(|(above, _)| above);
+            above.or((file != "lib").then_some("lib"))
+        }
+        let holders = FILES
+            .iter()
+            .filter_map(|f| Some(((*f).into(), holder(f)?.into())));
+        let holders: Map<String, String> = holders.collect();
+        let holds = |top: &str, file: &str| {
+            std::iter::successors(Some(file), |file| holder(file)).any(|above| above == top)
+        };
+        let mut seed = 7_u64;
+        let mut random = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let (mut kept, mut hidden) = (0, 0);
+        for round in 0..4000 {
+            // The crate is in half of the graphs only: with it, few cycles are kept.
+            let first = round % 2;
+            let mut links = Set::new();
+            for _ in 0..random(10) + 3 {
+                let mut file = || FILES[first + random((FILES.len() - first) as u64) as usize];
+                let (from, to) = (file(), file());
+                if from != to {
+                    links.insert((from.to_owned(), to.to_owned()));
+                }
+            }
+            let found = |links: &Set<Edge>| -> Vec<Vec<String>> {
+                let mut found = Vec::new();
+                for file in FILES {
+                    cycles(links, &mut vec![file], &mut found);
+                }
+                let owned = |cycle: Vec<&str>| cycle.into_iter().map(str::to_owned).collect();
+                found.into_iter().map(owned).collect()
+            };
+            let all = found(&links);
+            // One group is enough here: a link outside any cycle is never needed.
+            let out = inner(&links, |_| Some(0), &holders);
+            let left = found(&links.difference(&out).cloned().collect());
+            let (inside, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|cycle| {
+                let tops = cycle
+                    .iter()
+                    .filter(|top| cycle.iter().all(|f| holds(top, f)));
+                tops.count() > 0
+            });
+            for cycle in &others {
+                assert!(left.contains(cycle), "{cycle:?} is lost from {links:?}");
+            }
+            if others.is_empty() {
+                assert_eq!(left, Vec::<Vec<String>>::new(), "{links:?}");
+            }
+            kept += others.len();
+            hidden += inside.len();
+        }
+        assert!(kept > 1000 && hidden > 1000, "{kept} {hidden}");
+    }
+
     #[test]
     fn a_chain_of_holders_that_loops_ends() {
         let links = Set::from([("a".to_owned(), "b".to_owned()), ("b".into(), "a".into())]);

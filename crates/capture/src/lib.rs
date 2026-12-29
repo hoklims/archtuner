@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{fs, thread};
+use std::{fs, io::Read, thread};
 use syntax::Parsed;
 
 #[derive(Default)]
@@ -34,9 +34,27 @@ struct Inventory {
     rust: Map<String, Vec<u8>>,
     manifests: Map<String, toml::Table>,
     paths: Set<String>,
-    /// Whether the project is a folder of a mixed repository. Its links are then
-    /// skipped and the manifests of its tests left aside, as in the rest of it.
-    nested: bool,
+    /// What can still be read when the project is a folder of a mixed repository. Its
+    /// links are then skipped and the manifests of its tests left aside, as in the
+    /// rest of it.
+    room: Option<Room>,
+}
+
+/// The limits of the portable profile, for all the projects of a repository.
+#[derive(Clone, Copy)]
+struct Room {
+    files: usize,
+    bytes: u64,
+}
+
+impl Room {
+    const FULL: &'static str = "Trop de fichiers ou de texte";
+
+    fn take(&mut self, bytes: u64) -> Result<(), String> {
+        self.files = self.files.checked_sub(1).ok_or(Self::FULL)?;
+        self.bytes = self.bytes.checked_sub(bytes).ok_or(Self::FULL)?;
+        Ok(())
+    }
 }
 
 impl Inventory {
@@ -54,19 +72,25 @@ impl Inventory {
             {
                 use std::os::windows::fs::MetadataExt;
                 if meta.file_attributes() & 0x400 != 0 {
-                    if self.nested {
+                    if self.room.is_some() {
                         continue;
                     }
                     return Err("Lien ou jonction non pris en charge".into());
                 }
             }
             if meta.is_symlink() {
-                if self.nested {
+                if self.room.is_some() {
                     continue;
                 }
                 return Err("Lien symbolique non pris en charge".into());
             }
             if meta.is_dir() {
+                let depth = path
+                    .strip_prefix(root)
+                    .map_or(0, |p| p.components().count());
+                if self.room.is_some() && depth > portable::MAX_DEPTH {
+                    return Err(Room::FULL.into());
+                }
                 self.walk(root, &path)?;
                 continue;
             }
@@ -84,10 +108,21 @@ impl Inventory {
             if !self.paths.insert(rel.to_lowercase()) {
                 return Err("Collision de chemins".into());
             }
-            let bytes = fs::read(&path).map_err(|_| format!("Lecture impossible de {rel}"))?;
+            let limit = self.room.map_or(u64::MAX, |_| portable::MAX_FILE + 1);
+            let mut bytes = Vec::new();
+            fs::File::open(&path)
+                .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+                .map_err(|_| format!("Lecture impossible de {rel}"))?;
+            if let Some(room) = &mut self.room {
+                let size = bytes.len() as u64;
+                room.take(size)?;
+                if size > portable::MAX_FILE {
+                    continue;
+                }
+            }
             self.files.insert(rel.clone(), digest(&bytes));
             if name == "Cargo.toml" {
-                if self.nested && portable::test_file(&rel) {
+                if self.room.is_some() && portable::test_file(&rel) {
                     continue;
                 }
                 let table = std::str::from_utf8(&bytes)

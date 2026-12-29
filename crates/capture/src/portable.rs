@@ -29,11 +29,12 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-const MAX_FILE: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Larger `tsconfig`, `jsconfig` and extended files are never parsed.
 pub const MAX_CONFIG_FILE: usize = 512 * 1024;
-const MAX_INPUT: u64 = 256 * 1024 * 1024;
-const MAX_FILES: usize = 50_000;
+pub(crate) const MAX_INPUT: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 50_000;
+pub(crate) const MAX_DEPTH: usize = 96;
 const MAX_EVIDENCE: usize = 5;
 /// Imported names, declarations and uses described for one project. Files that
 /// do not fit keep only their links.
@@ -340,7 +341,7 @@ fn linked(meta: &fs::Metadata) -> bool {
 
 impl Inventory {
     fn walk(&mut self, root: &Path, dir: &Path, depth: usize) -> Result<(), String> {
-        if depth > 96 {
+        if depth > MAX_DEPTH {
             return Err("PORTABLE_DEPTH_LIMIT".into());
         }
         let dir_meta = fs::symlink_metadata(dir).map_err(|_| "PORTABLE_UNREADABLE_DIRECTORY")?;

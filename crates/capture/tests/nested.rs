@@ -229,6 +229,30 @@ fn rust_that_no_project_uses_is_left_out_only_there() {
 }
 
 #[test]
+fn a_file_too_large_to_read_leaves_the_imports_incomplete() {
+    let tree = mixed("engine", &RUST);
+    let large = format!("pub struct B;\n//{}\n", "x".repeat(4 * 1024 * 1024));
+    tree.put("engine/src/b.rs", &large);
+    let v = tree.read();
+    let rust = &v["coverage"]["rust"];
+    assert_eq!(rust["modules"], 2);
+    assert_eq!(rust["imports_complete"], false);
+    assert!(v["files"].get("engine/src/b.rs").is_none());
+}
+
+#[test]
+fn a_folder_that_is_too_deep_does_not_prevent_a_report() {
+    let tree = mixed("engine", &RUST);
+    // The portable profile does not enter this folder.
+    let deep = "d/".repeat(95);
+    tree.put(&format!("engine/build/{deep}x.rs"), "");
+    let v = tree.read();
+    assert_eq!(v["coverage"]["rust"]["roots"], json!([]));
+    assert_eq!(v["coverage"]["rust"]["unread"][0]["folder"], "engine");
+    assert_eq!(files(&v).len(), 5);
+}
+
+#[test]
 fn unresolved_rust_is_all_listed_without_its_text() {
     let tree = mixed("engine", &RUST);
     let many: String = (0..1200)

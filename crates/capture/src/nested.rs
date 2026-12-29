@@ -2,7 +2,7 @@
 //! of a root `Cargo.toml`, and the portable profile reads everything else.
 use crate::fingerprint::digest;
 use crate::portable::{self, within, Projects};
-use crate::{cargo, CaptureCache, Inventory};
+use crate::{cargo, CaptureCache, Inventory, Room};
 use std::collections::BTreeMap as Map;
 use std::path::Path;
 
@@ -34,14 +34,19 @@ pub(crate) fn read(
 ) -> Projects {
     let mut found = Projects::default();
     let mut all = Inventory::default();
+    let mut room = Room {
+        files: portable::MAX_FILES,
+        bytes: portable::MAX_INPUT,
+    };
     for folder in roots(&portable.files) {
         let mut own = Inventory {
-            nested: true,
+            room: Some(room),
             ..Inventory::default()
         };
         let read = own
             .walk(root, &root.join(&folder))
             .and_then(|()| cargo::packages(&own.manifests, &own.files));
+        room = own.room.unwrap_or(room);
         match read {
             Ok(_) => {
                 all.files.append(&mut own.files);
@@ -73,4 +78,33 @@ pub(crate) fn read(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_folder_stops_at_the_limits_that_are_left() {
+        let name = format!("arch-nested-room-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("engine")).unwrap();
+        for name in ["Cargo.toml", "a.rs", "b.rs"] {
+            fs::write(root.join("engine").join(name), "# 10 bytes").unwrap();
+        }
+        let left = |files, bytes| {
+            let mut own = Inventory {
+                room: Some(Room { files, bytes }),
+                ..Inventory::default()
+            };
+            let read = own.walk(&root, &root.join("engine"));
+            read.map(|()| own.room.map(|room| (room.files, room.bytes)))
+        };
+        assert_eq!(left(4, 35), Ok(Some((1, 5))));
+        assert_eq!(left(3, 30), Ok(Some((0, 0))));
+        assert_eq!(left(2, 30), Err(Room::FULL.to_owned()));
+        assert_eq!(left(3, 29), Err(Room::FULL.to_owned()));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
