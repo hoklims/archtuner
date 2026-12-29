@@ -112,13 +112,16 @@ struct View {
 impl View {
     // Compare paths, not extractor IDs. Normalize old paths to the new side once.
     // Without `apart`, the cycles inside a Rust module count like the others. With it,
-    // nothing when they are too dense to be told apart.
+    // nothing when they are too dense, or names too numerous, to be told apart.
     fn new(
         scan: &Scan,
         renames: &Map<&str, &str>,
         rules: &[Boundary],
         apart: bool,
     ) -> R<Option<Self>> {
+        if apart && too_many_names(scan) {
+            return Ok(None);
+        }
         let rename = |p: &str| renames.get(p).copied().unwrap_or(p).to_owned();
         let raw = &scan.graph;
         let groups = arch_visual::cyclic_components(raw)?;
@@ -548,6 +551,12 @@ fn possible_groups(
     groups.map(|(_, group)| group.clone()).collect()
 }
 
+/// Whether a scan could not follow all the names that its Rust modules pass on.
+fn too_many_names(scan: &Scan) -> bool {
+    let holders = scan.coverage.get("module_holders");
+    holders.is_some_and(J::is_null)
+}
+
 pub(super) fn compare(pair: &Pair) -> R<J> {
     let (a, b) = (&pair.base, &pair.head);
     let renames = pair
@@ -663,6 +672,9 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         .any(|s| s.graph["unresolved"]["truncated"] == true);
     if truncated {
         warnings.push("truncated import diagnostics");
+    }
+    if [a, b].into_iter().any(too_many_names) {
+        warnings.push("too many Rust names to follow");
     }
     if [left, right].iter().any(|s| {
         s["score"]["coverage_bp"] != 10000 || s["score"]["drift_high_bp"].as_i64().is_none()
@@ -991,4 +1003,78 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
             "without_effect":useless});
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cli::Args, compare::input::inputs};
+    use std::{fs, path::Path, process::Command};
+
+    fn commit(root: &Path) {
+        for args in [&["add", "-A"][..], &["commit", "-qm", "change"]] {
+            let mut git = Command::new("git");
+            git.current_dir(root).args(["-c", "user.name=tests"]);
+            git.args(["-c", "user.email=tests@example.invalid"]);
+            git.args(["-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"]);
+            git.args(args);
+            assert!(git.status().unwrap().success(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn too_many_names_leave_every_cycle_and_a_doubt() {
+        for folder in ["", "engine/"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let put = |file: &str, text: &str| {
+                let file = root.join(format!("{folder}{file}"));
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            };
+            let git = ["init", "--template=", "-q"];
+            let init = Command::new("git").current_dir(root).args(git).status();
+            assert!(init.unwrap().success());
+            put("Cargo.toml", "package.name = 'x'\n");
+            put("src/lib.rs", "mod a;\npub use a::run;\npub struct Own;\n");
+            put("src/a.rs", "pub fn run() {}\n");
+            commit(root);
+            put("src/a.rs", "pub fn run() { let _ = 1; }\n");
+            commit(root);
+            put("src/a.rs", "pub fn run(_: super::Own) {}\n");
+            commit(root);
+            let read = |base: &str, head: &str| {
+                let flags = [("--base", base), ("--head", head)].map(|(k, v)| (k.into(), v.into()));
+                let mut args = Args(flags.into());
+                let place = root.to_str().unwrap().to_owned();
+                args.0.insert("--root".into(), place);
+                inputs("diff", &args, None).unwrap()
+            };
+            let cycle = json!([[format!("{folder}src/a.rs"), format!("{folder}src/lib.rs")]]);
+            let doubt = json!("too many Rust names to follow");
+            for (base, head, known, cut, added) in [
+                ("HEAD~2", "HEAD~1", "clear", "indeterminate", &json!([])),
+                ("HEAD~1", "HEAD", "clear", "regression", &cycle),
+            ] {
+                let v = compare(&read(base, head)).unwrap();
+                assert_eq!(v["status"], known, "{folder} {head}");
+                assert_eq!(v["cycles"]["added"], json!([]));
+                let reasons = v["score"]["reasons"].as_array().unwrap();
+                assert!(!reasons.contains(&doubt));
+                // One side is enough, or an old cycle would look like a new one.
+                for side in 0..2 {
+                    let mut pair = read(base, head);
+                    let scan = [&mut pair.base, &mut pair.head].into_iter().nth(side);
+                    let coverage = &mut scan.unwrap().coverage;
+                    coverage["module_holders"] = J::Null;
+                    coverage["passed_names"] = J::Null;
+                    let v = compare(&pair).unwrap();
+                    assert_eq!(v["status"], cut, "{folder} {head} {side}");
+                    assert_eq!(v["cycles"]["added"], *added);
+                    let reasons = v["score"]["reasons"].as_array().unwrap();
+                    assert!(reasons.contains(&doubt));
+                }
+            }
+        }
+    }
 }

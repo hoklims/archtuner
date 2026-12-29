@@ -26,6 +26,8 @@ pub struct CaptureCache {
     parsed: Map<String, (String, Set<String>, Parsed)>,
     pub parsed_files: usize,
     pub reused_files: usize,
+    /// Another limit than the usual one, for the tests.
+    compared: Option<usize>,
 }
 
 #[derive(Default)]
@@ -307,7 +309,8 @@ impl CaptureCache {
             .iter()
             .map(|(f, (_, _, v))| (f.clone(), v))
             .collect();
-        graph::project(&facts, packages, inv.files)
+        let limit = self.compared.unwrap_or(graph::MAX_COMPARED);
+        graph::project(&facts, packages, inv.files, limit)
     }
 }
 

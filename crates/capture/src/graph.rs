@@ -7,6 +7,7 @@ use super::{
     syntax::{Access, Call, Kind, Method, Parsed, Parts, Reference, Symbol, Usage},
 };
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 type Facts<'a> = Map<String, &'a Parsed>;
@@ -500,26 +501,33 @@ impl Index {
 
     /// The names that `use module::*` can bring in without their definition being
     /// there, with that definition. A private import counts, as the modules inside see it.
-    fn passing(&self, module: &Parts, aliases: &Aliases) -> Map<String, Parts> {
+    fn passing(
+        &self,
+        facts: &Facts,
+        module: &Parts,
+        aliases: &Aliases,
+        left: &mut usize,
+    ) -> Option<Passing> {
         let mut found = Map::new();
         let mut seen = Set::from([module.clone()]);
         let mut open = vec![module.clone()];
+        // Names that are read, even when they are left out.
+        let read = Cell::new(0);
         while let Some(from) = open.pop().filter(|_| seen.len() <= MAX_PASSING) {
+            let inside = |key: &&Parts| {
+                read.set(read.get() + 1);
+                key.starts_with(&from)
+            };
             let direct = |key: &&Parts| key.len() == from.len() + 1;
             let imported = aliases.range(from.clone()..).map(|(key, _)| key);
             let given = self.given.range(from.clone()..).map(|(key, _)| key);
             let own = self.symbols.range(from.clone()..).map(|(key, _)| key);
-            let own = own.take_while(|key| key.starts_with(&from)).filter(direct);
+            let own = own.take_while(inside).filter(direct);
             let own = own.filter(|key| visible(self.symbols[*key].access, &from, module));
-            let keys = imported
-                .take_while(|key| key.starts_with(&from))
-                .filter(direct);
-            let keys = keys.chain(
-                given
-                    .take_while(|key| key.starts_with(&from))
-                    .filter(direct),
-            );
+            let keys = imported.take_while(inside).filter(direct);
+            let keys = keys.chain(given.take_while(inside).filter(direct));
             for key in keys.chain(own.filter(|_| from != *module)) {
+                spend(left, read.take())?;
                 let name = key[from.len()].clone();
                 // What the module defines or imports by name comes before its wildcards.
                 let first = joined(module, std::slice::from_ref(&name));
@@ -531,27 +539,46 @@ impl Index {
                     .entry(name)
                     .or_insert_with(|| self.definition(key, aliases));
             }
+            spend(left, read.take())?;
             for path in self.unnamed.get(&from).into_iter().flatten() {
+                spend(left, 1)?;
                 let path = self.definition(path, aliases);
                 // No word is written like this: only its members can show a use.
                 found.insert(format!("_ {}", path.join("::")), path);
             }
             for name in self.variants.get(&from).into_iter().flat_map(Map::keys) {
+                spend(left, 1)?;
                 found.entry(name.clone()).or_insert_with(|| from.clone());
             }
             for (_, to) in self.glob_sources.get(&from).into_iter().flatten() {
+                spend(left, 1)?;
                 let to = self.definition(to, aliases);
                 if seen.insert(to.clone()) {
                     open.push(to);
                 }
             }
         }
-        found
+        let mut traits = Map::<String, Vec<String>>::new();
+        for (name, path) in &found {
+            let members = self.owner(path).and_then(|owner| {
+                let local = path[self.files[owner].1.len()..].to_vec();
+                facts[owner].trait_members.get(&local)
+            });
+            for member in members.into_iter().flatten() {
+                spend(left, 1)?;
+                traits.entry(member.clone()).or_default().push(name.clone());
+            }
+        }
+        Some(Passing {
+            names: found,
+            traits,
+        })
     }
 
     /// The other files that define what a file takes through a module above its own,
     /// and whether it is certain. A wildcard leaves a doubt on every word that it could
-    /// explain, as nothing here checks types, macros or patterns.
+    /// explain, as nothing here checks types, macros or patterns. Nothing is known once
+    /// too much work was done.
     fn passed_on(
         &self,
         facts: &Facts,
@@ -559,53 +586,53 @@ impl Index {
         r: &Reference,
         symbol: &Parts,
         aliases: &Aliases,
-        passing: &mut Map<Parts, Map<String, Parts>>,
-    ) -> Vec<(&String, bool)> {
+        followed: &mut Followed,
+    ) -> Option<Vec<(&String, bool)>> {
         let base = &self.files[file].1;
         let mut found = vec![(self.definition(symbol, aliases), true)];
         if r.is_glob() {
             let parsed = facts[file];
             let scope = joined(base, &r.scope);
-            let names = passing
-                .entry(symbol.clone())
-                .or_insert_with(|| self.passing(symbol, aliases));
-            for (name, path) in names {
+            if !followed.modules.contains_key(symbol) {
+                let passing = self.passing(facts, symbol, aliases, &mut followed.left)?;
+                followed.modules.insert(symbol.clone(), passing);
+            }
+            let Followed { modules, left } = followed;
+            let passing = &modules[symbol];
+            spend(left, parsed.written.len())?;
+            // What the wildcard gives for a name, unless the file has its own.
+            let given = |name: &String| {
+                let path = passing.names.get(name)?;
                 let name = std::slice::from_ref(name);
                 let local = joined(&scope, name);
-                let kind = self.symbols.get(&joined(symbol, name)).map(|s| s.kind);
-                // A name of the file comes before the wildcard.
+                let kind = self.kind(&joined(symbol, name));
                 let own = self.own_kind(&local, aliases);
                 let hidden = own.is_some() || self.explicit.contains(&local);
-                let apart = apart(own, kind);
                 // Inside a function, a wildcard comes before the names of the file.
-                if r.block == 0 && hidden && !apart {
-                    continue;
+                if r.block == 0 && hidden && !apart(own, kind) {
+                    return None;
                 }
                 let used = parsed.uses.get(&joined(&r.scope, name));
                 let sure = r.block == 0
                     && !hidden
                     && kind.is_some_and(|k| used.is_some_and(|u| u.iter().any(|&u| k.matches(u))));
+                Some((path.clone(), sure))
+            };
+            for word in &parsed.written {
+                let member = word.strip_prefix('.');
+                found.extend(member.is_none().then(|| given(word)).flatten());
                 // A trait works without its name.
-                let members = self.owner(path).and_then(|owner| {
-                    let local = path[self.files[owner].1.len()..].to_vec();
-                    facts[owner].trait_members.get(&local)
-                });
-                let called = |member: &String| {
-                    parsed.written.contains(member)
-                        || parsed.written.contains(&format!(".{member}"))
-                };
-                if sure
-                    || parsed.written.contains(&name[0])
-                    || members.is_some_and(|members| members.iter().any(called))
-                {
-                    found.push((path.clone(), sure));
+                let traits = passing.traits.get(member.unwrap_or(word));
+                for name in traits.into_iter().flatten() {
+                    spend(left, 1)?;
+                    found.extend(given(name).map(|(path, _)| (path, false)));
                 }
             }
         }
         let files = found
             .iter()
             .filter_map(|(path, sure)| Some((self.owner(path)?, *sure)));
-        files.collect()
+        Some(files.collect())
     }
 
     fn proves_glob(
@@ -1012,6 +1039,29 @@ const MAX_FOLLOWED: usize = 64;
 
 /// Modules whose wildcards are followed to know the names that one passes on.
 const MAX_PASSING: usize = 1024;
+
+/// Words and names compared to know what the modules of a project pass on, a few
+/// seconds of work.
+pub(super) const MAX_COMPARED: usize = 20_000_000;
+
+/// Count some work, and give nothing when too much was done.
+fn spend(left: &mut usize, steps: usize) -> Option<()> {
+    *left = left.saturating_sub(steps);
+    (*left > 0).then_some(())
+}
+
+/// What the wildcards of others can take from a module without its definition there.
+struct Passing {
+    /// Each name, with the path of its definition.
+    names: Map<String, Parts>,
+    /// Names of the traits, by member.
+    traits: Map<String, Vec<String>>,
+}
+
+struct Followed {
+    modules: Map<Parts, Passing>,
+    left: usize,
+}
 
 /// Whether two names can live side by side: a function, and a type or a module.
 fn apart(a: Option<Kind>, b: Option<Kind>) -> bool {
@@ -3554,6 +3604,7 @@ pub(super) fn project(
     facts: &Facts,
     packages: &Map<String, Package>,
     files: Map<String, String>,
+    limit: usize,
 ) -> Result<Value, String> {
     let mut index = Index::default();
     let mut profiles = vec![];
@@ -3593,7 +3644,10 @@ pub(super) fn project(
         }
     }
     let mut passed = Map::<&String, Map<&String, (usize, &str, bool)>>::new();
-    let mut passing = Map::new();
+    let mut followed = Followed {
+        modules: Map::new(),
+        left: limit,
+    };
     let mut edges: Map<(String, String), Edge> = Map::new();
     // The exported module graph deliberately samples five lines per edge.
     // Keep complete relocation facts separately for source-backed planning.
@@ -3730,10 +3784,11 @@ pub(super) fn project(
                             continue;
                         }
                         // Through a module above this file, which can only pass a name on.
-                        if base.len() > 1 && base.starts_with(&index.files[target].1) {
+                        let above = base.len() > 1 && base.starts_with(&index.files[target].1);
+                        if above && followed.left > 0 {
                             let names =
-                                index.passed_on(facts, file, r, &symbol, &aliases, &mut passing);
-                            for (definition, sure) in names {
+                                index.passed_on(facts, file, r, &symbol, &aliases, &mut followed);
+                            for (definition, sure) in names.into_iter().flatten() {
                                 if definition == file || definition == target {
                                     continue;
                                 }
@@ -4025,6 +4080,9 @@ pub(super) fn project(
         (file, names.into_iter().map(name).collect::<Map<_, _>>())
     });
     let passed_names: Map<_, _> = passed_names.collect();
+    // Without all of these names, nothing tells which cycles stay inside a module.
+    let known = followed.left > 0;
+    let (holders, passed_names) = (known.then_some(holders), known.then_some(passed_names));
     let revision = digest(serde_json::to_vec(&files).map_err(|_| "Empreintes invalides")?);
     Ok(json!({
         "graph":{

@@ -236,7 +236,8 @@ function reviewSummary(r){
     'different policies':'politiques différentes','different forecasts':'prévisions différentes','different catalogs':'catalogues différents',
     'different capture profiles':'profils différents','different readings of Rust':'lectures différentes de Rust','different analyzer builds':'versions du moteur différentes',
     'new unresolved qualified paths':'nouveaux chemins non résolus',
-    'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués'};
+    'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués',
+    'too many Rust names to follow':'trop de noms Rust à suivre'};
   add(panel,'p',r.score.comparable?'Dérive · '+drift(r.base)+' → '+drift(r.head):
     'Dérive non comparée · '+r.score.reasons.map(x=>reasons[x]||x).join(', ')+'.');
   const rule=d=>d.rule.replace(' must not use ',' ne doit pas utiliser ');

@@ -99,6 +99,8 @@ pub(super) struct Rust {
     pub calls: Map<String, u64>,
     /// Whether every import is known, outside the files that are left out.
     pub complete: bool,
+    /// Whether there were too many names to know which ones are taken like this.
+    pub cut: bool,
 }
 
 impl Rust {
@@ -153,6 +155,7 @@ impl Rust {
             rust.unresolved.push(item);
         }
         let holders = &projects.report["coverage"]["module_holders"];
+        rust.cut = !projects.report.is_null() && holders.is_null();
         for file in rust.modules.keys() {
             let mut holder = holders[file].as_str();
             // One that is excluded gives way to the one above.

@@ -1000,8 +1000,9 @@ fn report(
     });
     if !projects.roots.is_empty() || !projects.unread.is_empty() {
         report["coverage"]["rust"] = projects.coverage(&rust);
-        report["coverage"]["module_holders"] = json!(rust.holders);
-        report["coverage"]["passed_names"] = json!(rust.passed);
+        let known = !rust.cut;
+        report["coverage"]["module_holders"] = json!(known.then_some(rust.holders));
+        report["coverage"]["passed_names"] = json!(known.then_some(rust.passed));
     }
     if !described.is_empty() {
         report["declarations"] = json!({"modules":described,"unsettled":unsettled});

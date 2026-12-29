@@ -117,6 +117,47 @@ mod tests {
     }
 
     #[test]
+    fn names_that_modules_pass_on_are_followed_up_to_a_limit() {
+        let name = format!("arch-nested-names-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("one/src")).unwrap();
+        let put = |file: &str, text: String| fs::write(root.join("one").join(file), text).unwrap();
+        put("Cargo.toml", "package.name = 'x'\n".to_owned());
+        let names: String = (0..2000).map(|i| format!("pub struct T{i};\n")).collect();
+        put("src/names.rs", names);
+        let modules: String = (0..100).map(|i| format!("mod m{i};\n")).collect();
+        put(
+            "src/lib.rs",
+            format!("mod names;\n{modules}pub use names::*;\n"),
+        );
+        for i in 0..100 {
+            let text = format!("use super::*;\npub struct M(T{i});\n");
+            put(&format!("src/m{i}.rs"), text);
+        }
+        let read = |compared| {
+            let mut cache = CaptureCache {
+                compared,
+                ..CaptureCache::default()
+            };
+            cache.capture(&root).unwrap()
+        };
+        let whole = read(None);
+        let passed = whole["coverage"]["passed_names"].as_object().unwrap();
+        assert_eq!(passed.len(), 100);
+        assert_eq!(passed["one/src/m7.rs"]["one/src/names.rs"]["sure"], true);
+        // The 2000 names are not read again for each of the 100 files.
+        assert_eq!(read(Some(20_000)), whole);
+        let mut cut = read(Some(1000));
+        for key in ["module_holders", "passed_names"] {
+            assert!(cut["coverage"][key].is_null(), "{key}");
+            cut["coverage"][key] = whole["coverage"][key].clone();
+        }
+        // Nothing else is lost.
+        assert_eq!(cut, whole);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn an_excluded_folder_that_is_too_large_is_cut_short() {
         let name = format!("arch-nested-cut-{}", std::process::id());
         let root = std::env::temp_dir().join(name);
