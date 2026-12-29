@@ -261,9 +261,9 @@ fn doubts(pair: &Pair, before: &View, after: &View) -> Vec<J> {
     }
     let folders = [&pair.base, &pair.head].map(|scan| cargo_folders(&scan.coverage));
     let [old_rust, rust] = [&pair.base, &pair.head].map(|scan| &scan.coverage["rust"]);
-    // Every import of the Rust projects leads to a known place.
-    let whole = rust["imports_complete"] == true
-        && (old_rust["imports_complete"] == true || folders[0].is_empty());
+    // Every import of the Rust projects leads to a known place, so that no new cycle is
+    // hidden, whatever the base could not resolve.
+    let whole = rust["imports_complete"] == true;
     let cargo = |path: &str| folders.iter().any(|list| read_with_cargo(list, path));
     for (status, _, path) in &pair.files {
         if cargo(path) && whole {

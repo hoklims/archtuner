@@ -3791,13 +3791,13 @@ pub(super) fn project(
                 .unwrap_or_default(),
         );
     }
-    // The nearest file that holds the module of each file, such as `a.rs` for `a/b.rs`.
+    // The file that holds the module of each file, such as `a.rs` for `a/b.rs`.
     let holders: Map<_, _> = index
         .files
         .iter()
         .filter_map(|(file, (_, scope))| {
-            let mut above = (1..scope.len()).rev().map(|n| &index.owners[&scope[..n]]);
-            Some((file, above.find(|owner| *owner != file)?))
+            let (_, above) = scope.split_last()?;
+            Some((file, index.owners.get(above)?))
         })
         .collect();
     let excluded: Vec<_> = facts.keys().filter(|s| !mapping.contains_key(*s)).collect();

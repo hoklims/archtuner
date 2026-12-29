@@ -155,6 +155,16 @@ fn projects_side_by_side_can_use_each_other() {
 }
 
 #[test]
+fn a_workspace_is_one_project() {
+    let tree = mixed("engine/crates/core", &RUST);
+    tree.put("engine/Cargo.toml", "[workspace]\nmembers=['crates/*']\n");
+    let v = tree.read();
+    assert_eq!(v["coverage"]["rust"]["roots"], json!(["engine"]));
+    assert_eq!(v["coverage"]["rust"]["modules"], 3);
+    assert_eq!(v["coverage"]["rust"]["unread"], json!([]));
+}
+
+#[test]
 fn excluded_rust_leaves_no_trace() {
     let tree = mixed("engine", &RUST);
     let v = tree.without(&["engine/src/b.rs"]);
@@ -258,6 +268,11 @@ fn unresolved_rust_is_all_listed_without_its_text() {
     let many: String = (0..1200)
         .map(|i| format!("use crate::a::Missing{i};\n"))
         .collect();
+    // A call without a known target is only counted.
+    tree.put(
+        "engine/src/a.rs",
+        "pub struct A;\npub fn run(x: &dyn std::fmt::Debug) { x.mystery() }\n",
+    );
     tree.put(
         "engine/src/b.rs",
         &(many + "use crate::nowhere::*;\npub struct B;\n"),
@@ -272,6 +287,8 @@ fn unresolved_rust_is_all_listed_without_its_text() {
     assert_eq!(wild.len(), 1);
     assert_eq!(wild[0]["line"], 1201);
     assert!(!v.to_string().contains("Missing7"));
+    assert_eq!(v["coverage"]["rust"]["unresolved_method_calls"], 1);
+    assert!(!v.to_string().contains("mystery"));
 }
 
 #[test]

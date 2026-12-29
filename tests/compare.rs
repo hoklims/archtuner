@@ -2801,6 +2801,37 @@ fn a_part_that_joins_its_holder_does_not_make_an_older_cycle_grow() {
 }
 
 #[test]
+fn a_new_link_inside_a_module_leaves_the_cycle_of_its_files_as_it_was() {
+    let mut base = MIXED.to_vec();
+    base[4].1 =
+        "pub mod one;\npub mod two;\npub struct A;\npub fn f(_: crate::b::B) { one::go() }\n";
+    base[5].1 = "pub struct B;\npub fn g() { crate::a::two::go() }\n";
+    base.extend([
+        (
+            "engine/src/a/one.rs",
+            "pub fn go() { crate::a::two::go() }\n",
+        ),
+        (
+            "engine/src/a/two.rs",
+            "pub fn go() { let _ = crate::a::A; }\n",
+        ),
+    ]);
+    // `one` is already in the cycle through `b`, and now also uses the module above.
+    let head = "use super::A;\npub fn go() { crate::a::two::go(); let _ = A; }\n";
+    let all = json!([[
+        "engine/src/a.rs",
+        "engine/src/a/one.rs",
+        "engine/src/a/two.rs",
+        "engine/src/b.rs"
+    ]]);
+    for v in verdict(&base, &[("engine/src/a/one.rs", head)], "clear", &[]) {
+        assert_eq!(v["edges"]["added"].as_array().unwrap().len(), 1);
+        assert_eq!(v["cycles"]["unchanged"], all);
+        assert_eq!(v["cycles"]["changed"], json!([]));
+    }
+}
+
+#[test]
 fn a_change_of_reading_does_not_make_old_rust_cycles_new() {
     let mut base = MIXED.to_vec();
     base[2].1 = "[package\n";
@@ -2826,6 +2857,8 @@ fn rust_that_is_not_all_resolved_keeps_the_verdict_open_only_when_it_changes() {
         assert_eq!(v["doubts"][0]["detail"], "unresolved_rust_imports");
     }
     verdict(&base, &[("web/a.ts", "import './b';\n")], "clear", &[]);
+    // Once all of it is resolved, nothing is hidden.
+    verdict(&base, &[("engine/src/a.rs", LEAF)], "clear", &[]);
     // A manifest can decide where an import leads, but not by its version.
     let version = ENGINE.replace("1.0.0", "2.0.0");
     verdict(&base, &[("engine/Cargo.toml", &version)], "clear", &[]);

@@ -19,7 +19,8 @@ pub(super) fn inner(
         std::iter::successors(holders.get(file), next).take(holders.len())
     };
     let mut next = Map::<&str, Vec<&str>>::new();
-    // The links to test, by the module that they reach, from the top down.
+    // The links to test, by the module that they reach. Those outside the loops are
+    // only left aside to save time.
     let mut upward = Map::<(usize, &str), Vec<&str>>::new();
     for (from, to) in links {
         if group(from).is_none() || group(from) != group(to) {
@@ -31,37 +32,29 @@ pub(super) fn inner(
             upward.entry((depth, to)).or_default().push(from);
         }
     }
+    // Once a link is left out, nothing goes through it anymore. From the top down, it
+    // can then free those below, and never the reverse.
     let mut found = Set::new();
-    loop {
-        let known = found.len();
-        for (&(_, top), users) in &mut upward {
-            // Follow the uses of `top` without coming back to it, and note which files
-            // are reached through one that it does not hold.
-            let mut reached = Set::from([(top, false)]);
-            let mut queue = VecDeque::from([(top, false)]);
-            while let Some((file, left)) = queue.pop_front() {
-                for &to in next.get(file).into_iter().flatten() {
-                    if to == top || found.contains(&(file, to)) {
-                        continue;
-                    }
-                    let step = (to, left || !above(to).any(|file| file == top));
-                    if reached.insert(step) {
-                        queue.push_back(step);
-                    }
+    for ((_, top), users) in upward {
+        // Follow the uses of `top` without coming back to it, and note which files are
+        // reached through one that it does not hold.
+        let mut reached = Set::from([(top, false)]);
+        let mut queue = VecDeque::from([(top, false)]);
+        while let Some((file, left)) = queue.pop_front() {
+            for &to in next.get(file).into_iter().flatten() {
+                if to == top || found.contains(&(file, to)) {
+                    continue;
+                }
+                let step = (to, left || !above(to).any(|file| file == top));
+                if reached.insert(step) {
+                    queue.push_back(step);
                 }
             }
-            users.retain(|user| {
-                let outside = reached.contains(&(*user, true));
-                if !outside {
-                    found.insert((*user, top));
-                }
-                outside
-            });
         }
-        // Fewer links can leave fewer ways out for the others.
-        if found.len() == known {
-            break;
-        }
+        let inside = users
+            .iter()
+            .filter(|user| !reached.contains(&(**user, true)));
+        found.extend(inside.map(|user| (*user, top)));
     }
     let owned = |(from, to): (&str, &str)| (from.to_owned(), to.to_owned());
     found.into_iter().map(owned).collect()

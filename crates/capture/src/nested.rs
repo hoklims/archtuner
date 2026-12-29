@@ -25,20 +25,11 @@ fn roots(files: &Map<String, String>) -> Vec<String> {
     highest
 }
 
-/// A project that cannot be read this way does not prevent a report.
-pub(crate) fn read(
-    cache: &mut CaptureCache,
-    root: &Path,
-    portable: &portable::Inventory,
-    target_os: Option<&str>,
-) -> Projects {
+/// The files of these folders, read one by one with what is left of `room`.
+fn gather(root: &Path, folders: Vec<String>, mut room: Room) -> (Inventory, Projects) {
     let mut found = Projects::default();
     let mut all = Inventory::default();
-    let mut room = Room {
-        files: portable::MAX_FILES,
-        bytes: portable::MAX_INPUT,
-    };
-    for folder in roots(&portable.files) {
+    for folder in folders {
         let mut own = Inventory {
             room: Some(room),
             ..Inventory::default()
@@ -57,9 +48,21 @@ pub(crate) fn read(
             Err(why) => found.unread.push((folder, why)),
         }
     }
-    if found.roots.is_empty() {
-        return found;
-    }
+    (all, found)
+}
+
+/// A project that cannot be read this way does not prevent a report.
+pub(crate) fn read(
+    cache: &mut CaptureCache,
+    root: &Path,
+    portable: &portable::Inventory,
+    target_os: Option<&str>,
+) -> Projects {
+    let room = Room {
+        files: portable::MAX_FILES,
+        bytes: portable::MAX_INPUT,
+    };
+    let (all, mut found) = gather(root, roots(&portable.files), room);
     // Together, as one project can use the package of another.
     let report = cargo::packages(&all.manifests, &all.files).and_then(|packages| {
         found.manifests = digest(format!("{packages:?}"));
@@ -86,25 +89,31 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn a_folder_stops_at_the_limits_that_are_left() {
+    fn projects_share_the_limits() {
         let name = format!("arch-nested-room-{}", std::process::id());
         let root = std::env::temp_dir().join(name);
-        fs::create_dir_all(root.join("engine")).unwrap();
-        for name in ["Cargo.toml", "a.rs", "b.rs"] {
-            fs::write(root.join("engine").join(name), "# 10 bytes").unwrap();
+        const MANIFEST: &str = "package.name = 'x'\n";
+        for folder in ["one", "two"] {
+            fs::create_dir_all(root.join(folder).join("src")).unwrap();
+            fs::write(root.join(folder).join("Cargo.toml"), MANIFEST).unwrap();
+            fs::write(root.join(folder).join("src/lib.rs"), "// 10 bytes").unwrap();
         }
-        let left = |files, bytes| {
-            let mut own = Inventory {
-                room: Some(Room { files, bytes }),
-                ..Inventory::default()
-            };
-            let read = own.walk(&root, &root.join("engine"));
-            read.map(|()| own.room.map(|room| (room.files, room.bytes)))
+        let size = (MANIFEST.len() + 11) as u64;
+        let read = |files, bytes| {
+            let folders = vec!["one".to_owned(), "two".to_owned()];
+            let (all, found) = gather(&root, folders, Room { files, bytes });
+            assert_eq!(all.files.len(), 2 * found.roots.len());
+            let unread = found.unread.into_iter().map(|(folder, why)| {
+                assert_eq!(why, Room::FULL);
+                folder
+            });
+            (found.roots.join(" "), unread.collect::<Vec<_>>().join(" "))
         };
-        assert_eq!(left(4, 35), Ok(Some((1, 5))));
-        assert_eq!(left(3, 30), Ok(Some((0, 0))));
-        assert_eq!(left(2, 30), Err(Room::FULL.to_owned()));
-        assert_eq!(left(3, 29), Err(Room::FULL.to_owned()));
+        let answer = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(read(4, 2 * size), answer("one two", ""));
+        assert_eq!(read(3, 2 * size), answer("one", "two"));
+        assert_eq!(read(4, 2 * size - 1), answer("one", "two"));
+        assert_eq!(read(4, size - 1), answer("", "one two"));
         fs::remove_dir_all(&root).unwrap();
     }
 }

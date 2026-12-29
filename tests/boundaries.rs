@@ -580,20 +580,26 @@ fn a_rust_project_in_a_folder_has_the_same_rules() {
         ("core/src/lib.rs", "pub mod data;\npub mod ui;\n"),
         (
             "core/src/ui.rs",
-            "use crate::data::lost;\npub fn page() {}\n",
+            "use crate::data::lost;\npub fn page() { crate::data::gone() }\n",
         ),
         ("core/src/data.rs", "pub fn read() {}\n"),
     ];
     let dir = repo_with(&[("core/src/ui.rs", "core/src/data.rs")], &files);
     let root = dir.path();
-    // The name that is missing could lead anywhere.
+    // The names that are missing could lead anywhere.
     let scan = json_of(root, &["scan", ".", "--json"]);
+    // Only one of them is an import.
+    assert_eq!(scan["import_issues"].as_array().unwrap().len(), 1);
     assert_eq!(
         scan["forbidden_links"]["unresolved"],
-        json!({"count":1,"items":[{"file":"core/src/ui.rs","line":1}]})
+        json!({"count":2,"items":[
+            {"file":"core/src/ui.rs","line":1},
+            {"file":"core/src/ui.rs","line":2}
+        ]})
     );
     // A path that only the Rust profile follows.
-    let direct = "use crate::data::lost;\npub fn page() { crate::data::read() }\n";
+    let direct =
+        "use crate::data::lost;\npub fn page() { crate::data::gone(); crate::data::read() }\n";
     let v = change(root, &[("core/src/ui.rs", direct)]);
     assert_eq!(v["status"], "regression");
     assert_eq!(added(&v), ["core/src/ui.rs:2 → core/src/data.rs"]);
