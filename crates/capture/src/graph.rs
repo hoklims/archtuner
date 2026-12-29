@@ -43,6 +43,8 @@ struct Index {
     macros: Map<Parts, Option<String>>,
     /// Path behind each name that a wildcard gives to a module, functions included.
     given: Map<Parts, Parts>,
+    /// What each module imports with `as _`, such as a trait for its methods.
+    unnamed: Map<Parts, Vec<Parts>>,
     variants: Map<Parts, Map<String, bool>>,
     no_std: Set<String>,
     no_prelude: Set<Parts>,
@@ -439,6 +441,28 @@ impl Index {
                 .is_some_and(|v| v.contains_key(&tail[0]))
     }
 
+    fn follow_unnamed(
+        &mut self,
+        facts: &Facts,
+        packages: &Map<String, Package>,
+        aliases: &Aliases,
+    ) {
+        let mut found = Vec::new();
+        for (file, (package, base)) in &self.files {
+            for r in &facts[file].refs {
+                if r.block == 0 && r.kind == "import" && r.alias.as_deref() == Some("_") {
+                    let path = self.resolve(base, r, &packages[package], packages, aliases);
+                    if let Ok(Some((_, path))) = path {
+                        found.push((joined(base, &r.scope), path));
+                    }
+                }
+            }
+        }
+        for (module, path) in found {
+            self.unnamed.entry(module).or_default().push(path);
+        }
+    }
+
     /// Where a name is defined, behind the modules that only pass it on.
     fn definition(&self, name: &Parts, aliases: &Aliases) -> Parts {
         let mut path = name.clone();
@@ -490,6 +514,11 @@ impl Index {
                     .entry(name)
                     .or_insert_with(|| self.definition(key, aliases));
             }
+            for path in self.unnamed.get(&from).into_iter().flatten() {
+                let path = self.definition(path, aliases);
+                // No word is written like this: only its members can show a use.
+                found.insert(format!("_ {}", path.join("::")), path);
+            }
             for name in self.variants.get(&from).into_iter().flat_map(Map::keys) {
                 found.entry(name.clone()).or_insert_with(|| from.clone());
             }
@@ -524,36 +553,40 @@ impl Index {
                 .entry(symbol.clone())
                 .or_insert_with(|| self.passing(symbol, aliases));
             for (name, path) in names {
-                let local = joined(&scope, std::slice::from_ref(name));
-                let own = self.symbols.contains_key(&local)
-                    && !aliases.contains_key(&local)
-                    && !self.given.contains_key(&local);
+                let name = std::slice::from_ref(name);
+                let local = joined(&scope, name);
+                let kind = self.symbols.get(&joined(symbol, name)).map(|s| s.kind);
+                // A name of the file comes before the wildcard, unless one is a function
+                // and the other a type or a module.
+                let own = self.symbols.get(&local).map(|s| s.kind);
+                let own = own.filter(|_| {
+                    !self.given.contains_key(&local)
+                        && (self.explicit.contains(&local) || !aliases.contains_key(&local))
+                });
+                let value = |kind| matches!(kind, Some(Kind::Value));
+                let place = |kind| matches!(kind, Some(Kind::Type | Kind::Module));
+                let apart = value(own) && place(kind) || place(own) && value(kind);
+                let hidden = own.is_some() || self.explicit.contains(&local);
                 // Inside a function, a wildcard comes before the names of the file.
-                if r.block == 0 && (own || self.explicit.contains(&local)) {
+                if r.block == 0 && hidden && !apart {
                     continue;
                 }
-                let used = parsed
-                    .uses
-                    .get(&joined(&r.scope, std::slice::from_ref(name)));
-                let kind = self
-                    .symbols
-                    .get(&joined(symbol, std::slice::from_ref(name)));
+                let used = parsed.uses.get(&joined(&r.scope, name));
                 let sure = r.block == 0
-                    && kind.is_some_and(|s| {
-                        used.is_some_and(|u| u.iter().any(|&u| s.kind.matches(u)))
-                    });
+                    && !hidden
+                    && kind.is_some_and(|k| used.is_some_and(|u| u.iter().any(|&u| k.matches(u))));
                 // A trait works without its name.
-                let methods = self.owner(path).and_then(|owner| {
+                let members = self.owner(path).and_then(|owner| {
                     let local = path[self.files[owner].1.len()..].to_vec();
-                    facts[owner].traits.get(&(local, 0))
+                    facts[owner].trait_members.get(&local)
                 });
-                let called = |method: &String| {
-                    parsed.written.contains(method)
-                        || parsed.written.contains(&format!(".{method}"))
+                let called = |member: &String| {
+                    parsed.written.contains(member)
+                        || parsed.written.contains(&format!(".{member}"))
                 };
                 if sure
-                    || parsed.written.contains(name)
-                    || methods.is_some_and(|methods| methods.iter().any(called))
+                    || parsed.written.contains(&name[0])
+                    || members.is_some_and(|members| members.iter().any(called))
                 {
                     found.push((path.clone(), sure));
                 }
@@ -3550,6 +3583,7 @@ pub(super) fn project(
     let mut local_paths = Map::<(String, String), Set<String>>::new();
     let mut opaque = Set::new();
     let (aliases, mut glob_errors) = index.bind_imports(facts, packages);
+    index.follow_unnamed(facts, packages, &aliases);
     index.follow_macros(facts, &aliases);
     index.follow_wildcards(facts, &aliases);
     let mut unknown_bindings = Map::<String, Set<String>>::new();

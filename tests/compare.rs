@@ -3030,102 +3030,170 @@ fn a_name_that_a_module_passes_on_is_a_use_of_its_file() {
     verdict(&base, &[("engine/src/svc/users.rs", user)], "clear", &[]);
 }
 
-/// `a` starts to use `b` through the crate, which passes its names on. `b` uses `a`.
+/// What `a` adds to take a name of `b` through the crate, which passes it on. A star
+/// stands for a wildcard that another name already explains.
+const CERTAIN: [&str; 6] = [
+    "pub fn f() { crate::run(); }",
+    "pub fn f() -> u8 { crate::N + crate::S }",
+    "use crate::run;\npub fn f() { run(); }",
+    "use super::*;\npub fn f() { run(); }",
+    "use super::*;\npub fn f(_: B) {}",
+    "*pub fn f(w: [W; 0]) { for W(_) in w {} }",
+];
+const POSSIBLE: [&str; 19] = [
+    "*impl Go for A {}",
+    "*pub fn f() { println!(\"{}\", run()) }",
+    "*pub fn f() { println!(\"{}\", super::run()) }",
+    "*pub fn f() { println!(\"{}\", crate::run()) }",
+    "*pub fn f() { println!(\"{N}\") }",
+    "*pub fn f(x: u8) { println!(\"{x:N$}\") }",
+    "*pub fn f() { println!(\"{:?}\", 0 as *const B) }",
+    "*pub fn f() { println!(\"{:?}\", None::<&'static B>) }",
+    "*pub fn f(x: u8) { if let N = x {} }",
+    "*pub fn f() { let _ = |k| match k { One => (), _ => () }; }",
+    "*pub fn f() { 1u8.go() }",
+    "*pub fn f() { 1u8.hush() }",
+    "*pub fn f() { <u8>::make() }",
+    "*pub fn f() -> u8 { u8::LIMIT }",
+    "*pub mod run {}\npub fn f() { run(); }",
+    // It is a parameter, but nothing here tells.
+    "*pub fn f(run: u8) -> u8 { run }",
+    "pub fn f() { use super::*; run(); }",
+    "pub fn f() { use super::*; let _: Option<B> = None; }",
+    "pub fn f() { use super::*; 1u8.go() }",
+];
+const NOTHING: [&str; 7] = [
+    "*",
+    "*struct B;\npub fn f() { let _ = B; }",
+    "*use std::fmt::Debug as B;\npub fn f(_: &dyn B) {}",
+    "*pub fn f(x: Own) { x.run() }",
+    "*pub fn f() { other::run() }\nmod other { pub fn run() {} }",
+    "*/// Like `run` and `B`.\npub fn f() {}",
+    "*#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { run(); }\n}",
+];
+
 #[test]
 fn every_way_to_take_a_name_that_is_passed_on_is_seen() {
-    let b = "use crate::a::A;\npub struct B;\npub struct W(pub u8);\npub enum K { One, Two }\npub trait Go { fn go(&self) {} }\nimpl Go for u8 {}\npub const N: u8 = 1;\npub static S: u8 = 1;\npub fn run() -> u8 { 1 }\npub fn ua(_: A) {}\n";
-    let named = "pub use b::{B, Go, K, N, S, W, run};\npub use b::K::One;\n";
-    let star = "pub use b::*;\n";
-    // What the change adds to `a`, after a wildcard that another name explains or not.
-    let certain = "regression";
-    let possible = "indeterminate";
-    let cases = [
-        ("pub fn f() { crate::run(); }", certain),
-        ("pub fn f() -> u8 { crate::N + crate::S }", certain),
-        ("use crate::run;\npub fn f() { run(); }", certain),
-        ("use super::*;\npub fn f() { run(); }", certain),
-        ("use super::*;\npub fn f(_: B) {}", certain),
-        (
-            "use super::*;\npub fn f(_: Own) {}\nimpl Go for A {}",
-            possible,
-        ),
-        (
-            "use super::*;\npub fn f(_: Own) { println!(\"{}\", run()) }",
-            possible,
-        ),
-        (
-            "use super::*;\npub fn f(_: Own) { println!(\"{N}\") }",
-            possible,
-        ),
-        (
-            "use super::*;\npub fn f(_: Own, x: u8) { if let N = x {} }",
-            possible,
-        ),
-        (
-            "use super::*;\npub fn f(_: Own, w: [W; 0]) { for W(_) in w {} }",
-            certain,
-        ),
-        ("use super::*;\npub fn f(_: Own) { 1u8.go() }", possible),
-        ("pub fn f() { use super::*; run(); }", possible),
-        (
-            "pub fn f() { use super::*; let _: Option<B> = None; }",
-            possible,
-        ),
-        // Names that only look like those of the crate.
-        (
-            "use super::*;\nstruct B;\npub fn f(_: Own) { let _ = B; }",
-            "clear",
-        ),
-        ("use super::*;\npub fn f(x: Own) { x.run() }", "clear"),
-        (
-            "use super::*;\npub fn f(_: Own) { other::run() }\nmod other { pub fn run() {} }",
-            "clear",
-        ),
-        (
-            "use super::*;\n/// Like `run` and `B`.\npub fn f(_: Own) {}",
-            "clear",
-        ),
-        (
-            "use super::*;\npub fn f(_: Own) {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { run(); }\n}",
-            "clear",
-        ),
-    ];
+    let b = "use crate::a::A;\npub struct B;\npub struct W(pub u8);\npub enum K { One, Two }\npub trait Go { fn go(&self) {} }\nimpl Go for u8 {}\npub trait Quiet { fn hush(&self) {} }\nimpl Quiet for u8 {}\npub trait Make { const LIMIT: u8 = 1; fn make() {} }\nimpl Make for u8 {}\npub const N: u8 = 1;\npub static S: u8 = 1;\npub fn run() -> u8 { 1 }\npub fn ua(_: A) {}\n";
+    let named =
+        "pub use b::{B, Go, K, Make, N, S, W, run};\npub use b::K::One;\npub use b::Quiet as _;\n";
+    let star = "pub use b::*;\npub use b::K::*;\n";
+    let cases = CERTAIN.iter().map(|a| (a, "regression"));
+    let cases = cases.chain(POSSIBLE.iter().map(|a| (a, "indeterminate")));
+    let cases: Vec<_> = cases.chain(NOTHING.iter().map(|a| (a, "clear"))).collect();
     for names in [named, star] {
-        let lib = format!(
-            "pub mod a;\npub mod b;\n{names}pub struct Own;\nimpl Own {{ fn run(&self) {{}} }}\n"
-        );
+        let own = "pub struct Own;\nimpl Own { fn run(&self) {} }\n";
+        let lib = format!("pub mod a;\npub mod b;\n{names}{own}");
         let mut base = MIXED.to_vec();
         base[3].1 = &lib;
         base[5].1 = b;
-        let scan = |a: Option<&str>| {
-            let dir = tempdir().unwrap();
-            for (path, text) in &base {
-                let path = dir.path().join(path);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, text).unwrap();
-            }
-            if let Some(a) = a {
-                let a = format!("pub struct A;\n{a}\n");
-                fs::write(dir.path().join("engine/src/a.rs"), a).unwrap();
-            }
-            let out = dir.path().join("out");
-            export(dir.path(), &out);
-            (dir, out)
-        };
-        let (_before, before) = scan(None);
-        for (a, expected) in cases {
-            let (_after, after) = scan(Some(a));
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for (path, text) in &base {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let scans = tempdir().unwrap();
+        let before = scans.path().join("before");
+        export(root, &before);
+        for (i, (a, expected)) in cases.iter().enumerate() {
+            let a = a.replacen(
+                '*',
+                "use super::*;\npub fn own(_: Own) {}\n",
+                usize::from(a.starts_with('*')),
+            );
+            fs::write(
+                root.join("engine/src/a.rs"),
+                format!("pub struct A;\n{a}\n"),
+            )
+            .unwrap();
+            let after = scans.path().join(i.to_string());
+            export(root, &after);
             let v = archived(&before, &after);
             // Only the cycles matter here, not the other doubts.
             let found = match &v["cycles"] {
-                c if c["added"] != json!([]) => certain,
-                c if c["newly_observed"] != json!([]) => possible,
+                c if c["added"] != json!([]) => "regression",
+                c if c["newly_observed"] != json!([]) => "indeterminate",
                 _ => "clear",
             };
-            assert_eq!(found, expected, "{names}{a}");
-            assert_eq!(v["status"] == certain, expected == certain, "{names}{a}");
+            assert_eq!(found, *expected, "{names}{a}");
+            assert_eq!(
+                v["status"] == "regression",
+                *expected == "regression",
+                "{names}{a}"
+            );
         }
     }
+}
+
+/// A parameter of `a` has the name of a function that the crate passes on.
+#[test]
+fn a_cycle_that_only_a_word_suggests_is_never_certain() {
+    let lib = "pub mod a;\npub mod b;\npub mod c;\npub use b::run;\npub struct Own;\n";
+    let word = "use super::*;\npub struct A;\npub fn f(_: Own, run: u8) -> u8 { run }\n";
+    let mut base = MIXED.to_vec();
+    base[3].1 = lib;
+    base[4].1 = word;
+    base[5].1 = "pub fn run() {}\n";
+    base.push(("engine/src/c.rs", "pub struct C;\n"));
+    let back = (
+        "engine/src/b.rs",
+        "pub fn run() {}\npub fn g(_: crate::a::A) {}\n",
+    );
+    let group = json!([["engine/src/a.rs", "engine/src/b.rs"]]);
+    let [v, ..] = verdict(&base, &[back], "indeterminate", &[]);
+    assert_eq!(v["cycles"]["newly_observed"], group);
+    let evidence = &v["cycles"]["evidence"]["head"][0];
+    assert_eq!(evidence["modules"], group[0]);
+    assert_eq!(evidence["changed_edge"], false);
+    assert_eq!(evidence["path"].as_array().unwrap().len(), 3);
+    assert_eq!(v["cycles"]["witnesses"], json!([]));
+    // The file with this word is new.
+    let mut without = base.clone();
+    without[3].1 = "pub mod b;\npub use b::run;\npub struct Own;\n";
+    without.remove(4);
+    let head = [("engine/src/lib.rs", lib), ("engine/src/a.rs", word), back];
+    let [v, ..] = verdict(&without, &head, "indeterminate", &[]);
+    assert_eq!(v["cycles"]["newly_observed"], group);
+    // It was there, and another file joins.
+    let mut old = base.clone();
+    old[5] = back;
+    verdict(&old, &[("web/a.ts", "import './b';\n")], "clear", &[]);
+    let joined = "pub fn run() { crate::c::go() }\npub fn g(_: crate::a::A) {}\n";
+    let head = [
+        ("engine/src/b.rs", joined),
+        (
+            "engine/src/c.rs",
+            "pub struct C;\npub fn go() { crate::a::f(crate::Own, 1); }\n",
+        ),
+    ];
+    // `b` and `a` meet through `c` only if the word uses `run`.
+    let [v, ..] = verdict(&old, &head, "indeterminate", &[]);
+    assert_eq!(
+        v["cycles"]["newly_observed"][0].as_array().unwrap().len(),
+        3
+    );
+    // Now it does.
+    let sure = "use super::*;\npub struct A;\npub fn f(_: Own) { run() }\n";
+    let [v, ..] = verdict(&old, &[("engine/src/a.rs", sure)], "indeterminate", &[]);
+    assert_eq!(v["cycles"]["newly_observed"], group);
+    // It does not hide a certain cycle.
+    let certain =
+        "use super::*;\npub struct A;\npub fn f(_: Own, run: u8, _: crate::c::C) -> u8 { run }\n";
+    let head = [
+        back,
+        ("engine/src/a.rs", certain),
+        (
+            "engine/src/c.rs",
+            "pub struct C;\npub fn g(_: crate::a::A) {}\n",
+        ),
+    ];
+    let [v, ..] = verdict(&base, &head, "regression", &[]);
+    assert_eq!(
+        v["cycles"]["added"],
+        json!([["engine/src/a.rs", "engine/src/c.rs"]])
+    );
 }
 
 #[test]
