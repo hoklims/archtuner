@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use toml::{Table, Value};
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Package {
     pub name: String,
     pub edition: String,
@@ -54,6 +54,11 @@ fn keys(v: &Table, k: &str) -> Set<String> {
         .into_iter()
         .flat_map(|t| t.keys().map(|n| key(n)))
         .collect()
+}
+
+/// Whether a manifest gives the name of its package, if it has one.
+pub fn named(manifest: &Table) -> bool {
+    table(manifest, "package").is_none_or(|p| p.get("name").is_some_and(Value::is_str))
 }
 
 pub fn packages(

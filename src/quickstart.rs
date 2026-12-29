@@ -168,7 +168,7 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
     if max > 100 {
         return Err("--max-drift expects an integer from 0 to 100".into());
     }
-    let (raw, report) = capture(&args, max, now(), None, "")?;
+    let (raw, report) = capture(&mut Default::default(), &args, max, now(), None, "")?;
     note_unused(&args.options()?.config()?, &raw);
     if let Some(out) = args.path("--out") {
         fs::create_dir_all(
@@ -239,6 +239,16 @@ pub fn run(cmd: String, cli: impl Iterator<Item = String>) -> R<()> {
             "Advisory · {} unresolved imports · imports complete: {} · observed graph only",
             report["unresolved_imports"], report["imports_complete"]
         );
+        let rust = &report["rust"];
+        if let Some(n @ 1..) = rust["modules"].as_u64() {
+            let folders = rust["roots"].as_array().into_iter().flatten();
+            let folders: Vec<_> = folders.filter_map(J::as_str).collect();
+            println!(
+                "Rust · {n} modules read with the Cargo.toml of {} · {} unresolved imports",
+                folders.join(", ").escape_debug(),
+                rust["unresolved_imports"]
+            );
+        }
         if let Some(limits) = report["import_coverage"]["limitations"].as_array() {
             let c = &report["import_coverage"];
             println!(
@@ -387,8 +397,10 @@ fn forbidden_links(v: &J) {
 }
 
 /// `excludes` replaces the exclusions of the policy, to read two revisions alike.
-/// The paths of the policy start at `folder`, empty or with a final slash.
+/// The paths of the policy start at `folder`, empty or with a final slash. `cache` saves
+/// the time of the files that a revision read before has as well.
 pub(super) fn capture(
+    cache: &mut arch_capture::CaptureCache,
     args: &Args,
     max: usize,
     at: u64,
@@ -402,7 +414,7 @@ pub(super) fn capture(
     let raw = if args.0.contains_key("--portable") {
         arch_capture::portable::capture_with_excludes(&opts.root, excludes)
     } else {
-        arch_capture::capture_with_excludes(&opts.root, excludes)
+        cache.capture_with_excludes(&opts.root, excludes)
     }
     .map_err(|e| {
         if e == "PORTABLE_NO_SUPPORTED_SOURCE" {
@@ -433,7 +445,7 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|i| i["kind"] == "import" || unresolved["advisory"] == true)
+        .filter(|i| i["kind"] == "import" || unresolved["advisory"] == true && i["kind"] != "path")
         .take(5)
         .map(|i| json!({"file":i["file"],"line":i["line"],"reason":i["reason"]}))
         .collect();
@@ -442,6 +454,9 @@ fn summarize(raw: &J, cfg: &Config, max: usize, strict: bool, at: u64) -> R<J> {
         "unresolved_imports":coverage["unresolved_imports"],"imports_complete":g.complete,"import_issues":issues,
         "max_drift_bp":max*100,"advisory":true,"strict":strict,"check_passed":false,
         "check_status":"indeterminate","cycle_witness":null,"score":null});
+    if coverage["rust"].is_object() {
+        summary["rust"] = coverage["rust"].clone();
+    }
     if coverage["import_limitations"].is_array() {
         summary["import_coverage"] = json!({"total":coverage["imports"], "local":coverage["confirmed_imports"],
             "external":coverage["external_imports"], "unresolved":coverage["unresolved_imports"],

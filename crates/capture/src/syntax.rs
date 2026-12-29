@@ -198,6 +198,11 @@ pub struct Parsed {
     /// modules that call one.
     pub macro_declares: Map<String, Set<String>>,
     pub macro_words: Set<String>,
+    /// Every word of the code outside tests, when a wildcard could give it a meaning.
+    /// Those that follow `.` or `::` keep a dot in front, except after `super::`.
+    pub written: Set<String>,
+    /// Functions, constants and types of each trait.
+    pub trait_members: Map<Parts, Set<String>>,
     pub macro_calls: Set<(Parts, String)>,
     pub exported_macros: Vec<(String, Line)>,
     pub macro_definitions: Vec<String>,
@@ -435,6 +440,96 @@ fn words(tokens: proc_macro2::TokenStream, definition: bool, out: &mut Set<Strin
             }
         }
     }
+}
+
+/// Words of a source, outside these lines, with the names in its format strings.
+fn written(source: &str, tests: &[(Line, Line, String)]) -> Set<String> {
+    use proc_macro2::TokenTree;
+    let mut out = Set::new();
+    // A first line for the shell is not Rust.
+    let shell = source.starts_with("#!") && !source.starts_with("#![");
+    let source = if shell { "//" } else { "" }.to_owned() + source.trim_start_matches('\u{feff}');
+    let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
+        return out;
+    };
+    let mut open = vec![tokens.into_iter()];
+    let mut tests: Vec<_> = tests.iter().map(|(from, to, _)| (*from, *to)).collect();
+    tests.sort_unstable();
+    let mut tests = tests.into_iter().peekable();
+    // Marks just before the token, such as `..` or `::`, and the word before them.
+    let (mut marks, mut last) = (String::new(), String::new());
+    while let Some(tokens) = open.last_mut() {
+        let Some(token) = tokens.next() else {
+            open.pop();
+            continue;
+        };
+        let before = std::mem::take(&mut marks);
+        // Both follow the order of the file.
+        let line = token.span().start().line;
+        while tests.peek().is_some_and(|(_, to)| *to < line) {
+            tests.next();
+        }
+        if tests.peek().is_some_and(|(from, _)| *from <= line) {
+            continue;
+        }
+        match token {
+            TokenTree::Ident(id) => {
+                let id = name(&id);
+                let above = matches!(last.as_str(), "super" | "self" | "crate");
+                // A word after `fn` names a new element rather than using one, but not
+                // in `*const T`.
+                let new = before.is_empty()
+                    && matches!(
+                        last.as_str(),
+                        "fn" | "struct"
+                            | "enum"
+                            | "union"
+                            | "trait"
+                            | "type"
+                            | "const"
+                            | "static"
+                            | "mod"
+                    );
+                if before == "." || before == "::" {
+                    out.insert(format!(".{id}"));
+                }
+                if before != "." && (before != "::" || above) && !new {
+                    out.insert(id.clone());
+                }
+                let label = before == "'" || before == "*" && id == "const";
+                last = if label { String::new() } else { id };
+            }
+            TokenTree::Punct(p) => {
+                let mark = p.as_char();
+                if matches!(mark, '.' | ':' | '*' | '\'') {
+                    marks = before.chars().filter(|c| *c == mark).collect();
+                    marks.push(mark);
+                } else {
+                    last.clear();
+                }
+            }
+            // The names of a format: `{name}`, and `WIDTH` in `{name:WIDTH$}`.
+            TokenTree::Literal(text) => {
+                last.clear();
+                let text = text.to_string();
+                for part in text.split('{').skip(1) {
+                    let words = part.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                    out.extend(words.clone().next().map(str::to_owned));
+                    let sized = part.split('$').rev().skip(1);
+                    let sized = sized.filter_map(|s| {
+                        s.rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .next()
+                    });
+                    out.extend(sized.map(str::to_owned));
+                }
+            }
+            TokenTree::Group(g) => {
+                last.clear();
+                open.push(g.stream().into_iter());
+            }
+        }
+    }
+    out
 }
 
 fn conditional(attrs: &[Attribute], features: Profile<'_>) -> bool {
@@ -1195,6 +1290,15 @@ impl<'s> Visit<'s> for Collector<'_> {
         // name before pruning the item, but never activate its body here.
         if let Item::Trait(v) = item {
             if !inactive(&v.attrs, self.features) {
+                let members = v.items.iter().filter_map(|member| match member {
+                    syn::TraitItem::Fn(f) => Some(name(&f.sig.ident)),
+                    syn::TraitItem::Const(c) => Some(name(&c.ident)),
+                    syn::TraitItem::Type(t) => Some(name(&t.ident)),
+                    _ => None,
+                });
+                let mut path = self.scope.clone();
+                path.push(name(&v.ident));
+                self.facts.trait_members.insert(path, members.collect());
                 for member in &v.items {
                     if let syn::TraitItem::Fn(f) = member {
                         if (f.sig.receiver().is_some()
@@ -2400,5 +2504,8 @@ pub fn parse(
             .push((e.span().start().line.max(1), "parse_error")),
     }
     c.finish_globs();
+    if c.facts.refs.iter().any(Reference::is_glob) {
+        c.facts.written = written(source, &c.facts.tests);
+    }
     c.facts
 }

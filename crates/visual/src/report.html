@@ -234,9 +234,10 @@ function reviewSummary(r){
   const drift=s=>(s.score.drift_high_bp/100).toFixed(2).replace('.',',');
   const reasons={'incomplete import coverage':'imports incomplets','new unresolved imports':'nouveaux imports non résolus',
     'different policies':'politiques différentes','different forecasts':'prévisions différentes','different catalogs':'catalogues différents',
-    'different capture profiles':'profils différents','different analyzer builds':'versions du moteur différentes',
+    'different capture profiles':'profils différents','different readings of Rust':'lectures différentes de Rust','different analyzer builds':'versions du moteur différentes',
     'new unresolved qualified paths':'nouveaux chemins non résolus',
-    'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués'};
+    'incomplete metric coverage':'métriques incomplètes','truncated import diagnostics':'diagnostics tronqués',
+    'too many Rust names to follow':'trop de noms Rust à suivre'};
   add(panel,'p',r.score.comparable?'Dérive · '+drift(r.base)+' → '+drift(r.head):
     'Dérive non comparée · '+r.score.reasons.map(x=>reasons[x]||x).join(', ')+'.');
   const rule=d=>d.rule.replace(' must not use ',' ne doit pas utiliser ');
@@ -246,7 +247,7 @@ function reviewSummary(r){
     return {open_import_changed:()=>at(d)+' · Import non résolu ajouté, déplacé ou modifié. Il pourrait fermer un cycle.',
       new_link_reaches_open_import:()=>at(d)+' · Import non résolu, atteint par le lien nouveau ou déplacé '+at(d.link)+' → '+d.link.to+'. Un cycle peut être caché.',
       unread_file_changed:()=>at(d)+' · Fichier modifié mais non lu. L’import '+at(d.open)+' pourrait y mener.',
-      language_without_open_imports:()=>at(d)+' · Les imports non résolus ne sont suivis qu’en TypeScript et JavaScript.',
+      language_without_open_imports:()=>at(d)+(d.detail==='unresolved_rust_imports'?' · Certains imports Rust de ce dépôt ne sont pas résolus. Un cycle peut être caché.':' · Les imports non résolus ne sont suivis qu’en TypeScript et JavaScript.'),
       hard_rule_not_decided:()=>d.detail+' · Cette règle obligatoire n’a pas pu être vérifiée.',
       forbidden_link_newly_visible:()=>at(d)+' → '+d.to+' · Lien interdit, nouveau ou déjà là sans pouvoir être vu · '+rule(d),
       rule_removed:()=>rule(d)+' · Ce changement retire ou modifie cette règle : '+d.detail,

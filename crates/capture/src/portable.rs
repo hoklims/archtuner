@@ -9,6 +9,8 @@ pub use lex::script;
 use lex::{language, Lang};
 use open::MAX_UNKNOWN;
 use paths::skip;
+pub use projects::{cargo_folders, read_with_cargo};
+pub(crate) use projects::{within, Projects};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::fs;
@@ -21,16 +23,18 @@ mod js_config;
 mod lex;
 mod open;
 mod paths;
+mod projects;
 mod resolve;
 mod scan;
 #[cfg(test)]
 mod tests;
 
-const MAX_FILE: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Larger `tsconfig`, `jsconfig` and extended files are never parsed.
 pub const MAX_CONFIG_FILE: usize = 512 * 1024;
-const MAX_INPUT: u64 = 256 * 1024 * 1024;
-const MAX_FILES: usize = 50_000;
+pub(crate) const MAX_INPUT: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 50_000;
+pub(crate) const MAX_DEPTH: usize = 96;
 const MAX_EVIDENCE: usize = 5;
 /// Imported names, declarations and uses described for one project. Files that
 /// do not fit keep only their links.
@@ -206,7 +210,7 @@ fn notice(line: &str) -> bool {
 }
 
 /// Whether a tool writes this file, judging by its name or its leading comment.
-fn generated(path: &str, text: &str) -> bool {
+pub(crate) fn generated(path: &str, text: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let (folder, name) = path.rsplit_once('/').unwrap_or(("", &path));
     if name.contains(".gen.")
@@ -267,14 +271,14 @@ fn file_id(path: &str) -> String {
 }
 
 #[derive(Default)]
-struct Inventory {
-    files: Map<String, String>,
+pub(crate) struct Inventory {
+    pub(crate) files: Map<String, String>,
     sources: Map<String, (Lang, String)>,
     go_roots: Map<String, String>,
     json_configs: Map<String, String>,
     /// Settings files found but not read, such as links or very large files.
     unread_configs: Set<String>,
-    excludes: Vec<String>,
+    pub(crate) excludes: Vec<String>,
     tests: Set<String>,
     /// Text of the JavaScript and TypeScript tests.
     test_sources: Map<String, (Lang, String)>,
@@ -337,7 +341,7 @@ fn linked(meta: &fs::Metadata) -> bool {
 
 impl Inventory {
     fn walk(&mut self, root: &Path, dir: &Path, depth: usize) -> Result<(), String> {
-        if depth > 96 {
+        if depth > MAX_DEPTH {
             return Err("PORTABLE_DEPTH_LIMIT".into());
         }
         let dir_meta = fs::symlink_metadata(dir).map_err(|_| "PORTABLE_UNREADABLE_DIRECTORY")?;
@@ -678,15 +682,45 @@ pub fn capture(root: &Path) -> Result<Value, String> {
     capture_with_excludes(root, &[])
 }
 
-/// Portable capture with optional caller-configured relative path exclusions.
+/// Portable capture with optional caller-configured relative path exclusions. It reads
+/// all the Rust of the repository like the other languages, without its manifests.
 pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Value, String> {
-    let mut inv = Inventory {
-        excludes: exclude_paths.to_vec(),
-        ..Default::default()
-    };
-    inv.walk(root, root, 0)?;
-    inv.load_extended_tsconfigs(root)?;
-    if inv.sources.is_empty() {
+    Inventory::read(root, exclude_paths)?.report(Projects::default())
+}
+
+impl Inventory {
+    pub(crate) fn read(root: &Path, exclude_paths: &[String]) -> Result<Self, String> {
+        let mut inv = Self {
+            excludes: exclude_paths.to_vec(),
+            ..Self::default()
+        };
+        inv.walk(root, root, 0)?;
+        inv.load_extended_tsconfigs(root)?;
+        Ok(inv)
+    }
+
+    /// The Rust files of these projects keep the links of the Rust profile.
+    pub(crate) fn report(mut self, projects: Projects) -> Result<Value, String> {
+        let rust = projects::Rust::new(&projects, &self.excludes);
+        self.sources
+            .retain(|file, _| !read_with_cargo(&projects.roots, file));
+        self.tests.retain(|file| !rust.modules.contains_key(file));
+        // Code that no target of a project uses.
+        let unused = |file: &&String| {
+            let used = rust.modules.contains_key(*file) || self.tests.contains(*file);
+            file.ends_with(".rs") && !used
+        };
+        self.skipped += rust.files.keys().filter(unused).count();
+        report(self, &projects, rust)
+    }
+}
+
+fn report(
+    mut inv: Inventory,
+    projects: &Projects,
+    mut rust: projects::Rust,
+) -> Result<Value, String> {
+    if inv.sources.is_empty() && rust.modules.is_empty() {
         return Err("PORTABLE_NO_SUPPORTED_SOURCE".into());
     }
     let mut analyzed_sources = Map::new();
@@ -720,7 +754,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         }
     }
 
-    if analyzed_sources.is_empty() {
+    if analyzed_sources.is_empty() && rust.modules.is_empty() {
         return Err(if token_limit_files > 0 {
             "PORTABLE_TOKEN_LIMIT".into()
         } else {
@@ -741,6 +775,13 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         mapping.insert(file.clone(), id);
         *languages.entry(*lang).or_default() += 1;
         index.add(file, lang, text)?;
+    }
+    for (file, (id, _)) in &rust.modules {
+        if !ids.insert(id.clone()) {
+            return Err("PORTABLE_ID_COLLISION".into());
+        }
+        mapping.insert(file.clone(), id.clone());
+        *languages.entry("rust").or_default() += 1;
     }
     let mut links = Links::new();
     let mut resolved = 0usize;
@@ -867,29 +908,45 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
     let mut degree = Map::<&str, (usize, usize)>::new();
     let mut edges = Vec::new();
     for ((a, b), e) in links {
-        degree.entry(a).or_default().1 += 1;
-        degree.entry(b).or_default().0 += 1;
+        degree.entry(&mapping[a]).or_default().1 += 1;
+        degree.entry(&mapping[b]).or_default().0 += 1;
         let mut kinds = json!({"import":e.count});
         if e.type_only > 0 {
             kinds["typeOnly"] = json!(e.type_only);
         }
         edges.push(json!({"from":mapping[a],"to":mapping[b],"weight":e.count,"kinds":kinds,"evidence":e.examples}));
     }
+    for (from, to, edge) in &rust.edges {
+        degree.entry(from).or_default().1 += 1;
+        degree.entry(to).or_default().0 += 1;
+        edges.push(edge.clone());
+    }
     let mut modules = Vec::new();
     let mut generated_files = Vec::new();
-    for (file, (_, text)) in &analyzed_sources {
-        if generated(file, text) {
+    for (file, id) in &mapping {
+        let (written, loc) = match analyzed_sources.get(file) {
+            Some((_, text)) => (generated(file, text), text.lines().count() as u64),
+            None => (projects.generated.contains(file), rust.modules[file].1),
+        };
+        if written {
             generated_files.push(file);
         }
-        let (ins, outs) = degree.get(file.as_str()).copied().unwrap_or_default();
+        let (ins, outs) = degree.get(id.as_str()).copied().unwrap_or_default();
         let instability = (ins + outs > 0).then(|| outs as f64 / (ins + outs) as f64);
-        modules.push(
-            json!({"id":mapping[file],"label":file,"path":file,"files":1,"loc":text.lines().count(),
-            "fanIn":ins,"fanOut":outs,"instability":instability,"entry":[file]}),
-        );
+        modules.push(json!({"id":id,"label":file,"path":file,"files":1,"loc":loc,
+            "fanIn":ins,"fanOut":outs,"instability":instability,"entry":[file]}));
     }
+    let truncated = unknown_reasons.values().sum::<usize>() > MAX_UNKNOWN || rust.unlisted;
+    for (reason, count) in &rust.reasons {
+        *unknown_reasons.entry(reason).or_default() += count;
+    }
+    unknown.extend(rust.unresolved.iter().cloned());
+    let imports = rust.edges.iter().map(|(_, _, e)| &e["kinds"]["import"]);
+    resolved += imports.filter_map(Value::as_u64).sum::<u64>() as usize;
     let unresolved = unknown_reasons.values().sum::<usize>();
-    let revision = digest(serde_json::to_vec(&inv.files).map_err(|_| "PORTABLE_DIGEST")?);
+    let mut files = inv.files;
+    files.append(&mut rust.files);
+    let revision = digest(serde_json::to_vec(&files).map_err(|_| "PORTABLE_DIGEST")?);
     let mut excluded_roles = vec![
         "tests",
         "fixtures",
@@ -901,7 +958,7 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
         "unsupported",
         "links",
     ];
-    if !exclude_paths.is_empty() {
+    if !inv.excludes.is_empty() {
         excluded_roles.push("configured");
     }
     let mut limitations = vec![
@@ -916,15 +973,18 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
     if token_limit_files > 0 {
         limitations.push("token_limit_exceeded");
     }
+    if !projects.unread.is_empty() {
+        limitations.push("cargo_project_not_read");
+    }
     let mut report = json!({
         "graph":{
             "schema_version":1,"repository":{"name":"local","revision":revision},
             "grouping":{"depth":1,"packageBoundaries":false,"groups":[]},
             "excluded":{"roles":excluded_roles,"files":inv.tests.len()+inv.skipped},
             "modules":modules,"fileModules":mapping,"edges":edges,
-            "unresolved":{"items":unknown,"counts":unknown_reasons,"truncated":unresolved>MAX_UNKNOWN,"advisory":true}
+            "unresolved":{"items":unknown,"counts":unknown_reasons,"truncated":truncated,"advisory":true}
         },
-        "files":inv.files,"public_api":[],
+        "files":files,"public_api":[],
         "coverage":{"profile":"portable-static-v1","languages":languages.keys().collect::<Vec<_>>(),
             "files_by_language":languages,"production_files":modules.len(),"test_files":inv.tests,
             "skipped_entries":inv.skipped,"imports":resolved+unresolved,"observed_imports":resolved,
@@ -934,6 +994,12 @@ pub fn capture_with_excludes(root: &Path, exclude_paths: &[String]) -> Result<Va
             "syntax_complete":false,"semantic_complete":false,
             "limitations":limitations,"open_imports":open_imports}
     });
+    if !projects.roots.is_empty() || !projects.unread.is_empty() {
+        report["coverage"]["rust"] = projects.coverage(&rust);
+        let known = !rust.cut;
+        report["coverage"]["module_holders"] = json!(known.then_some(rust.holders));
+        report["coverage"]["passed_names"] = json!(known.then_some(rust.passed));
+    }
     if !described.is_empty() {
         report["declarations"] = json!({"modules":described,"unsettled":unsettled});
     }

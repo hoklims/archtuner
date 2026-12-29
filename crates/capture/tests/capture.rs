@@ -1482,6 +1482,26 @@ fn cache_invalidates_feature_changes() {
 }
 
 #[test]
+fn a_package_inside_another_has_its_own_features() {
+    let r = Repo::new("#[cfg(feature=\"sale\")] mod price;");
+    r.put("src/price.rs", "");
+    r.put(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\n[features]\ndefault=['sale']\nsale=[]\n",
+    );
+    r.put(
+        "inner/Cargo.toml",
+        "[package]\nname='inner'\nversion='1.0.0'\n",
+    );
+    r.put("inner/src/lib.rs", "#[cfg(feature=\"sale\")] mod price;");
+    r.put("inner/src/price.rs", "");
+    let v = r.read();
+    let files = v["graph"]["fileModules"].as_object().unwrap();
+    let files: Vec<_> = files.keys().map(String::as_str).collect();
+    assert_eq!(files, ["inner/src/lib.rs", "src/lib.rs", "src/price.rs"]);
+}
+
+#[test]
 fn samples_are_bounded_but_weights_are_exact() {
     let r=Repo::new("mod x; pub fn run() { crate::x::f(); crate::x::f(); crate::x::f(); crate::x::f(); crate::x::f(); crate::x::f(); }");
     r.put("src/x.rs", "pub fn f(){}");

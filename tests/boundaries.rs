@@ -572,6 +572,40 @@ fn a_rust_project_has_the_same_rules() {
 }
 
 #[test]
+fn a_rust_project_in_a_folder_has_the_same_rules() {
+    let manifest = "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let files = [
+        ("web/a.ts", "export const a = 1;\n"),
+        ("core/Cargo.toml", manifest),
+        ("core/src/lib.rs", "pub mod data;\npub mod ui;\n"),
+        (
+            "core/src/ui.rs",
+            "use crate::data::lost;\npub fn page() { crate::data::gone() }\n",
+        ),
+        ("core/src/data.rs", "pub fn read() {}\n"),
+    ];
+    let dir = repo_with(&[("core/src/ui.rs", "core/src/data.rs")], &files);
+    let root = dir.path();
+    // The names that are missing could lead anywhere.
+    let scan = json_of(root, &["scan", ".", "--json"]);
+    // Only one of them is an import.
+    assert_eq!(scan["import_issues"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        scan["forbidden_links"]["unresolved"],
+        json!({"count":2,"items":[
+            {"file":"core/src/ui.rs","line":1},
+            {"file":"core/src/ui.rs","line":2}
+        ]})
+    );
+    // A path that only the Rust profile follows.
+    let direct =
+        "use crate::data::lost;\npub fn page() { crate::data::gone(); crate::data::read() }\n";
+    let v = change(root, &[("core/src/ui.rs", direct)]);
+    assert_eq!(v["status"], "regression");
+    assert_eq!(added(&v), ["core/src/ui.rs:2 → core/src/data.rs"]);
+}
+
+#[test]
 fn the_page_shows_the_forbidden_link() {
     let dir = repo(&LAYERS);
     let root = dir.path();

@@ -115,10 +115,20 @@ impl Args {
 }
 pub(crate) const RUST_NOTE: &str =
     "note: exclude_paths has no effect here, the Rust profile does not use it";
-/// Exclusions the capture did not follow are announced, never dropped silently.
+/// Exclusions the capture did not follow are announced, never dropped silently, and so
+/// are the Rust projects that it could only read in part.
 pub(crate) fn note_unused(cfg: &Config, raw: &J) {
     if !cfg.p.exclude_paths.is_empty() && cfg.applied_excludes(raw).is_empty() {
         eprintln!("{RUST_NOTE}");
+    }
+    let unread = raw["coverage"]["rust"]["unread"].as_array();
+    for project in unread.into_iter().flatten() {
+        let text = |key: &str| project[key].as_str().unwrap_or_default().escape_debug();
+        eprintln!(
+            "note: many Rust links are missing in {}, as its Cargo.toml cannot be followed: {}",
+            text("folder"),
+            text("reason")
+        );
     }
 }
 pub(crate) fn print(v: &J) {

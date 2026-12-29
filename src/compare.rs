@@ -2,6 +2,7 @@
 mod agent;
 mod delta;
 mod input;
+mod nesting;
 mod report;
 use crate::cli::{Args, print};
 pub(super) use agent::Agent;

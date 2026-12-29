@@ -4,6 +4,14 @@
 
 La capture lit la syntaxe Rust sans compiler le projet. Elle enregistre une dépendance quand le code source la prouve et signale ce qu’elle ne peut pas résoudre. Après une mise à jour d’ArchTuner, régénère les prévisions avec `archtuner optimize`.
 
+## Projets dans un dossier
+
+Un dépôt peut contenir du Rust à côté d’autres langages, sans `Cargo.toml` à la racine. Chaque dossier qui contient un `Cargo.toml` est alors lu comme décrit ici, avec le workspace et les paquets situés dessous, et le [profil portable](../../crates/capture/PORTABLE.md) lit tout le reste. Des projets côte à côte peuvent s’utiliser par des dépendances `path`. `exclude_paths` s’applique à l’ensemble. Le rapport reste celui du profil portable, et `scan` indique combien de modules ont été lus ainsi. `coverage.rust` contient les compteurs de cette page.
+
+Un `Cargo.toml` placé parmi les tests ou les fixtures ne forme pas un projet, et les fichiers qu’aucune cible n’utilise sont écartés. Quand un manifeste ne peut pas être lu, une note le dit et le dossier garde le profil portable, qui manque beaucoup de liens. Pour couper des cycles, les conseils disposent de plus d’informations sur le Rust si tu lances `archtuner optimize --root DOSSIER` sur le dossier lui-même.
+
+Avec un `Cargo.toml` à la racine, seul le Rust est lu. `--portable` lit tous les langages, et tout le Rust sans aucun manifeste.
+
 ## Imports et chemins qualifiés
 
 La capture lit l’édition de chaque paquet, y compris celle héritée du workspace. En Rust 2015, un `use` sans préfixe part de la racine de la cible. Dans les éditions suivantes, un module enfant peut porter le même nom qu’une dépendance externe. Le préfixe `::` permet de viser la dépendance.

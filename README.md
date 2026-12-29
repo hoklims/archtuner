@@ -122,7 +122,7 @@ The stricter `--fail-on-regression` option also fails on `indeterminate`. In Typ
 
 | Project | Support |
 |---|---|
-| **Rust** with a root `Cargo.toml` | Imports, qualified paths, many method calls and standard macros. Reads syntax, without compiling. [Details](docs/rust.md) |
+| **Rust** with a `Cargo.toml`, at the root or in folders next to other languages | Imports, qualified paths, many method calls and standard macros. Reads syntax, without compiling. [Details](docs/rust.md) |
 | **TypeScript, JavaScript** | Static imports, workspaces, `exports`, `#` imports, `tsconfig` paths and relative `extends`. [Details](docs/typescript.md) |
 | **Python, Go, Ruby, Java, PHP, C#, C, C++** | Common static imports between local files. [Details](crates/capture/PORTABLE.md) |
 | **Anything else** | Supply a [module graph](docs/contrats/module-graph.schema.json) in JSON. |
