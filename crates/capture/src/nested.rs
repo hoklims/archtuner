@@ -3,30 +3,25 @@
 use crate::fingerprint::digest;
 use crate::portable::{self, within, Projects};
 use crate::{cargo, CaptureCache, Inventory, Room};
-use std::collections::BTreeMap as Map;
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::Path;
 
 /// The highest folders with a manifest, tests aside.
-fn roots(files: &Map<String, String>) -> Vec<String> {
-    let mut found: Vec<String> = files
-        .keys()
-        .filter(|file| !portable::test_file(file))
-        .filter_map(|file| file.strip_suffix("/Cargo.toml"))
-        .map(str::to_owned)
-        .collect();
+fn roots(files: &Map<String, String>) -> Set<String> {
+    let found = files.keys().filter(|file| !portable::test_file(file));
+    let found = found.filter_map(|file| file.strip_suffix("/Cargo.toml"));
     // A folder comes before those that it holds.
-    found.sort();
-    let mut highest = Vec::new();
-    for folder in found {
-        if !within(&highest, &folder) {
-            highest.push(folder);
+    let mut highest = Set::new();
+    for folder in found.collect::<Set<_>>() {
+        if !within(&highest, folder) {
+            highest.insert(folder.to_owned());
         }
     }
     highest
 }
 
 /// The files of these folders, read one by one with what is left of `room`.
-fn gather<'a>(root: &Path, folders: Vec<String>, mut room: Room<'a>) -> (Inventory<'a>, Projects) {
+fn gather<'a>(root: &Path, folders: Set<String>, mut room: Room<'a>) -> (Inventory<'a>, Projects) {
     let mut found = Projects::default();
     let mut all = Inventory::default();
     for folder in folders {
@@ -43,7 +38,7 @@ fn gather<'a>(root: &Path, folders: Vec<String>, mut room: Room<'a>) -> (Invento
                 all.files.append(&mut own.files);
                 all.rust.append(&mut own.rust);
                 all.manifests.append(&mut own.manifests);
-                found.roots.push(folder);
+                found.roots.insert(folder);
             }
             Err(why) => found.unread.push((folder, why)),
         }
@@ -58,11 +53,7 @@ pub(crate) fn read(
     portable: &portable::Inventory,
     target_os: Option<&str>,
 ) -> Projects {
-    let room = Room {
-        files: portable::MAX_FILES,
-        bytes: portable::MAX_INPUT,
-        excludes: &portable.excludes,
-    };
+    let room = Room::new(portable::MAX_FILES, portable::MAX_INPUT, &portable.excludes);
     let (all, mut found) = gather(root, roots(&portable.files), room);
     // Together, as one project can use the package of another.
     let report = cargo::packages(&all.manifests, &all.files).and_then(|packages| {
@@ -100,29 +91,45 @@ mod tests {
             fs::write(root.join(folder).join("src/lib.rs"), "// 10 bytes").unwrap();
         }
         let size = (MANIFEST.len() + 11) as u64;
-        let read = |files, bytes| {
-            let folders = vec!["one".to_owned(), "two".to_owned()];
-            let (all, found) = gather(
-                &root,
-                folders,
-                Room {
-                    files,
-                    bytes,
-                    excludes: &[],
-                },
-            );
-            assert_eq!(all.files.len(), 2 * found.roots.len());
+        let excludes = ["two".to_owned()];
+        let read = |files, bytes, excludes: &[String]| {
+            let folders = Set::from(["one".to_owned(), "two".to_owned()]);
+            let (all, found) = gather(&root, folders, Room::new(files, bytes, excludes));
             let unread = found.unread.into_iter().map(|(folder, why)| {
                 assert_eq!(why, Room::FULL);
                 folder
             });
-            (found.roots.join(" "), unread.collect::<Vec<_>>().join(" "))
+            let roots: Vec<_> = found.roots.into_iter().collect();
+            let unread: Vec<_> = unread.collect();
+            (roots.join(" "), unread.join(" "), all.files.len())
         };
-        let answer = |a: &str, b: &str| (a.to_owned(), b.to_owned());
-        assert_eq!(read(4, 2 * size), answer("one two", ""));
-        assert_eq!(read(3, 2 * size), answer("one", "two"));
-        assert_eq!(read(4, 2 * size - 1), answer("one", "two"));
-        assert_eq!(read(4, size - 1), answer("", "one two"));
+        let answer = |a: &str, b: &str, n| (a.to_owned(), b.to_owned(), n);
+        assert_eq!(read(4, 2 * size, &[]), answer("one two", "", 4));
+        assert_eq!(read(3, 2 * size, &[]), answer("one", "two", 2));
+        assert_eq!(read(4, 2 * size - 1, &[]), answer("one", "two", 2));
+        assert_eq!(read(4, size - 1, &[]), answer("", "one two", 0));
+        // What is excluded takes nothing from the rest.
+        assert_eq!(read(2, size, &excludes), answer("one two", "", 4));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_excluded_folder_that_is_too_large_is_cut_short() {
+        let name = format!("arch-nested-cut-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("one/old/more")).unwrap();
+        fs::write(root.join("one/Cargo.toml"), "package.name = 'x'\n").unwrap();
+        for i in 0..5 {
+            fs::write(root.join(format!("one/old/more/{i}.rs")), "").unwrap();
+        }
+        let read = |excludes: &[String]| {
+            let folders = Set::from(["one".to_owned()]);
+            let (all, found) = gather(&root, folders, Room::new(2, 100, excludes));
+            (found.unread.len(), all.files.len())
+        };
+        assert_eq!(read(&[]), (1, 0));
+        assert_eq!(read(&["one/old".to_owned()]), (0, 3));
+        assert_eq!(read(&["**/*.rs".to_owned()]), (0, 3));
         fs::remove_dir_all(&root).unwrap();
     }
 }

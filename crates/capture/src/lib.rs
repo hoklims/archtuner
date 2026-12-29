@@ -43,24 +43,37 @@ struct Inventory<'a> {
 /// The limits of the portable profile, for all the projects of a repository.
 #[derive(Clone, Copy)]
 struct Room<'a> {
-    files: usize,
-    bytes: u64,
-    /// Paths that the settings exclude. They are read, as the others can use them, but
-    /// they cannot prevent the reading.
+    /// Files and bytes, then the same for what the settings exclude. That is read, as
+    /// the rest can use it, but it cannot prevent the reading of the rest.
+    left: [(usize, u64); 2],
     excludes: &'a [String],
 }
 
-impl Room<'_> {
+impl<'a> Room<'a> {
     const FULL: &'static str = "Trop de fichiers ou de texte";
 
-    fn take(&mut self, bytes: u64) -> Result<(), String> {
-        self.files = self.files.checked_sub(1).ok_or(Self::FULL)?;
-        self.bytes = self.bytes.checked_sub(bytes).ok_or(Self::FULL)?;
+    fn new(files: usize, bytes: u64, excludes: &'a [String]) -> Self {
+        Self {
+            left: [(files, bytes); 2],
+            excludes,
+        }
+    }
+
+    fn take(&mut self, excluded: bool, size: u64) -> Result<(), String> {
+        let (files, bytes) = &mut self.left[usize::from(excluded)];
+        *files = files.checked_sub(1).ok_or(Self::FULL)?;
+        *bytes = bytes.checked_sub(size).ok_or(Self::FULL)?;
         Ok(())
     }
 }
 
 impl Inventory<'_> {
+    fn excluded(&self, root: &Path, path: &Path) -> bool {
+        let excludes = self.room.map_or(&[][..], |room| room.excludes);
+        let rel = path.strip_prefix(root).ok().and_then(Path::to_str);
+        rel.is_some_and(|rel| portable::path_excluded(&rel.replace('\\', "/"), excludes))
+    }
+
     fn walk(&mut self, root: &Path, dir: &Path) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|_| "Répertoire inaccessible")? {
             let item = entry.map_err(|_| "Entrée inaccessible")?;
@@ -94,7 +107,11 @@ impl Inventory<'_> {
                 if self.room.is_some() && depth > portable::MAX_DEPTH {
                     return Err(Room::FULL.into());
                 }
-                self.walk(root, &path)?;
+                let read = self.walk(root, &path);
+                if read.is_err() && self.excluded(root, &path) {
+                    continue;
+                }
+                read?;
                 continue;
             }
             if !meta.is_file()
@@ -116,12 +133,14 @@ impl Inventory<'_> {
             fs::File::open(&path)
                 .and_then(|file| file.take(limit).read_to_end(&mut bytes))
                 .map_err(|_| format!("Lecture impossible de {rel}"))?;
+            let excluded = self.excluded(root, &path);
             if let Some(room) = &mut self.room {
                 let size = bytes.len() as u64;
-                room.take(size)?;
-                if size > portable::MAX_FILE {
+                let read = room.take(excluded, size);
+                if size > portable::MAX_FILE || read.is_err() && excluded {
                     continue;
                 }
+                read?;
             }
             self.files.insert(rel.clone(), digest(&bytes));
             if name == "Cargo.toml" {
@@ -132,10 +151,9 @@ impl Inventory<'_> {
                     .ok()
                     .and_then(|v| v.parse::<toml::Table>().ok())
                     .filter(cargo::named);
-                let excluded = |room: &Room| portable::path_excluded(&rel, room.excludes);
                 match table {
                     Some(table) => drop(self.manifests.insert(rel, table)),
-                    None if self.room.as_ref().is_some_and(excluded) => (),
+                    None if excluded => (),
                     None => return Err(format!("Manifeste invalide {rel}")),
                 }
             } else if name.ends_with(".rs") {
@@ -217,12 +235,13 @@ impl CaptureCache {
         let mut reused = Set::new();
         let mut unknown = Vec::new();
         for (file, bytes) in &inv.rust {
-            let f = packages
-                .iter()
-                .filter(|(dir, _)| dir.is_empty() || file.starts_with(&(dir.to_string() + "/")))
-                .max_by_key(|(dir, _)| dir.len())
-                .map(|(_, p)| p.features.clone())
-                .unwrap_or_default();
+            // Those of the nearest package above.
+            let above = std::iter::successors(Some(cargo::parent(file)), |dir| {
+                (!dir.is_empty()).then(|| cargo::parent(dir))
+            });
+            let mut above = above.filter_map(|dir| packages.get(dir));
+            let f = above.next().map(|p| p.features.clone());
+            let f = f.unwrap_or_default();
             if self
                 .parsed
                 .get(file)

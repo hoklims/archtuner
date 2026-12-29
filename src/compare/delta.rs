@@ -51,8 +51,9 @@ struct Cycles {
 }
 
 impl Cycles {
-    /// `all` are those of the graph, inside modules or not.
-    fn new(closing: Set<Edge>, holders: &Map<String, String>, all: &[Group]) -> Self {
+    /// `all` are those of the graph, inside modules or not. Nothing when they are too
+    /// dense to be told apart.
+    fn new(closing: Set<Edge>, holders: &Map<String, String>, all: &[Group]) -> Option<Self> {
         let mut cycles = Self {
             links: Links::new(closing.iter(), holders),
             groups: all.to_vec(),
@@ -60,7 +61,7 @@ impl Cycles {
             closing,
         };
         if !holders.is_empty() {
-            for link in cycles.links.leave_out_inner() {
+            for link in cycles.links.leave_out_inner()? {
                 cycles.closing.remove(&link);
             }
             cycles.groups = cycles.links.groups();
@@ -69,7 +70,7 @@ impl Cycles {
             let files = group.iter().cloned();
             cycles.component.extend(files.map(|file| (file, i)));
         }
-        cycles
+        Some(cycles)
     }
 
     /// The group of a link that can close a cycle.
@@ -110,7 +111,14 @@ struct View {
 
 impl View {
     // Compare paths, not extractor IDs. Normalize old paths to the new side once.
-    fn new(scan: &Scan, renames: &Map<&str, &str>, rules: &[Boundary]) -> R<Self> {
+    // Without `apart`, the cycles inside a Rust module count like the others. With it,
+    // nothing when they are too dense to be told apart.
+    fn new(
+        scan: &Scan,
+        renames: &Map<&str, &str>,
+        rules: &[Boundary],
+        apart: bool,
+    ) -> R<Option<Self>> {
         let rename = |p: &str| renames.get(p).copied().unwrap_or(p).to_owned();
         let raw = &scan.graph;
         let groups = arch_visual::cyclic_components(raw)?;
@@ -154,7 +162,10 @@ impl View {
             })
             .collect();
         groups.sort();
-        let facts = |key: &str| scan.coverage[key].as_object().into_iter().flatten();
+        let facts = |key: &str| {
+            let facts = scan.coverage[key].as_object().filter(|_| apart);
+            facts.into_iter().flatten()
+        };
         let holders = facts("module_holders");
         let holders =
             holders.filter_map(|(file, above)| Some((rename(file), rename(above.as_str()?))));
@@ -176,8 +187,15 @@ impl View {
             let closing = runtime.iter().chain(names).cloned().collect();
             Cycles::new(closing, &holders, &groups)
         };
-        let cycles = with(true);
-        let possible = passed.values().any(|way| !way.sure).then(|| with(false));
+        let Some(cycles) = with(true) else {
+            return Ok(None);
+        };
+        let words = passed.values().any(|way| !way.sure);
+        let possible = words.then(|| with(false));
+        if matches!(possible, Some(None)) {
+            return Ok(None);
+        }
+        let possible = possible.flatten();
         let kept = |file: &&String| cycles.component.contains_key(*file);
         let nested = groups.iter().flatten().filter(|file| !kept(file)).count();
         let mut issues = Map::<Key, Vec<J>>::new();
@@ -209,7 +227,7 @@ impl View {
         let rules = boundaries::read(rules, raw);
         let broken = rules.links.keys();
         let forbidden = broken.map(|(rule, from, to)| (*rule, (rename(from), rename(to))));
-        Ok(Self {
+        Ok(Some(Self {
             unknown_calls: calls.collect(),
             passed,
             cycles,
@@ -224,7 +242,7 @@ impl View {
             edges,
             runtime,
             issues,
-        })
+        }))
     }
 
     /// The links of the graph behind this one, which can be a name passed on.
@@ -541,8 +559,17 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
     // Each side is judged by its own rules. Other settings before are a doubt.
     let own = boundaries::recorded(&a.summary);
     let bans = boundaries::recorded(&b.summary);
-    let before = View::new(a, &renames, &own)?;
-    let after = View::new(b, &Map::new(), &bans)?;
+    let views = |apart: bool| -> R<Option<_>> {
+        let before = View::new(a, &renames, &own, apart)?;
+        let after = View::new(b, &Map::new(), &bans, apart)?;
+        Ok(before.zip(after))
+    };
+    // Both sides are read alike, or an old cycle would look like a new one.
+    let views = match views(true)? {
+        None => views(false)?,
+        views => views,
+    };
+    let (before, after) = views.ok_or("cycles too dense to compare")?;
     // Keep evidence in its own revision's coordinate system.
     let original: Map<_, _> = renames.iter().map(|(old, new)| (*new, *old)).collect();
     let old_name = |path: &String| {

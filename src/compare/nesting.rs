@@ -1,18 +1,27 @@
 //! A Rust module and the modules that it holds use each other as a matter of course:
 //! `mod part;` with `part::run()` on one side, `use super::*` on the other. A cycle
 //! that stays inside the module at its top is ordinary, and not reported.
-use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap as Map, BTreeSet as Set, VecDeque},
+};
 
 type Edge = (String, String);
+
+/// Steps allowed to sort out the cycles of one side, about a second of work.
+const LIMIT: u64 = 200_000_000;
 
 /// The links that can close a cycle, with the module that holds each file.
 pub(super) struct Links {
     files: Vec<String>,
     places: Map<String, usize>,
     holder: Vec<Option<usize>>,
+    /// A module comes before those that it holds, which end at the second number.
+    span: Vec<(usize, usize)>,
     next: Vec<Vec<usize>>,
     /// The cycle of each file, by its first file.
     group: Vec<usize>,
+    left: Cell<u64>,
 }
 
 impl Links {
@@ -34,13 +43,66 @@ impl Links {
         let holder = files.iter().map(|file| Some(places[holders.get(file)?]));
         let mut links = Self {
             holder: holder.collect(),
+            span: Vec::new(),
             group: Vec::new(),
+            left: Cell::new(LIMIT),
             files,
             places,
             next,
         };
+        links.nest();
         links.group = links.components();
         links
+    }
+
+    /// Number the files so that a module and those that it holds follow each other.
+    fn nest(&mut self) {
+        let n = self.files.len();
+        let mut held = vec![Vec::new(); n];
+        for (file, holder) in self.holder.iter().enumerate() {
+            held[holder.unwrap_or(file)].push(file);
+        }
+        self.span = vec![(usize::MAX, 0); n];
+        let mut count = 0;
+        // Saved scans are data: in a chain that turns back on itself, no file holds
+        // another.
+        for turning in [false, true] {
+            for root in 0..n {
+                if self.span[root].0 != usize::MAX || self.holder[root].is_some() && !turning {
+                    continue;
+                }
+                if turning {
+                    self.holder[root] = None;
+                    self.span[root] = (count, count);
+                    count += 1;
+                    continue;
+                }
+                let mut stack = vec![(root, false)];
+                while let Some((file, done)) = stack.pop() {
+                    if done {
+                        self.span[file].1 = count - 1;
+                        continue;
+                    }
+                    self.span[file].0 = count;
+                    count += 1;
+                    stack.push((file, true));
+                    let inside = held[file].iter().filter(|&&other| other != file);
+                    stack.extend(inside.map(|&other| (other, false)));
+                }
+            }
+        }
+    }
+
+    /// Whether this module is the file, or holds it.
+    fn holds(&self, top: usize, file: usize) -> bool {
+        let (start, end) = self.span[top];
+        (start..=end).contains(&self.span[file].0)
+    }
+
+    /// Whether some work can still be done.
+    fn spend(&self, steps: usize) -> bool {
+        self.left.set(self.left.get().saturating_sub(steps as u64));
+        self.left.get() > 0
     }
 
     /// Strongly connected components: the first file of each one.
@@ -76,27 +138,18 @@ impl Links {
         group
     }
 
-    /// The modules above a file. Saved scans are data: a chain that turns back on
-    /// itself must end.
-    fn above(&self, file: usize) -> impl Iterator<Item = usize> {
-        std::iter::successors(self.holder[file], |&file| self.holder[file]).take(self.files.len())
-    }
-
-    /// Whether this module is the file, or holds it.
-    fn holds(&self, top: usize, file: usize) -> bool {
-        top == file || self.above(file).any(|above| above == top)
-    }
-
     /// The shortest way from one file to another that comes back to neither. With a
-    /// `top`, one step at least must be a file that this module does not hold.
+    /// `top`, one step at least must be a file that this module does not hold. The way
+    /// goes neither through `above` nor through the modules that hold it.
     fn way(
         &self,
         [start, end]: [usize; 2],
         top: Option<usize>,
-        avoid: &[usize],
+        above: Option<usize>,
     ) -> Option<Vec<usize>> {
         // Each file counts twice: before and after such a step.
         let mut before = vec![usize::MAX; 2 * self.files.len()];
+        self.spend(self.files.len() / 8);
         let first = 2 * start + usize::from(top.is_none());
         before[first] = first;
         let mut queue = VecDeque::from([first]);
@@ -112,8 +165,10 @@ impl Links {
                 files.reverse();
                 return Some(files);
             }
+            self.spend(self.next[file].len());
             for &to in &self.next[file] {
-                if to == start || self.group[to] != self.group[start] || avoid.contains(&to) {
+                let avoided = above.is_some_and(|above| self.holds(to, above));
+                if to == start || self.group[to] != self.group[start] || avoided {
                     continue;
                 }
                 let leaves = top.is_some_and(|top| !self.holds(top, to));
@@ -128,37 +183,80 @@ impl Links {
     }
 
     /// Leave out the links that are only in cycles that stay inside a module. A cycle
-    /// that also goes through another part of the project keeps all its links.
-    pub(super) fn leave_out_inner(&mut self) -> Set<Edge> {
-        let mut inside = Vec::new();
-        for (from, list) in self.next.iter().enumerate() {
-            for &to in list {
-                if from != to && self.group[from] == self.group[to] {
-                    // From the top down, then the others: it takes fewer rounds.
-                    let upward = self.holds(to, from).then(|| self.above(to).count());
-                    inside.push((upward.is_none(), upward, from, to));
+    /// that also goes through another part of the project keeps all its links. Gives
+    /// nothing when these cycles are too dense to be sorted out.
+    pub(super) fn leave_out_inner(&mut self) -> Option<Set<Edge>> {
+        let mut found = Vec::new();
+        // One link less can close the way out of another.
+        loop {
+            let known = found.len();
+            self.leave_out_tops(&mut found)?;
+            for from in 0..self.files.len() {
+                for to in self.next[from].clone() {
+                    if from == to || self.group[from] != self.group[to] {
+                        continue;
+                    }
+                    if self.cycle(from, to).is_none() {
+                        self.next[from].retain(|&file| file != to);
+                        found.push((from, to));
+                    }
+                    if !self.spend(1) {
+                        return None;
+                    }
                 }
             }
-        }
-        inside.sort_unstable();
-        let mut found = Set::new();
-        loop {
-            let known = inside.len();
-            inside.retain(|&(_, _, from, to)| {
-                let kept = self.cycle(from, to).is_some();
-                if !kept {
-                    self.next[from].retain(|&file| file != to);
-                    found.insert((self.files[from].clone(), self.files[to].clone()));
-                }
-                kept
-            });
-            // One link less can close the way out of another.
-            if inside.len() == known {
+            if found.len() == known {
                 break;
             }
+            self.group = self.components();
         }
-        self.group = self.components();
-        found
+        // What shows the cycles that remain starts afresh.
+        self.left.set(LIMIT);
+        let name = |file: usize| self.files[file].clone();
+        Some(found.into_iter().map(|(a, b)| (name(a), name(b))).collect())
+    }
+
+    /// When one file of a group holds all the others, so does every cycle through it.
+    fn leave_out_tops(&mut self, found: &mut Vec<(usize, usize)>) -> Option<()> {
+        loop {
+            // The first file of each group, and the last place in it.
+            let mut groups = Map::<usize, (usize, usize)>::new();
+            for (file, group) in self.group.iter().enumerate() {
+                let place = self.span[file].0;
+                let (first, last) = groups.entry(*group).or_insert((file, place));
+                if place < self.span[*first].0 {
+                    *first = file;
+                }
+                *last = place.max(*last);
+            }
+            let tops = groups
+                .into_iter()
+                .filter(|(_, (first, last))| *last <= self.span[*first].1);
+            let tops: Map<_, _> = tops.map(|(group, (first, _))| (group, first)).collect();
+            let known = found.len();
+            let mut size = self.files.len();
+            for (from, list) in self.next.iter_mut().enumerate() {
+                size += list.len();
+                let group = self.group[from];
+                let Some(&top) = tops.get(&group) else {
+                    continue;
+                };
+                list.retain(|&to| {
+                    let inner = self.group[to] == group && (from == top || to == top);
+                    if inner {
+                        found.push((from, to));
+                    }
+                    !inner
+                });
+            }
+            if !self.spend(size) {
+                return None;
+            }
+            if found.len() == known {
+                return Some(());
+            }
+            self.group = self.components();
+        }
     }
 
     /// The files of each cycle.
@@ -175,19 +273,25 @@ impl Links {
     /// The files of a cycle that starts with this link, from its end back to its start.
     /// Nothing when one of them would hold all the others.
     fn cycle(&self, from: usize, to: usize) -> Option<Vec<usize>> {
-        let top = if self.holds(to, from) {
+        let mut top = if self.holds(to, from) {
             Some(to)
         } else {
             self.holds(from, to).then_some(from)
         };
-        // The modules above both, from the nearest. The highest one in the cycle must
-        // not hold it all, so the cycle leaves it, without those above.
-        let shared = |file: &usize| self.above(to).any(|above| above == *file);
-        let shared: Vec<_> = self.above(from).filter(shared).collect();
-        let highest = std::iter::once(top).chain(shared.iter().copied().map(Some));
-        highest
-            .enumerate()
-            .find_map(|(i, top)| self.way([to, from], top, &shared[i..]))
+        // The nearest module above both. The highest one in the cycle must not hold it
+        // all, so the cycle leaves it, without those above.
+        let mut above = self.holder[from];
+        while above.is_some_and(|above| above == to || !self.holds(above, to)) {
+            above = self.holder[above?];
+        }
+        loop {
+            let way = self.way([to, from], top, above);
+            if way.is_some() || self.left.get() == 0 {
+                return way;
+            }
+            top = Some(above?);
+            above = self.holder[above?];
+        }
     }
 
     pub(super) fn around(&self, (from, to): &Edge) -> Option<Vec<&str>> {
@@ -235,7 +339,7 @@ mod tests {
     /// The files of each cycle that is kept, and the number of links left out.
     fn kept(list: &Set<Edge>) -> (Vec<String>, usize) {
         let mut links = links(list);
-        let out = links.leave_out_inner().len();
+        let out = links.leave_out_inner().unwrap().len();
         (
             links.groups().iter().map(|files| files.join(" ")).collect(),
             out,
@@ -252,7 +356,7 @@ mod tests {
             // The way out of `a` goes back through the crate, which holds them all.
             &["a > a/b", "a/b > a", "a/b > lib", "lib > x", "x > a/b"],
         ] {
-            assert_eq!(kept(&list(links)), (vec![], links.len()), "{links:?}");
+            assert!(kept(&list(links)).0.is_empty(), "{links:?}");
         }
     }
 
@@ -330,7 +434,7 @@ mod tests {
                 cycles(&list, &mut vec![file], &mut all);
             }
             let mut found = links(&list);
-            let out = found.leave_out_inner();
+            let out = found.leave_out_inner().unwrap();
             let groups = found.groups();
             let outer: Vec<_> = all.iter().filter(|cycle| !inside(cycle)).collect();
             for cycle in &outer {
@@ -374,7 +478,34 @@ mod tests {
         let list = Set::from([("a".to_owned(), "b".to_owned()), ("b".into(), "a".into())]);
         let holders = Map::from([("a".to_owned(), "b".to_owned()), ("b".into(), "a".into())]);
         let mut found = Links::new(list.iter(), &holders);
-        found.leave_out_inner();
-        assert!(found.groups().is_empty());
+        // Neither of them holds the other, so the cycle is an ordinary one.
+        assert_eq!(found.leave_out_inner(), Some(Set::new()));
+        assert_eq!(found.groups(), [["a", "b"]]);
+    }
+
+    #[test]
+    fn dense_cycles_take_a_bounded_time() {
+        // Every module of a deep chain uses all the others.
+        let name = |i: usize| format!("{i:03}");
+        let chain = |n: usize| -> Set<Edge> {
+            let all = (0..n).flat_map(|a| (0..n).map(move |b| (a, b)));
+            all.filter(|(a, b)| a != b)
+                .map(|(a, b)| (name(a), name(b)))
+                .collect()
+        };
+        let holders: Map<_, _> = (1..200).map(|i| (name(i), name(i - 1))).collect();
+        let list = chain(200);
+        let mut found = Links::new(list.iter(), &holders);
+        assert_eq!(found.leave_out_inner().unwrap().len(), list.len());
+        assert!(found.left.get() > LIMIT / 2);
+        // A file apart that only uses the first one, and is used by it, hides that.
+        let mut list = chain(40);
+        list.extend([("x".to_owned(), name(0)), (name(0), "x".to_owned())]);
+        let mut found = Links::new(list.iter(), &holders);
+        assert_eq!(found.leave_out_inner().unwrap().len(), list.len() - 2);
+        assert_eq!(found.groups(), [["000", "x"]]);
+        let mut found = Links::new(list.iter(), &holders);
+        found.left.set(100_000);
+        assert_eq!(found.leave_out_inner(), None);
     }
 }

@@ -453,6 +453,9 @@ fn written(source: &str, tests: &[(Line, Line, String)]) -> Set<String> {
         return out;
     };
     let mut open = vec![tokens.into_iter()];
+    let mut tests: Vec<_> = tests.iter().map(|(from, to, _)| (*from, *to)).collect();
+    tests.sort_unstable();
+    let mut tests = tests.into_iter().peekable();
     // Marks just before the token, such as `..` or `::`, and the word before them.
     let (mut marks, mut last) = (String::new(), String::new());
     while let Some(tokens) = open.last_mut() {
@@ -461,11 +464,12 @@ fn written(source: &str, tests: &[(Line, Line, String)]) -> Set<String> {
             continue;
         };
         let before = std::mem::take(&mut marks);
+        // Both follow the order of the file.
         let line = token.span().start().line;
-        if tests
-            .iter()
-            .any(|(from, to, _)| (*from..=*to).contains(&line))
-        {
+        while tests.peek().is_some_and(|(_, to)| *to < line) {
+            tests.next();
+        }
+        if tests.peek().is_some_and(|(from, _)| *from <= line) {
             continue;
         }
         match token {

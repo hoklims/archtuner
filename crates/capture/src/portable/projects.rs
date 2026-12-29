@@ -9,7 +9,7 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 #[derive(Default)]
 pub(crate) struct Projects {
     /// Folders of the projects that were read.
-    pub roots: Vec<String>,
+    pub roots: Set<String>,
     pub unread: Vec<(String, String)>,
     /// A report of the Rust profile, with paths from the root of the repository.
     pub report: Value,
@@ -20,22 +20,20 @@ pub(crate) struct Projects {
 }
 
 /// Whether this file is in one of these folders.
-pub(crate) fn within(folders: &[String], file: &str) -> bool {
-    folders.iter().any(|folder| {
-        file.strip_prefix(folder.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
-    })
+pub(crate) fn within(folders: &Set<String>, file: &str) -> bool {
+    let above = file.match_indices('/').map(|(at, _)| &file[..at]);
+    !folders.is_empty() && above.into_iter().any(|above| folders.contains(above))
 }
 
 /// Folders whose Rust a scan read with their `Cargo.toml`, in a mixed repository.
-pub fn cargo_folders(coverage: &Value) -> Vec<String> {
+pub fn cargo_folders(coverage: &Value) -> Set<String> {
     let roots = coverage["rust"]["roots"].as_array();
     let roots = roots.into_iter().flatten().filter_map(Value::as_str);
     roots.map(str::to_owned).collect()
 }
 
 /// Whether a scan with these folders read this file with a `Cargo.toml`.
-pub fn read_with_cargo(folders: &[String], file: &str) -> bool {
+pub fn read_with_cargo(folders: &Set<String>, file: &str) -> bool {
     file.ends_with(".rs") && within(folders, file)
 }
 
