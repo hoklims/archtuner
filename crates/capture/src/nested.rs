@@ -108,6 +108,9 @@ mod tests {
         assert_eq!(read(3, 2 * size, &[]), answer("one", "two", 2));
         assert_eq!(read(4, 2 * size - 1, &[]), answer("one", "two", 2));
         assert_eq!(read(4, size - 1, &[]), answer("", "one two", 0));
+        // A file that is too large takes nothing either.
+        fs::write(root.join("one/src/a.rs"), " ".repeat(4 * 1024 * 1024 + 1)).unwrap();
+        assert_eq!(read(4, 2 * size, &[]), answer("one two", "", 4));
         // What is excluded takes nothing from the rest.
         assert_eq!(read(2, size, &excludes), answer("one two", "", 4));
         fs::remove_dir_all(&root).unwrap();

@@ -232,11 +232,19 @@ fn rust_that_no_project_uses_is_left_out_only_there() {
     tree.put("engine/src/old.rs", "use crate::a::A;\n");
     tree.put("scripts/main.rs", "mod part;\n");
     tree.put("scripts/part.rs", "pub fn part() {}\n");
+    // Only the beginning of its name is that of the project.
+    tree.put("engine-old/main.rs", "mod part;\n");
+    tree.put("engine-old/part.rs", "pub fn part() {}\n");
     let before = tree.read();
     assert!(!files(&before).contains(&"engine/src/old.rs"));
     assert_eq!(before["coverage"]["skipped_entries"], 1);
     let link = ("scripts/main.rs".to_owned(), "scripts/part.rs".to_owned());
     assert!(links(&before).contains_key(&link));
+    let old = (
+        "engine-old/main.rs".to_owned(),
+        "engine-old/part.rs".to_owned(),
+    );
+    assert!(links(&before).contains_key(&old));
     // Its content still counts as an input.
     tree.put("engine/src/old.rs", "");
     assert_ne!(tree.read()["files"], before["files"]);
@@ -264,6 +272,8 @@ fn a_folder_that_is_too_deep_does_not_prevent_a_report() {
     assert_eq!(v["coverage"]["rust"]["roots"], json!([]));
     assert_eq!(v["coverage"]["rust"]["unread"][0]["folder"], "engine");
     assert_eq!(files(&v).len(), 5);
+    let v = tree.without(&["engine/build"]);
+    assert_eq!(v["coverage"]["rust"]["roots"], json!(["engine"]));
 }
 
 #[test]

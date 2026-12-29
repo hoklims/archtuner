@@ -128,16 +128,19 @@ impl Inventory<'_> {
             if !self.paths.insert(rel.to_lowercase()) {
                 return Err("Collision de chemins".into());
             }
-            let limit = self.room.map_or(u64::MAX, |_| portable::MAX_FILE + 1);
+            // The portable profile leaves them out as well, at no cost for the others.
+            if self.room.is_some() && meta.len() > portable::MAX_FILE {
+                continue;
+            }
+            let limit = self.room.map_or(u64::MAX, |_| portable::MAX_FILE);
             let mut bytes = Vec::new();
             fs::File::open(&path)
                 .and_then(|file| file.take(limit).read_to_end(&mut bytes))
                 .map_err(|_| format!("Lecture impossible de {rel}"))?;
             let excluded = self.excluded(root, &path);
             if let Some(room) = &mut self.room {
-                let size = bytes.len() as u64;
-                let read = room.take(excluded, size);
-                if size > portable::MAX_FILE || read.is_err() && excluded {
+                let read = room.take(excluded, bytes.len() as u64);
+                if read.is_err() && excluded {
                     continue;
                 }
                 read?;

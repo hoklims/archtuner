@@ -95,7 +95,7 @@ struct View {
     nested: usize,
     /// Links made only of method calls, and calls without a known target by file.
     called: Set<Edge>,
-    unknown_calls: Map<String, u64>,
+    unknown_calls: Set<String>,
     issues: Map<Key, Vec<J>>,
     /// Files with a wildcard import that leads nowhere known. It can hide any link.
     wildcards: Set<String>,
@@ -222,8 +222,7 @@ impl View {
         let listed = list["items"].is_array() && list["truncated"] == false;
         let open = listed.then(|| imports(&list["items"])).transpose()?;
         let calls = scan.coverage["rust"]["unknown_calls"].as_object();
-        let calls = calls.into_iter().flatten();
-        let calls = calls.map(|(file, n)| (rename(file), n.as_u64().unwrap_or(0)));
+        let calls = calls.into_iter().flatten().map(|(file, _)| rename(file));
         let rules = boundaries::read(rules, raw);
         let broken = rules.links.keys();
         let forbidden = broken.map(|(rule, from, to)| (*rule, (rename(from), rename(to))));
@@ -736,10 +735,10 @@ pub(super) fn compare(pair: &Pair) -> R<J> {
         // The list of what the Rust profile cannot resolve is never cut.
         let unlisted = a.graph["unresolved"]["truncated"] == true
             && !read_with_cargo(&folders[0], &old_name(from));
-        // A call of a file that did not change was there, without a known target.
-        let calls = |view: &View| view.unknown_calls.get(from).copied().unwrap_or(0);
+        // A call of a file that did not change was there. It may be one of those without
+        // a known target.
         let called = after.called.contains(edge)
-            && calls(&before) > calls(&after)
+            && before.unknown_calls.contains(from)
             && digest(a, &old_name(from)) == digest(b, from);
         if formerly_opaque.contains(from) || unlisted || called || was(edge) == Some(false) {
             if after.edges.contains_key(edge)

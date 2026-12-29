@@ -3283,7 +3283,8 @@ fn a_call_that_finds_its_target_later_is_not_a_new_link() {
         ("engine/src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
         (
             "engine/src/a.rs",
-            "pub struct A;\npub fn f() { crate::c::make().go(A) }\n",
+            // The second call never has a known target.
+            "pub struct A;\npub fn f(x: &dyn std::fmt::Debug) { crate::c::make().go(A); x.other() }\n",
         ),
         (
             "engine/src/b.rs",
